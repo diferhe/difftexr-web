@@ -1,8 +1,16 @@
-import { BusyTexRunner, PdfLatex, XeLatex, type CompileResult as BusyTexCompileResult } from 'texlyre-busytex';
+import {
+  BusyTexRunner,
+  PdfLatex,
+  XeLatex,
+  type CompileResult as BusyTexCompileResult,
+  type LogEntry,
+} from 'texlyre-busytex';
 import type { BusyTexStage, CompileResult, Diagnostic, EngineKind } from './types';
 
 export interface CompileTexOptions {
   engine: EngineKind;
+  mainTexPath?: string;
+  additionalFiles?: Array<{ path: string; content: string | Uint8Array }>;
   lineMapText?: string;
   rewriteLog?: (raw: string, map: string) => Promise<string>;
 }
@@ -13,7 +21,16 @@ interface PendingJob {
   resolve: (result: CompileResult) => void;
 }
 
+interface ParenFrame {
+  isFile: boolean;
+  projectFile: string | null;
+}
+
 const SUPPORTED_ENGINES: EngineKind[] = ['pdflatex', 'xelatex'];
+const FOOTER_REGEX = /^% difftexr log 1 [0-9a-fA-F]+\s*$/;
+const INLINE_FOOTER_REGEX = /% difftexr log 1 [0-9a-fA-F]+\s*$/;
+const FILE_EXT_REGEX =
+  /\.(?:tex|ltx|bib|bst|sty|cls|clo|def|cfg|fd|aux|bbl|out|toc|lof|lot|nav|snm|idx|ind|png|jpe?g|pdf)$/i;
 
 /**
  * Resolve the absolute URL to `<BASE_URL>/core/busytex` without a trailing slash,
@@ -25,18 +42,118 @@ function resolveBusyTexBaseUrl(): string {
   return new URL('core/busytex', baseUrl).href.replace(/\/+$/, '');
 }
 
+function normalizeRelativeLogFile(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^"+|"+$/g, '').replace(/\\/g, '/');
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('/work/')) {
+    const rel = trimmed.slice('/work/'.length).replace(/^\/+/, '');
+    return rel || null;
+  }
+
+  if (
+    trimmed.startsWith('/texlive/') ||
+    trimmed.startsWith('/texmf/') ||
+    trimmed.startsWith('/home/') ||
+    trimmed.startsWith('/tmp/') ||
+    trimmed.startsWith('/')
+  ) {
+    return null;
+  }
+
+  const withoutDotSlash = trimmed.replace(/^\.\//, '');
+  return withoutDotSlash || null;
+}
+
+function scanFileOpenMarkers(line: string, stack: ParenFrame[]): void {
+  // Scan TeX `(file ...)` open/close markers while avoiding false positives on ordinary text parens.
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '(') {
+      // Extract the token right after `(`
+      let rest = line.slice(i + 1);
+      let token = '';
+      let consumed = 1;
+
+      if (rest.startsWith('"')) {
+        const endQuote = rest.indexOf('"', 1);
+        if (endQuote > 1) {
+          token = rest.slice(1, endQuote);
+          consumed = endQuote + 2;
+        }
+      } else {
+        const m = /^([^\s()]+)/.exec(rest);
+        if (m) {
+          token = m[1];
+          consumed = 1 + token.length;
+        }
+      }
+
+      const looksLikeFile =
+        token.startsWith('/work/') ||
+        token.startsWith('/texlive/') ||
+        token.startsWith('/texmf/') ||
+        token.startsWith('/home/') ||
+        token.startsWith('./') ||
+        token.startsWith('../') ||
+        FILE_EXT_REGEX.test(token);
+
+      if (looksLikeFile) {
+        stack.push({
+          isFile: true,
+          projectFile: normalizeRelativeLogFile(token),
+        });
+        i += consumed;
+        continue;
+      }
+
+      stack.push({ isFile: false, projectFile: null });
+      i += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+}
+
+function currentProjectFile(stack: ParenFrame[]): string | null {
+  for (let idx = stack.length - 1; idx >= 0; idx--) {
+    if (stack[idx].isFile && stack[idx].projectFile) {
+      return stack[idx].projectFile;
+    }
+  }
+  return null;
+}
+
 /**
- * Parse a (possibly rewritten) TeX log into structured error and warning diagnostics.
+ * Parse a (possibly rewritten) TeX log into structured error and warning diagnostics,
+ * resolving project-relative file paths from both `file:line:` headers and `(file ...)` stacks.
  */
 export function parseTeXDiagnostics(log: string): Diagnostic[] {
   if (!log) return [];
 
-  const lines = log.split(/\r?\n/);
+  const rawLines = log.split(/\r?\n/);
+  const lines: string[] = [];
+  for (const rawLine of rawLines) {
+    if (FOOTER_REGEX.test(rawLine)) continue;
+    lines.push(rawLine.replace(INLINE_FOOTER_REGEX, ''));
+  }
+
   const diagnostics: Diagnostic[] = [];
   const seen = new Set<string>();
+  const fileStack: ParenFrame[] = [];
 
   const pushUnique = (diag: Diagnostic) => {
-    const key = `${diag.severity}|${diag.line ?? ''}|${diag.message}`;
+    const key = `${diag.severity}|${diag.file ?? ''}|${diag.line ?? ''}|${diag.message}`;
     if (seen.has(key)) return;
     seen.add(key);
     diagnostics.push(diag);
@@ -45,14 +162,19 @@ export function parseTeXDiagnostics(log: string): Diagnostic[] {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
-    // 1. File-line-error style: `/work/new.tex:12: Undefined control sequence.`
-    const fileLineMatch = /^(?:\/work\/new\.tex|\.?\/?diff\.tex|[^:\s()]+\.tex):(\d+)(?::\d+)?:\s*(.+)$/.exec(line);
+    // 1. File-line-error style: `/work/sections/results.tex:12: Undefined control sequence.`
+    const fileLineMatch =
+      /^(\/work\/[^:\s()]+|\.?\/?[^:\s()]+\.(?:tex|ltx|bib|sty|cls)):(\d+)(?::\d+)?:\s*(.+)$/.exec(
+        line,
+      );
     if (fileLineMatch) {
-      const lineNum = Number.parseInt(fileLineMatch[1], 10);
-      const message = fileLineMatch[2].trim();
+      const file = normalizeRelativeLogFile(fileLineMatch[1]) ?? currentProjectFile(fileStack);
+      const lineNum = Number.parseInt(fileLineMatch[2], 10);
+      const message = fileLineMatch[3].trim();
       pushUnique({
         severity: 'error',
         message,
+        file,
         line: Number.isFinite(lineNum) ? lineNum : null,
         rawLine: line,
       });
@@ -61,6 +183,7 @@ export function parseTeXDiagnostics(log: string): Diagnostic[] {
 
     // 2. Classic TeX error: `! Undefined control sequence.` followed by `l.12 ...`
     if (line.startsWith('! ')) {
+      const activeFile = currentProjectFile(fileStack);
       const messageParts = [line.slice(2).trim()];
       let errLine: number | null = null;
       let rawSnippet = line;
@@ -84,7 +207,6 @@ export function parseTeXDiagnostics(log: string): Diagnostic[] {
           break;
         }
 
-        // Capture extra LaTeX Error continuation lines (e.g. `See the LaTeX manual...` is skipped)
         if (
           messageParts.length < 2 &&
           next.trim().length > 0 &&
@@ -99,6 +221,7 @@ export function parseTeXDiagnostics(log: string): Diagnostic[] {
       pushUnique({
         severity: 'error',
         message: messageParts.join(' '),
+        file: activeFile,
         line: errLine,
         rawLine: rawSnippet,
       });
@@ -108,6 +231,7 @@ export function parseTeXDiagnostics(log: string): Diagnostic[] {
     // 3. LaTeX / Package / Class warnings
     const warnMatch = /^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/.exec(line);
     if (warnMatch) {
+      const activeFile = currentProjectFile(fileStack);
       let fullText = `${warnMatch[1]} Warning: ${warnMatch[2].trim()}`;
       for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
         const next = lines[j];
@@ -125,9 +249,142 @@ export function parseTeXDiagnostics(log: string): Diagnostic[] {
       pushUnique({
         severity: 'warning',
         message: fullText,
+        file: activeFile,
         line: parsedLine !== null && Number.isFinite(parsedLine) ? parsedLine : null,
         rawLine: line,
       });
+      continue;
+    }
+
+    // 4. Update `(file ...)` stack for ordinary log lines
+    if (line.includes('(') || line.includes(')')) {
+      scanFileOpenMarkers(line, fileStack);
+    }
+  }
+
+  return diagnostics;
+}
+
+function parseBibDiagnostics(logs: LogEntry[] | undefined, compileSucceeded: boolean): Diagnostic[] {
+  if (!Array.isArray(logs) || logs.length === 0) return [];
+
+  const diagnostics: Diagnostic[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (diag: Diagnostic) => {
+    const key = `${diag.severity}|${diag.file ?? ''}|${diag.line ?? ''}|${diag.message}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    diagnostics.push(diag);
+  };
+
+  for (const entry of logs) {
+    const isBibtex = entry.cmd.startsWith('bibtex');
+    const isBiber = entry.cmd.startsWith('biber');
+    if (!isBibtex && !isBiber) continue;
+
+    const text = [entry.log, entry.stdout, entry.stderr]
+      .filter((part) => part && part.trim().length > 0)
+      .join('\n');
+    if (!text) continue;
+
+    const lines = text.split(/\r?\n/);
+    let currentBibFile: string | null = null;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+
+      if (isBibtex) {
+        const dbMatch = /^Database file #\d+:\s*(.+)$/.exec(line);
+        if (dbMatch) {
+          currentBibFile = normalizeRelativeLogFile(dbMatch[1]);
+          continue;
+        }
+
+        if (line.startsWith('Warning--')) {
+          const msg = `BibTeX Warning: ${line.slice('Warning--'.length).trim()}`;
+          let bibFile = currentBibFile;
+          let bibLine: number | null = null;
+          const next = lines[i + 1]?.trim() ?? '';
+          const locMatch = /--line (\d+) of file (\S+)/.exec(next);
+          if (locMatch) {
+            bibLine = Number.parseInt(locMatch[1], 10);
+            bibFile = normalizeRelativeLogFile(locMatch[2]) ?? bibFile;
+            i += 1;
+          }
+          pushUnique({
+            severity: 'warning',
+            message: msg,
+            file: bibFile,
+            line: bibLine,
+            rawLine: line,
+          });
+          continue;
+        }
+
+        const inlineLoc = /^(.+?)---line (\d+) of file (\S+)/.exec(line);
+        if (inlineLoc) {
+          const bibLine = Number.parseInt(inlineLoc[2], 10);
+          const bibFile = normalizeRelativeLogFile(inlineLoc[3]) ?? currentBibFile;
+          pushUnique({
+            severity: 'error',
+            message: `BibTeX Error: ${inlineLoc[1].trim()}`,
+            file: bibFile,
+            line: Number.isFinite(bibLine) ? bibLine : null,
+            rawLine: line,
+          });
+          continue;
+        }
+
+        if (
+          line.startsWith("I couldn't open database file") ||
+          line.startsWith("I couldn't open style file") ||
+          line.startsWith('Illegal, another ') ||
+          line.startsWith('Repeated entry')
+        ) {
+          pushUnique({
+            severity: 'error',
+            message: `BibTeX Error: ${line}`,
+            file: currentBibFile,
+            line: null,
+            rawLine: line,
+          });
+          continue;
+        }
+
+        if (!compileSucceeded && line.startsWith('I found no ')) {
+          pushUnique({
+            severity: 'warning',
+            message: `BibTeX: ${line}`,
+            file: currentBibFile,
+            line: null,
+            rawLine: line,
+          });
+        }
+      } else if (isBiber) {
+        const biberErr = /ERROR\s*-\s*(.+)$/.exec(line);
+        if (biberErr) {
+          pushUnique({
+            severity: 'error',
+            message: `Biber Error: ${biberErr[1].trim()}`,
+            file: currentBibFile,
+            line: null,
+            rawLine: line,
+          });
+          continue;
+        }
+        const biberWarn = /WARN\s*-\s*(.+)$/.exec(line);
+        if (biberWarn) {
+          pushUnique({
+            severity: 'warning',
+            message: `Biber Warning: ${biberWarn[1].trim()}`,
+            file: currentBibFile,
+            line: null,
+            rawLine: line,
+          });
+        }
+      }
     }
   }
 
@@ -142,6 +399,7 @@ function selectFinalTexLog(result: BusyTexCompileResult): string {
       const entry = result.logs[i];
       const isAuxTool =
         entry.cmd.startsWith('bibtex') ||
+        entry.cmd.startsWith('biber') ||
         entry.cmd.startsWith('makeindex') ||
         entry.cmd.startsWith('xdvipdfmx');
       if (!isAuxTool && entry.log && entry.log.trim().length > 0) {
@@ -159,6 +417,27 @@ function selectFinalTexLog(result: BusyTexCompileResult): string {
     }
   }
   return result.log || '';
+}
+
+function normalizeAdditionalFiles(
+  mainTexPath: string,
+  additionalFiles?: Array<{ path: string; content: string | Uint8Array }>,
+): Array<{ path: string; content: string | Uint8Array }> {
+  if (!additionalFiles || additionalFiles.length === 0) return [];
+  const normalizedMain = mainTexPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const deduped = new Map<string, { path: string; content: string | Uint8Array }>();
+
+  for (const file of additionalFiles) {
+    const cleanPath = file.path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    if (!cleanPath || cleanPath === normalizedMain) continue;
+    deduped.set(cleanPath, {
+      path: cleanPath,
+      // Clone binary arrays so posting to the BusyTeX worker never neuters caller buffers.
+      content: file.content instanceof Uint8Array ? new Uint8Array(file.content) : file.content,
+    });
+  }
+
+  return Array.from(deduped.values());
 }
 
 export class TexCompiler {
@@ -197,9 +476,8 @@ export class TexCompiler {
 
     const basePath = resolveBusyTexBaseUrl();
     // Empirically verified: `texlive-extra.js` is a full superset of `texlive-basic` and
-    // `texlive-recommended` and is the bundle containing `/tex/generic/ulem/ulem.sty` and
-    // `/tex/latex/cancel/cancel.sty` alongside xcolor, amsmath, amssymb, booktabs, hyperref,
-    // graphicx, T1 fontenc, and pdflatex/xelatex formats.
+    // `texlive-recommended` and includes ulem, cancel, xcolor, amsmath, amssymb, booktabs,
+    // hyperref, graphicx, natbib, plainnat.bst, T1 fontenc, and pdflatex/xelatex formats.
     const preloadPackages = [`${basePath}/texlive-extra.js`];
 
     const runner = new BusyTexRunner({
@@ -288,12 +566,16 @@ export class TexCompiler {
 
       this.emitStatus('compiling', `Compiling with ${opts.engine}...`);
 
+      const mainTexPath = opts.mainTexPath || 'diff.tex';
+      const additionalFiles = normalizeAdditionalFiles(mainTexPath, opts.additionalFiles);
+
       const rawResult = await tool.compile({
         input: texSource,
-        mainTexPath: 'diff.tex',
+        mainTexPath,
+        additionalFiles,
         rerun: true,
-        bibtex: false,
-        biber: false,
+        bibtex: undefined,
+        biber: undefined,
         makeindex: false,
         shellEscape: false,
         verbose: 'silent',
@@ -311,9 +593,12 @@ export class TexCompiler {
         }
       }
 
-      const diagnostics = parseTeXDiagnostics(rewrittenLog);
       const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
       const success = Boolean(rawResult.success && pdfBytes);
+
+      const texDiagnostics = parseTeXDiagnostics(rewrittenLog);
+      const bibDiagnostics = parseBibDiagnostics(rawResult.logs, success);
+      const diagnostics = [...texDiagnostics, ...bibDiagnostics];
 
       this.emitStatus('ready', 'TeX engine ready');
 
@@ -347,6 +632,7 @@ export class TexCompiler {
           {
             severity: 'error',
             message: msg,
+            file: null,
             line: null,
             rawLine: msg,
           },

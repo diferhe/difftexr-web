@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 difftexr = { path = "../..", default-features = false, features = ["wasm-time"] }
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 serde-wasm-bindgen = "0.6"
 wasm-bindgen = "=0.2.130"
 

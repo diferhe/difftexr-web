@@ -4,26 +4,46 @@
   interface Props {
     open: boolean;
     diagnostics: Diagnostic[];
+    flattenWarnings?: string[];
     rewrittenLog: string;
     rawLog: string;
     ontoggleOpen: () => void;
-    onjumpToLine: (line: number) => void;
+    onjumpToLocation: (file: string | null, line: number) => void;
+  }
+
+  interface IssueItem extends Diagnostic {
+    origin: 'flatten' | 'tex';
   }
 
   let {
     open,
     diagnostics,
+    flattenWarnings = [],
     rewrittenLog,
     rawLog,
     ontoggleOpen,
-    onjumpToLine,
+    onjumpToLocation,
   }: Props = $props();
 
   let activeTab = $state<'diagnostics' | 'log'>('diagnostics');
   let logMode = $state<'rewritten' | 'raw'>('rewritten');
 
-  let errorCount = $derived(diagnostics.filter((d) => d.severity === 'error').length);
-  let warningCount = $derived(diagnostics.filter((d) => d.severity === 'warning').length);
+  let allIssues = $derived<IssueItem[]>([
+    ...flattenWarnings.map(
+      (msg): IssueItem => ({
+        severity: 'warning',
+        message: msg,
+        file: null,
+        line: null,
+        rawLine: msg,
+        origin: 'flatten',
+      }),
+    ),
+    ...diagnostics.map((d): IssueItem => ({ ...d, origin: 'tex' })),
+  ]);
+
+  let errorCount = $derived(allIssues.filter((d) => d.severity === 'error').length);
+  let warningCount = $derived(allIssues.filter((d) => d.severity === 'warning').length);
   let displayedLog = $derived(logMode === 'rewritten' ? rewrittenLog : rawLog);
 </script>
 
@@ -71,7 +91,7 @@
             data-testid="diag-tab-issues"
             onclick={() => (activeTab = 'diagnostics')}
           >
-            Issues ({diagnostics.length})
+            Issues ({allIssues.length})
           </button>
           <button
             type="button"
@@ -93,10 +113,10 @@
               class="ctrl-btn compact"
               class:active={logMode === 'rewritten'}
               data-testid="log-mode-rewritten"
-              title="Line numbers rewritten by difftexr to point at new.tex"
+              title="Line numbers rewritten by difftexr to point at New project files"
               onclick={() => (logMode = 'rewritten')}
             >
-              Mapped to new.tex
+              Mapped to source
             </button>
             <button
               type="button"
@@ -117,40 +137,55 @@
   {#if open}
     <div class="diag-body">
       {#if activeTab === 'diagnostics'}
-        {#if diagnostics.length === 0}
+        {#if allIssues.length === 0}
           <div class="diag-empty">
             No TeX errors or warnings reported in the latest compilation.
           </div>
         {:else}
           <ul class="diag-list" data-testid="diagnostics-list">
-            {#each diagnostics as diag, idx (idx)}
+            {#each allIssues as diag, idx (idx)}
               <li class="diag-item">
                 {#if diag.line !== null}
+                  {@const locLabel = `${diag.file ?? 'diff.tex'}:${diag.line}`}
                   <button
                     type="button"
                     class="diag-row clickable"
                     data-testid="diagnostic-jump-btn"
+                    data-file={diag.file ?? ''}
                     data-line={diag.line}
-                    title={`Jump to New .tex line ${diag.line}`}
+                    title={`Jump to ${locLabel}`}
                     onclick={() => {
                       if (diag.line !== null) {
-                        onjumpToLine(diag.line);
+                        onjumpToLocation(diag.file, diag.line);
                       }
                     }}
                   >
-                    <span class="pill" class:err={diag.severity === 'error'} class:warn={diag.severity === 'warning'}>
+                    <span
+                      class="pill"
+                      class:err={diag.severity === 'error'}
+                      class:warn={diag.severity === 'warning'}
+                    >
                       {diag.severity === 'error' ? 'ERROR' : 'WARN'}
                     </span>
-                    <span class="diag-loc mono">new.tex:{diag.line}</span>
+                    <span class="diag-loc mono">{locLabel}</span>
                     <span class="diag-msg">{diag.message}</span>
                     <span class="jump-hint mono">Jump →</span>
                   </button>
                 {:else}
-                  <div class="diag-row">
-                    <span class="pill" class:err={diag.severity === 'error'} class:warn={diag.severity === 'warning'}>
+                  <div
+                    class="diag-row"
+                    data-testid={diag.origin === 'flatten' ? 'flatten-warning-row' : undefined}
+                  >
+                    <span
+                      class="pill"
+                      class:err={diag.severity === 'error'}
+                      class:warn={diag.severity === 'warning'}
+                    >
                       {diag.severity === 'error' ? 'ERROR' : 'WARN'}
                     </span>
-                    <span class="diag-loc mono">diff.tex</span>
+                    <span class="diag-loc mono">
+                      {diag.origin === 'flatten' ? 'flatten' : (diag.file ?? 'diff.tex')}
+                    </span>
                     <span class="diag-msg">{diag.message}</span>
                   </div>
                 {/if}

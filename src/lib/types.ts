@@ -1,11 +1,14 @@
 export type DiffStyle = 'underline' | 'cfont';
 export type MathMarkup = 'whole' | 'fine';
 export type CitationMarkup = 'whole' | 'keys' | 'off';
+export type GraphicsMarkup = 'new-only' | 'both' | 'none';
 
 export interface DiffOptions {
   style: DiffStyle;
   mathMarkup: MathMarkup;
   citationMarkup: CitationMarkup;
+  graphicsMarkup: GraphicsMarkup;
+  flatten: boolean;
   addColor: string;
   delColor: string;
   textCommands: string[];
@@ -16,11 +19,31 @@ export const DEFAULT_DIFF_OPTIONS: DiffOptions = {
   style: 'underline',
   mathMarkup: 'whole',
   citationMarkup: 'whole',
+  graphicsMarkup: 'new-only',
+  flatten: true,
   addColor: 'blue',
   delColor: 'red',
   textCommands: [],
   timeLimitMs: 10_000,
 };
+
+export interface ProjectFile {
+  path: string;
+  kind: 'text' | 'binary';
+  text?: string;
+  bytes?: Uint8Array;
+}
+
+export interface ProjectTree {
+  mainFile: string;
+  files: ProjectFile[];
+  sourceLabel?: string;
+}
+
+export interface OldImageAsset {
+  path: string;
+  bytes: Uint8Array;
+}
 
 export interface DiffResult {
   text: string;
@@ -30,6 +53,10 @@ export interface DiffResult {
   wrapperHeaderLines: number;
   lineMap: number[];
   lineMapText: string;
+  oldImages: OldImageAsset[];
+  flattenWarnings: string[];
+  sourceFiles: string[];
+  lineMapFileIndices: number[];
 }
 
 export type EngineKind = 'pdflatex' | 'xelatex';
@@ -39,6 +66,7 @@ export type BusyTexStage = 'idle' | 'loading' | 'ready' | 'compiling' | 'error';
 export interface Diagnostic {
   severity: 'error' | 'warning';
   message: string;
+  file: string | null;
   line: number | null;
   rawLine: string;
 }
@@ -57,7 +85,7 @@ export interface DemoPreset {
   id: string;
   name: string;
   description: string;
-  oldTex: string;
-  newTex: string;
+  oldProject: ProjectTree;
+  newProject: ProjectTree;
   defaultOptions?: Partial<DiffOptions>;
 }

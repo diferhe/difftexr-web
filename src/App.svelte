@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Toolbar from './components/Toolbar.svelte';
   import EditorPane from './components/EditorPane.svelte';
   import PdfPreview from './components/PdfPreview.svelte';
   import DiffSourcePane from './components/DiffSourcePane.svelte';
   import DiagnosticsPanel from './components/DiagnosticsPanel.svelte';
+  import { importUploadedFiles } from './lib/archive';
   import { DiffClient } from './lib/difftexr-client';
   import { TexCompiler } from './lib/busytex';
   import { DEMO_PRESETS } from './lib/examples';
@@ -15,12 +16,27 @@
     type DiffOptions,
     type DiffResult,
     type EngineKind,
+    type ProjectFile,
+    type ProjectTree,
   } from './lib/types';
 
   const THEME_STORAGE_KEY = 'difftexr-theme';
   const DIFF_DEBOUNCE_MS = 150;
   const COMPILE_DEBOUNCE_MS = 800;
   const COLOR_COMPILE_DEBOUNCE_MS = 450;
+
+  function cloneProjectTree(tree: ProjectTree): ProjectTree {
+    return {
+      mainFile: tree.mainFile,
+      sourceLabel: tree.sourceLabel,
+      files: tree.files.map((f) => ({
+        path: f.path,
+        kind: f.kind,
+        text: f.text,
+        bytes: f.bytes ? new Uint8Array(f.bytes) : undefined,
+      })),
+    };
+  }
 
   const initialPreset = DEMO_PRESETS[0];
 
@@ -35,10 +51,15 @@
     manualTheme ?? (systemDark ? 'dark' : 'light'),
   );
 
-  // Document & diff options state
+  // Project trees & diff options state
   let selectedPresetId = $state(initialPreset.id);
-  let oldTex = $state(initialPreset.oldTex);
-  let newTex = $state(initialPreset.newTex);
+  let oldProject = $state<ProjectTree>(cloneProjectTree(initialPreset.oldProject));
+  let newProject = $state<ProjectTree>(cloneProjectTree(initialPreset.newProject));
+  let oldActiveFile = $state(initialPreset.oldProject.mainFile);
+  let newActiveFile = $state(initialPreset.newProject.mainFile);
+  let oldImportError = $state<string | null>(null);
+  let newImportError = $state<string | null>(null);
+
   let options = $state<DiffOptions>({
     ...DEFAULT_DIFF_OPTIONS,
     ...initialPreset.defaultOptions,
@@ -134,15 +155,15 @@
     const mySeq = ++diffSeq;
     isDiffing = true;
 
-    const oldSnap = oldTex;
-    const newSnap = newTex;
+    const oldSnap = cloneProjectTree(oldProject);
+    const newSnap = cloneProjectTree(newProject);
     const optsSnap: DiffOptions = {
       ...options,
       textCommands: [...options.textCommands],
     };
 
     try {
-      const res = await diffClient.diff(oldSnap, newSnap, optsSnap);
+      const res = await diffClient.diffProject(oldSnap, newSnap, optsSnap);
       if (unmounted || mySeq !== diffSeq) return false;
 
       diffResult = res;
@@ -213,13 +234,39 @@
     const myCompileSeq = ++compileSeq;
     isCompiling = true;
 
-    const sourceToCompile = diffResult.compilableText;
-    const lineMapText = diffResult.lineMapText;
+    const currentDiff = diffResult;
+    const currentNewProject = newProject;
+    const sourceToCompile = currentDiff.compilableText;
+    const lineMapText = currentDiff.lineMapText;
     const activeEngine = engine;
+
+    const lastSlash = currentNewProject.mainFile.lastIndexOf('/');
+    const mainDir = lastSlash >= 0 ? currentNewProject.mainFile.slice(0, lastSlash) : '';
+    const mainTexPath = mainDir ? `${mainDir}/diff.tex` : 'diff.tex';
+
+    const additionalFiles: Array<{ path: string; content: string | Uint8Array }> =
+      currentNewProject.files.map((f) => ({
+        path: f.path,
+        content:
+          f.kind === 'text'
+            ? (f.text ?? '')
+            : f.bytes
+              ? new Uint8Array(f.bytes)
+              : new Uint8Array(),
+      }));
+
+    for (const img of currentDiff.oldImages) {
+      additionalFiles.push({
+        path: mainDir ? `${mainDir}/${img.path}` : img.path,
+        content: new Uint8Array(img.bytes),
+      });
+    }
 
     try {
       const res = await texCompiler.compile(sourceToCompile, {
         engine: activeEngine,
+        mainTexPath,
+        additionalFiles,
         lineMapText,
         rewriteLog: (raw, map) => diffClient.rewriteLog(raw, map),
       });
@@ -309,20 +356,160 @@
     };
   });
 
-  function handleOldTexChange(next: string): void {
-    oldTex = next;
+  type Side = 'old' | 'new';
+
+  function getProject(side: Side): ProjectTree {
+    return side === 'old' ? oldProject : newProject;
+  }
+
+  function setProject(side: Side, next: ProjectTree): void {
+    if (side === 'old') {
+      oldProject = next;
+    } else {
+      newProject = next;
+    }
+  }
+
+  function getActiveFile(side: Side): string {
+    return side === 'old' ? oldActiveFile : newActiveFile;
+  }
+
+  function setActiveFile(side: Side, path: string): void {
+    if (side === 'old') {
+      oldActiveFile = path;
+    } else {
+      newActiveFile = path;
+    }
+  }
+
+  function setImportError(side: Side, err: string | null): void {
+    if (side === 'old') {
+      oldImportError = err;
+    } else {
+      newImportError = err;
+    }
+  }
+
+  function handleEditText(side: Side, path: string, nextText: string): void {
+    const proj = getProject(side);
+    setProject(side, {
+      ...proj,
+      files: proj.files.map((f) => (f.path === path ? { ...f, kind: 'text', text: nextText } : f)),
+    });
     scheduleDiff(DIFF_DEBOUNCE_MS, {
       kind: 'debounced',
       delayMs: COMPILE_DEBOUNCE_MS,
     });
   }
 
-  function handleNewTexChange(next: string): void {
-    newTex = next;
-    scheduleDiff(DIFF_DEBOUNCE_MS, {
-      kind: 'debounced',
-      delayMs: COMPILE_DEBOUNCE_MS,
+  function handleAddFile(side: Side, newFile: ProjectFile): void {
+    const proj = getProject(side);
+    const exists = proj.files.some((f) => f.path === newFile.path);
+    const nextFiles = exists
+      ? proj.files.map((f) => (f.path === newFile.path ? newFile : f))
+      : [...proj.files, newFile];
+
+    setProject(side, {
+      ...proj,
+      files: nextFiles,
     });
+    setActiveFile(side, newFile.path);
+    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+  }
+
+  function handleDeleteFile(side: Side, path: string): void {
+    const proj = getProject(side);
+    if (path === proj.mainFile || proj.files.length <= 1) return;
+
+    const nextFiles = proj.files.filter((f) => f.path !== path);
+    setProject(side, {
+      ...proj,
+      files: nextFiles,
+    });
+    if (getActiveFile(side) === path) {
+      setActiveFile(side, proj.mainFile);
+    }
+    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+  }
+
+  function handleSetMainFile(side: Side, path: string): void {
+    const proj = getProject(side);
+    if (!proj.files.some((f) => f.path === path)) return;
+
+    setProject(side, {
+      ...proj,
+      mainFile: path,
+    });
+    setActiveFile(side, path);
+    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+  }
+
+  function handleReplaceBinaryFile(side: Side, path: string, bytes: Uint8Array): void {
+    const proj = getProject(side);
+    setProject(side, {
+      ...proj,
+      files: proj.files.map((f) =>
+        f.path === path
+          ? {
+              path: f.path,
+              kind: 'binary',
+              bytes: new Uint8Array(bytes),
+            }
+          : f,
+      ),
+    });
+    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+  }
+
+  async function handleImportFiles(side: Side, files: FileList | File[]): Promise<void> {
+    setImportError(side, null);
+    try {
+      const imported = await importUploadedFiles(files);
+      if (unmounted) return;
+
+      if (imported.mode === 'archive' && imported.tree) {
+        setProject(side, imported.tree);
+        setActiveFile(side, imported.tree.mainFile);
+      } else if (imported.mode === 'files' && imported.addedFiles && imported.addedFiles.length > 0) {
+        const current = getProject(side);
+        const firstAdded = imported.addedFiles[0];
+        const isSingleTexUpload =
+          imported.addedFiles.length === 1 &&
+          firstAdded.kind === 'text' &&
+          /\.(tex|ltx)$/i.test(firstAdded.path);
+
+        if (current.files.length === 1 && isSingleTexUpload) {
+          // Single .tex dropped onto a single-file project replaces it cleanly
+          setProject(side, {
+            mainFile: firstAdded.path,
+            files: [firstAdded],
+            sourceLabel: imported.label ?? firstAdded.path,
+          });
+          setActiveFile(side, firstAdded.path);
+        } else {
+          // Add or update uploaded files inside the project tree
+          const merged = [...current.files];
+          for (const added of imported.addedFiles) {
+            const idx = merged.findIndex((f) => f.path === added.path);
+            if (idx >= 0) {
+              merged[idx] = added;
+            } else {
+              merged.push(added);
+            }
+          }
+          setProject(side, {
+            ...current,
+            files: merged,
+          });
+          setActiveFile(side, firstAdded.path);
+        }
+      }
+
+      void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+    } catch (err) {
+      if (unmounted) return;
+      setImportError(side, err instanceof Error ? err.message : String(err));
+    }
   }
 
   function handleSelectPreset(presetId: string): void {
@@ -330,8 +517,12 @@
     if (!preset) return;
 
     selectedPresetId = preset.id;
-    oldTex = preset.oldTex;
-    newTex = preset.newTex;
+    oldProject = cloneProjectTree(preset.oldProject);
+    newProject = cloneProjectTree(preset.newProject);
+    oldActiveFile = preset.oldProject.mainFile;
+    newActiveFile = preset.newProject.mainFile;
+    oldImportError = null;
+    newImportError = null;
     options = {
       ...DEFAULT_DIFF_OPTIONS,
       ...preset.defaultOptions,
@@ -403,7 +594,19 @@
     triggerBlobDownload(blob, 'diff.pdf');
   }
 
-  function jumpToNewTexLine(line: number): void {
+  async function jumpToLocation(file: string | null, line: number): Promise<void> {
+    if (file) {
+      const normalized = file.replace(/^\.\/+/, '');
+      const match = newProject.files.find(
+        (f) => f.path === file || f.path === normalized,
+      );
+      if (match) {
+        newActiveFile = match.path;
+      } else if (normalized === 'new.tex' && newProject.files.length === 1) {
+        newActiveFile = newProject.mainFile;
+      }
+    }
+    await tick();
     newEditorRef?.scrollToLine(line);
   }
 </script>
@@ -437,7 +640,7 @@
   />
 
   <main class="workspace">
-    <!-- Left Column: Old .tex & New .tex CodeMirror Editors -->
+    <!-- Left Column: Old & New Project Editors -->
     <section class="editors-column" aria-label="Source LaTeX Editors">
       <div class="column-bar">
         <span class="column-heading">Input Documents</span>
@@ -465,19 +668,37 @@
         <EditorPane
           title="Old .tex"
           subtitle="baseline"
-          value={oldTex}
+          project={oldProject}
+          activeFilePath={oldActiveFile}
           theme={effectiveTheme}
           testId="old-editor-pane"
-          onchange={handleOldTexChange}
+          importError={oldImportError}
+          onclearImportError={() => (oldImportError = null)}
+          onselectFile={(path) => (oldActiveFile = path)}
+          oneditText={(path, text) => handleEditText('old', path, text)}
+          onaddFile={(file) => handleAddFile('old', file)}
+          ondeleteFile={(path) => handleDeleteFile('old', path)}
+          onsetMainFile={(path) => handleSetMainFile('old', path)}
+          onreplaceBinaryFile={(path, bytes) => handleReplaceBinaryFile('old', path, bytes)}
+          onimportFiles={(files) => void handleImportFiles('old', files)}
         />
         <EditorPane
           bind:this={newEditorRef}
           title="New .tex"
           subtitle="revised"
-          value={newTex}
+          project={newProject}
+          activeFilePath={newActiveFile}
           theme={effectiveTheme}
           testId="new-editor-pane"
-          onchange={handleNewTexChange}
+          importError={newImportError}
+          onclearImportError={() => (newImportError = null)}
+          onselectFile={(path) => (newActiveFile = path)}
+          oneditText={(path, text) => handleEditText('new', path, text)}
+          onaddFile={(file) => handleAddFile('new', file)}
+          ondeleteFile={(path) => handleDeleteFile('new', path)}
+          onsetMainFile={(path) => handleSetMainFile('new', path)}
+          onreplaceBinaryFile={(path, bytes) => handleReplaceBinaryFile('new', path, bytes)}
+          onimportFiles={(files) => void handleImportFiles('new', files)}
         />
       </div>
     </section>
@@ -565,10 +786,11 @@
   <DiagnosticsPanel
     open={diagnosticsOpen}
     {diagnostics}
+    flattenWarnings={diffResult?.flattenWarnings ?? []}
     {rewrittenLog}
     {rawLog}
     ontoggleOpen={() => (diagnosticsOpen = !diagnosticsOpen)}
-    onjumpToLine={jumpToNewTexLine}
+    onjumpToLocation={(file, line) => void jumpToLocation(file, line)}
   />
 </div>
 

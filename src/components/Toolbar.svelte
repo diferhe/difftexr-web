@@ -6,6 +6,7 @@
     DiffOptions,
     DiffStyle,
     EngineKind,
+    GraphicsMarkup,
     MathMarkup,
   } from '../lib/types';
 
@@ -294,6 +295,38 @@
         </select>
       </label>
 
+      <label class="field-inline">
+        <span class="field-label mono">--graphics-markup</span>
+        <select
+          class="ctrl-select mono"
+          aria-label="Graphics markup"
+          data-testid="graphics-markup-select"
+          value={options.graphicsMarkup}
+          onchange={(e) =>
+            onupdateOption(
+              'graphicsMarkup',
+              (e.currentTarget as HTMLSelectElement).value as GraphicsMarkup,
+            )}
+        >
+          <option value="new-only">new-only</option>
+          <option value="both">both</option>
+          <option value="none">none</option>
+        </select>
+      </label>
+
+      <label
+        class="auto-toggle flatten-toggle"
+        title="Inline \input and \include subfiles before diffing (--flatten)"
+      >
+        <input
+          type="checkbox"
+          checked={options.flatten}
+          data-testid="flatten-toggle"
+          onchange={(e) => onupdateOption('flatten', (e.currentTarget as HTMLInputElement).checked)}
+        />
+        <span class="mono">--flatten</span>
+      </label>
+
       <div class="field-inline">
         <label class="field-inline">
           <span class="field-label mono">--add-color</span>
@@ -421,6 +454,10 @@
     flex-wrap: wrap;
   }
 
+  .options-controls {
+    gap: 6px 10px;
+  }
+
   .download-group {
     gap: 5px;
   }
@@ -459,6 +496,21 @@
     accent-color: var(--bar);
     margin: 0;
     cursor: pointer;
+  }
+
+  .flatten-toggle {
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    background: var(--surface);
+    font-size: 11.75px;
+    color: var(--fg);
+  }
+
+  .flatten-toggle:hover {
+    background: var(--surface-2);
+    border-color: var(--bar-base);
   }
 
   .color-input-wrap {

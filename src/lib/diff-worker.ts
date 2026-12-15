@@ -1,5 +1,20 @@
-import init, { rewrite_log, run_diff, version } from './difftexr-wasm/difftexr_wasm.js';
-import type { DiffOptions, DiffResult } from './types';
+import init, {
+  rewrite_log,
+  run_diff,
+  run_project_diff,
+  version,
+} from './difftexr-wasm/difftexr_wasm.js';
+import type { DiffOptions, DiffResult, OldImageAsset } from './types';
+
+export interface WorkerProjectFile {
+  path: string;
+  bytes: Uint8Array;
+}
+
+export interface WorkerProjectInput {
+  mainFile: string;
+  files: WorkerProjectFile[];
+}
 
 export type WorkerRequest =
   | {
@@ -7,6 +22,13 @@ export type WorkerRequest =
       type: 'diff';
       oldTex: string;
       newTex: string;
+      options: DiffOptions;
+    }
+  | {
+      id: number;
+      type: 'diffProject';
+      oldProject: WorkerProjectInput;
+      newProject: WorkerProjectInput;
       options: DiffOptions;
     }
   | {
@@ -25,6 +47,13 @@ export type WorkerResponse =
       id: number;
       ok: true;
       type: 'diff';
+      result: DiffResult;
+      diffMs: number;
+    }
+  | {
+      id: number;
+      ok: true;
+      type: 'diffProject';
       result: DiffResult;
       diffMs: number;
     }
@@ -58,6 +87,32 @@ function ensureInit(): Promise<unknown> {
   return initPromise;
 }
 
+function normalizeDiffResult(raw: unknown): DiffResult {
+  const res = raw as Partial<DiffResult> & {
+    oldImages?: Array<{ path: string; bytes: Uint8Array | number[] }>;
+  };
+  const oldImages: OldImageAsset[] = Array.isArray(res.oldImages)
+    ? res.oldImages.map((img) => ({
+        path: img.path,
+        bytes: img.bytes instanceof Uint8Array ? img.bytes : new Uint8Array(img.bytes),
+      }))
+    : [];
+
+  return {
+    text: res.text ?? '',
+    compilableText: res.compilableText ?? res.text ?? '',
+    isFragment: Boolean(res.isFragment),
+    usesGraphics: Boolean(res.usesGraphics),
+    wrapperHeaderLines: res.wrapperHeaderLines ?? 0,
+    lineMap: Array.isArray(res.lineMap) ? res.lineMap : [],
+    lineMapText: res.lineMapText ?? '',
+    oldImages,
+    flattenWarnings: Array.isArray(res.flattenWarnings) ? res.flattenWarnings : [],
+    sourceFiles: Array.isArray(res.sourceFiles) ? res.sourceFiles : [],
+    lineMapFileIndices: Array.isArray(res.lineMapFileIndices) ? res.lineMapFileIndices : [],
+  };
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   try {
@@ -65,12 +120,29 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (req.type === 'diff') {
       const start = performance.now();
-      const result = run_diff(req.oldTex, req.newTex, req.options) as DiffResult;
+      const raw = run_diff(req.oldTex, req.newTex, req.options);
       const diffMs = performance.now() - start;
+      const result = normalizeDiffResult(raw);
       const response: WorkerResponse = {
         id: req.id,
         ok: true,
         type: 'diff',
+        result,
+        diffMs,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (req.type === 'diffProject') {
+      const start = performance.now();
+      const raw = run_project_diff(req.oldProject, req.newProject, req.options);
+      const diffMs = performance.now() - start;
+      const result = normalizeDiffResult(raw);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        type: 'diffProject',
         result,
         diffMs,
       };

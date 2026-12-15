@@ -1,5 +1,5 @@
-import type { WorkerRequest, WorkerResponse } from './diff-worker';
-import type { DiffOptions, DiffResult } from './types';
+import type { WorkerProjectInput, WorkerRequest, WorkerResponse } from './diff-worker';
+import type { DiffOptions, DiffResult, ProjectTree } from './types';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type WorkerPayload = DistributiveOmit<WorkerRequest, 'id'>;
@@ -11,6 +11,36 @@ interface PendingRequest {
 }
 
 const DEFAULT_WATCHDOG_MS = 15_000;
+const utf8Encoder = new TextEncoder();
+
+function encodeProjectForWorker(project: ProjectTree): {
+  payload: WorkerProjectInput;
+  transferables: Transferable[];
+} {
+  const transferables: Transferable[] = [];
+  const files = project.files.map((file) => {
+    let bytes: Uint8Array;
+    if (file.kind === 'text') {
+      bytes = utf8Encoder.encode(file.text ?? '');
+    } else {
+      // Clone binary bytes so the UI's ProjectTree buffer is never neutered on transfer.
+      bytes = file.bytes ? new Uint8Array(file.bytes) : new Uint8Array();
+    }
+    transferables.push(bytes.buffer);
+    return {
+      path: file.path,
+      bytes,
+    };
+  });
+
+  return {
+    payload: {
+      mainFile: project.mainFile,
+      files,
+    },
+    transferables,
+  };
+}
 
 export class DiffClient {
   private worker: Worker | null = null;
@@ -59,7 +89,11 @@ export class DiffClient {
     }
   }
 
-  private send(request: WorkerPayload, timeoutMs: number): Promise<WorkerResponse> {
+  private send(
+    request: WorkerPayload,
+    timeoutMs: number,
+    transferables: Transferable[] = [],
+  ): Promise<WorkerResponse> {
     const worker = this.ensureWorker();
     const id = this.nextId++;
 
@@ -72,7 +106,11 @@ export class DiffClient {
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
-      worker.postMessage({ ...request, id } as WorkerRequest);
+      if (transferables.length > 0) {
+        worker.postMessage({ ...request, id } as WorkerRequest, transferables);
+      } else {
+        worker.postMessage({ ...request, id } as WorkerRequest);
+      }
     });
   }
 
@@ -101,6 +139,44 @@ export class DiffClient {
 
     if (!response.ok || response.type !== 'diff') {
       throw new Error('Unexpected response from difftexr worker');
+    }
+
+    return {
+      ...response.result,
+      diffMs: response.diffMs,
+    };
+  }
+
+  async diffProject(
+    oldProject: ProjectTree,
+    newProject: ProjectTree,
+    options: DiffOptions,
+  ): Promise<DiffResult & { diffMs: number }> {
+    const timeoutMs =
+      options.timeLimitMs != null
+        ? Math.max(DEFAULT_WATCHDOG_MS, options.timeLimitMs + 5_000)
+        : 30_000;
+
+    const encodedOld = encodeProjectForWorker(oldProject);
+    const encodedNew = encodeProjectForWorker(newProject);
+    const transferables = [...encodedOld.transferables, ...encodedNew.transferables];
+
+    const response = await this.send(
+      {
+        type: 'diffProject',
+        oldProject: encodedOld.payload,
+        newProject: encodedNew.payload,
+        options: {
+          ...options,
+          textCommands: [...options.textCommands],
+        },
+      },
+      timeoutMs,
+      transferables,
+    );
+
+    if (!response.ok || response.type !== 'diffProject') {
+      throw new Error('Unexpected project diff response from difftexr worker');
     }
 
     return {
