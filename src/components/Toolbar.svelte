@@ -1,0 +1,532 @@
+<script lang="ts">
+  import type {
+    BusyTexStage,
+    CitationMarkup,
+    DemoPreset,
+    DiffOptions,
+    DiffStyle,
+    EngineKind,
+    MathMarkup,
+  } from '../lib/types';
+
+  interface Props {
+    presets: DemoPreset[];
+    selectedPresetId: string;
+    options: DiffOptions;
+    wasmVersion: string | null;
+    isDiffing: boolean;
+    diffError: string | null;
+    diffMs: number | null;
+    compileMs: number | null;
+    busyTexStage: BusyTexStage;
+    isCompiling: boolean;
+    engine: EngineKind;
+    supportedEngines: EngineKind[];
+    autoCompile: boolean;
+    canDownloadTex: boolean;
+    canDownloadPdf: boolean;
+    theme: 'light' | 'dark';
+    onselectPreset: (presetId: string) => void;
+    onupdateOption: <K extends keyof DiffOptions>(key: K, value: DiffOptions[K]) => void;
+    onselectEngine: (engine: EngineKind) => void;
+    ontoggleAutoCompile: (enabled: boolean) => void;
+    oncompile: () => void;
+    ondownloadTex: () => void;
+    ondownloadPdf: () => void;
+    ontoggleTheme: () => void;
+  }
+
+  let {
+    presets,
+    selectedPresetId,
+    options,
+    wasmVersion,
+    isDiffing,
+    diffError,
+    diffMs,
+    compileMs,
+    busyTexStage,
+    isCompiling,
+    engine,
+    supportedEngines,
+    autoCompile,
+    canDownloadTex,
+    canDownloadPdf,
+    theme,
+    onselectPreset,
+    onupdateOption,
+    onselectEngine,
+    ontoggleAutoCompile,
+    oncompile,
+    ondownloadTex,
+    ondownloadPdf,
+    ontoggleTheme,
+  }: Props = $props();
+
+  const XCOLOR_SWATCHES: Record<string, string> = {
+    blue: '#2a78d6',
+    red: '#c93b2b',
+    teal: '#0d8078',
+    olive: '#6b7d1e',
+    orange: '#d96b1f',
+    purple: '#7c3aed',
+    magenta: '#c026d3',
+    cyan: '#0891b2',
+    green: '#1d7a46',
+    brown: '#7c4a2d',
+    violet: '#6d28d9',
+    darkgray: '#4a515c',
+    gray: '#7b828d',
+    black: '#14171c',
+  };
+
+  function resolveSwatchColor(raw: string, fallback: string): string {
+    const trimmed = raw.trim();
+    const htmlMatch = /^HTML:([0-9a-fA-F]{6})$/.exec(trimmed);
+    if (htmlMatch) {
+      return `#${htmlMatch[1]}`;
+    }
+    const baseName = trimmed.split('!')[0]?.toLowerCase() ?? '';
+    return XCOLOR_SWATCHES[baseName] ?? fallback;
+  }
+
+  function formatTiming(ms: number): string {
+    if (ms >= 1000) {
+      return `${(ms / 1000).toFixed(2)} s`;
+    }
+    if (ms >= 100) {
+      return `${Math.round(ms)} ms`;
+    }
+    return `${ms.toFixed(1)} ms`;
+  }
+
+  const ADD_PRESETS = [
+    { value: 'blue', hex: '#2a78d6', label: 'blue' },
+    { value: 'teal', hex: '#0d8078', label: 'teal' },
+    { value: 'HTML:1d7a46', hex: '#1d7a46', label: 'HTML:1d7a46' },
+  ] as const;
+
+  const DEL_PRESETS = [
+    { value: 'red', hex: '#c93b2b', label: 'red' },
+    { value: 'orange', hex: '#d96b1f', label: 'orange' },
+    { value: 'HTML:7c3aed', hex: '#7c3aed', label: 'HTML:7c3aed' },
+  ] as const;
+
+  let selectedPreset = $derived(presets.find((p) => p.id === selectedPresetId));
+  let isAddColorError = $derived(Boolean(diffError && /addColou?r/i.test(diffError)));
+  let isDelColorError = $derived(Boolean(diffError && /delColou?r/i.test(diffError)));
+  let addSwatch = $derived(resolveSwatchColor(options.addColor, '#2a78d6'));
+  let delSwatch = $derived(resolveSwatchColor(options.delColor, '#c93b2b'));
+</script>
+
+<header class="toolbar" data-testid="toolbar">
+  <div class="toolbar-row primary-row">
+    <div class="brand-group">
+      <span class="brand-name">difftexr</span>
+      <span
+        class="pill"
+        class:ok={!diffError}
+        class:err={Boolean(diffError)}
+        title={wasmVersion ? `difftexr ${wasmVersion} running in WebAssembly` : 'difftexr WebAssembly worker'}
+        data-testid="wasm-badge"
+      >
+        {isDiffing ? 'WASM …' : wasmVersion ? `WASM ${wasmVersion}` : 'WASM'}
+      </span>
+
+      <label class="field-inline">
+        <span class="field-label">Preset</span>
+        <select
+          class="ctrl-select"
+          aria-label="Preset"
+          data-testid="preset-select"
+          title={selectedPreset?.description ?? 'Choose a built-in LaTeX example'}
+          value={selectedPresetId}
+          onchange={(e) => onselectPreset((e.currentTarget as HTMLSelectElement).value)}
+        >
+          {#each presets as preset (preset.id)}
+            <option value={preset.id}>{preset.name}</option>
+          {/each}
+        </select>
+      </label>
+    </div>
+
+    <div class="actions-group">
+      <div class="timings-group" data-testid="timing-pills">
+        {#if diffMs !== null}
+          <span class="pill" title="Time for difftexr WASM comparison">
+            diff {formatTiming(diffMs)}
+          </span>
+        {/if}
+        {#if compileMs !== null}
+          <span class="pill" title="Time for BusyTeX PDF compilation">
+            pdf {formatTiming(compileMs)}
+          </span>
+        {/if}
+      </div>
+
+      {#if supportedEngines.length > 1}
+        <label class="field-inline">
+          <span class="field-label">Engine</span>
+          <select
+            class="ctrl-select"
+            aria-label="TeX Engine"
+            data-testid="engine-select"
+            value={engine}
+            onchange={(e) => onselectEngine((e.currentTarget as HTMLSelectElement).value as EngineKind)}
+          >
+            {#each supportedEngines as eng (eng)}
+              <option value={eng}>{eng}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+
+      <label class="auto-toggle" title="Automatically recompile PDF after edits">
+        <input
+          type="checkbox"
+          checked={autoCompile}
+          data-testid="auto-compile-toggle"
+          onchange={(e) => ontoggleAutoCompile((e.currentTarget as HTMLInputElement).checked)}
+        />
+        <span>Auto PDF</span>
+      </label>
+
+      <button
+        type="button"
+        class="ctrl-btn primary"
+        data-testid="compile-btn"
+        disabled={isCompiling || busyTexStage === 'loading'}
+        onclick={oncompile}
+      >
+        {#if busyTexStage === 'loading'}
+          Loading TeX…
+        {:else if isCompiling}
+          Compiling…
+        {:else}
+          Compile
+        {/if}
+      </button>
+
+      <div class="download-group">
+        <button
+          type="button"
+          class="ctrl-btn"
+          data-testid="download-tex-btn"
+          disabled={!canDownloadTex}
+          title="Download marked-up diff.tex"
+          onclick={ondownloadTex}
+        >
+          ↓ diff.tex
+        </button>
+        <button
+          type="button"
+          class="ctrl-btn"
+          data-testid="download-pdf-btn"
+          disabled={!canDownloadPdf}
+          title="Download compiled diff.pdf"
+          onclick={ondownloadPdf}
+        >
+          ↓ diff.pdf
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="ctrl-btn"
+        data-testid="theme-toggle-btn"
+        aria-label="Toggle color theme"
+        title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+        onclick={ontoggleTheme}
+      >
+        {theme === 'dark' ? '☀ Light' : '☾ Dark'}
+      </button>
+    </div>
+  </div>
+
+  <div class="toolbar-row options-row">
+    <div class="options-controls">
+      <label class="field-inline">
+        <span class="field-label mono">--style</span>
+        <select
+          class="ctrl-select mono"
+          aria-label="Style"
+          data-testid="style-select"
+          value={options.style}
+          onchange={(e) =>
+            onupdateOption('style', (e.currentTarget as HTMLSelectElement).value as DiffStyle)}
+        >
+          <option value="underline">underline</option>
+          <option value="cfont">cfont</option>
+        </select>
+      </label>
+
+      <label class="field-inline">
+        <span class="field-label mono">--math-markup</span>
+        <select
+          class="ctrl-select mono"
+          aria-label="Math markup"
+          data-testid="math-markup-select"
+          value={options.mathMarkup}
+          onchange={(e) =>
+            onupdateOption('mathMarkup', (e.currentTarget as HTMLSelectElement).value as MathMarkup)}
+        >
+          <option value="whole">whole</option>
+          <option value="fine">fine</option>
+        </select>
+      </label>
+
+      <label class="field-inline">
+        <span class="field-label mono">--citation-markup</span>
+        <select
+          class="ctrl-select mono"
+          aria-label="Citation markup"
+          data-testid="citation-markup-select"
+          value={options.citationMarkup}
+          onchange={(e) =>
+            onupdateOption(
+              'citationMarkup',
+              (e.currentTarget as HTMLSelectElement).value as CitationMarkup,
+            )}
+        >
+          <option value="whole">whole</option>
+          <option value="keys">keys</option>
+          <option value="off">off</option>
+        </select>
+      </label>
+
+      <div class="field-inline">
+        <label class="field-inline">
+          <span class="field-label mono">--add-color</span>
+          <span class="color-input-wrap">
+            <span class="color-dot" style:background={addSwatch} aria-hidden="true"></span>
+            <input
+              type="text"
+              list="difftexr-add-colors"
+              class="ctrl-input mono-input color-text-input"
+              class:invalid={isAddColorError}
+              aria-label="Add color"
+              data-testid="add-color-input"
+              spellcheck="false"
+              placeholder="blue or HTML:1f77b4"
+              value={options.addColor}
+              oninput={(e) => onupdateOption('addColor', (e.currentTarget as HTMLInputElement).value)}
+            />
+          </span>
+        </label>
+        <div class="swatch-presets" role="group" aria-label="Add color presets">
+          {#each ADD_PRESETS as p (p.value)}
+            <button
+              type="button"
+              class="swatch-btn"
+              class:selected={options.addColor === p.value}
+              style:background={p.hex}
+              title={`Set --add-color to ${p.label}`}
+              aria-label={`Add color preset ${p.label}`}
+              onclick={() => onupdateOption('addColor', p.value)}
+            ></button>
+          {/each}
+        </div>
+      </div>
+
+      <datalist id="difftexr-add-colors">
+        <option value="blue"></option>
+        <option value="teal"></option>
+        <option value="olive"></option>
+        <option value="blue!70!black"></option>
+        <option value="HTML:1f77b4"></option>
+        <option value="HTML:1d7a46"></option>
+      </datalist>
+
+      <div class="field-inline">
+        <label class="field-inline">
+          <span class="field-label mono">--del-color</span>
+          <span class="color-input-wrap">
+            <span class="color-dot" style:background={delSwatch} aria-hidden="true"></span>
+            <input
+              type="text"
+              list="difftexr-del-colors"
+              class="ctrl-input mono-input color-text-input"
+              class:invalid={isDelColorError}
+              aria-label="Delete color"
+              data-testid="del-color-input"
+              spellcheck="false"
+              placeholder="red or HTML:d62728"
+              value={options.delColor}
+              oninput={(e) => onupdateOption('delColor', (e.currentTarget as HTMLInputElement).value)}
+            />
+          </span>
+        </label>
+        <div class="swatch-presets" role="group" aria-label="Delete color presets">
+          {#each DEL_PRESETS as p (p.value)}
+            <button
+              type="button"
+              class="swatch-btn"
+              class:selected={options.delColor === p.value}
+              style:background={p.hex}
+              title={`Set --del-color to ${p.label}`}
+              aria-label={`Delete color preset ${p.label}`}
+              onclick={() => onupdateOption('delColor', p.value)}
+            ></button>
+          {/each}
+        </div>
+      </div>
+
+      <datalist id="difftexr-del-colors">
+        <option value="red"></option>
+        <option value="orange"></option>
+        <option value="purple"></option>
+        <option value="red!70!black"></option>
+        <option value="HTML:d62728"></option>
+        <option value="HTML:b4441f"></option>
+      </datalist>
+    </div>
+
+    {#if diffError}
+      <div class="diff-error-wrap" role="alert" data-testid="diff-error-badge">
+        <span class="pill err">{diffError}</span>
+      </div>
+    {:else if selectedPreset?.description}
+      <span class="preset-desc">{selectedPreset.description}</span>
+    {/if}
+  </div>
+</header>
+
+<style>
+  .toolbar {
+    background: var(--surface);
+    border-bottom: 1px solid var(--rule);
+    padding: 7px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .toolbar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    flex-wrap: wrap;
+  }
+
+  .brand-group,
+  .actions-group,
+  .options-controls,
+  .timings-group,
+  .download-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .download-group {
+    gap: 5px;
+  }
+
+  .brand-name {
+    font-size: 16.5px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    color: var(--fg);
+  }
+
+  .field-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .field-label {
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .auto-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12.5px;
+    color: var(--fg-2);
+    cursor: pointer;
+    user-select: none;
+    padding: 0 4px;
+  }
+
+  .auto-toggle input {
+    accent-color: var(--bar);
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .color-input-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .color-dot {
+    position: absolute;
+    left: 7px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    border: 1px solid rgba(0, 0, 0, 0.18);
+    pointer-events: none;
+  }
+
+  .color-text-input {
+    width: 112px;
+    padding-left: 21px;
+  }
+
+  .swatch-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .swatch-btn {
+    width: 14px;
+    height: 14px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid rgba(0, 0, 0, 0.22);
+    cursor: pointer;
+    transition: transform 0.1s ease, box-shadow 0.1s ease;
+  }
+
+  .swatch-btn:hover {
+    transform: scale(1.12);
+  }
+
+  .swatch-btn.selected {
+    box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--fg);
+  }
+
+  .options-row {
+    padding-top: 5px;
+    border-top: 1px solid var(--rule);
+  }
+
+  .preset-desc {
+    font-size: 12px;
+    color: var(--muted);
+    margin-left: auto;
+  }
+
+  .diff-error-wrap {
+    margin-left: auto;
+    max-width: 100%;
+  }
+
+  .diff-error-wrap .pill {
+    white-space: normal;
+    height: auto;
+    min-height: 22px;
+    padding: 2px 9px;
+    line-height: 1.35;
+  }
+</style>

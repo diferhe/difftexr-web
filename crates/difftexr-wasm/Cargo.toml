@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "difftexr-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "WebAssembly bindings for difftexr"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+difftexr = { path = "../..", default-features = false, features = ["wasm-time"] }
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
