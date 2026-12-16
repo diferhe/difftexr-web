@@ -27,18 +27,25 @@ import {
 } from '../src/lib/bib-merge.ts';
 import {
   TexCompiler,
+  PRECOMPILED_FMT_DIR,
+  collectPreambleDependencies,
   collectReachableTexSources,
   decodeSyncTexPayload,
   detectBibBackend,
+  extractPrecompiledPreamblePlan,
+  findDocumentBeginOffset,
   formatBiberBasenameCollisionError,
+  hasUnsafePreambleConstruct,
   parseTeXDiagnostics,
   stripTexComments,
 } from '../src/lib/busytex.ts';
+import { MAX_PREAMBLE_BYTES } from '../src/lib/preamble-cache.ts';
 import {
   extractPdfPageMediaBoxes,
   extractPdfPageMediaBoxesDetailed,
 } from '../src/lib/pdf-boxes.ts';
 import {
+  LIVE_DRAFT_COMPILE_DEBOUNCE_MS,
   classifyLiveCompileError,
   computeBibFingerprint,
   computeGentleScrollTarget,
@@ -3611,4 +3618,975 @@ test('Live Preview turn-11/12 fixes: cancellable BusyTexRunner init + cache path
       encoding: 'utf8',
     });
   }
+});
+
+test('Precompiled preamble planning: TeX-aware split, safety checks, dependency hashing, and line-preserving padding', () => {
+  assert.equal(LIVE_DRAFT_COMPILE_DEBOUNCE_MS, 110);
+
+  // 1. findDocumentBeginOffset ignores comments, escaped sequences, brace groups, \verb, and verbatim/comment envs
+  const trickyTex = [
+    '\\documentclass[11pt]{article}',
+    '% \\begin{document} inside comment',
+    '\\newcommand{\\fakeOne}{\\begin{document}}',
+    '\\def\\fakeTwo{\\begin{document}}',
+    '% trailing \\\\begin{document} after escaped backslash in text \\\\begin{document}',
+    '\\newcommand{\\vshow}{\\verb|\\begin{document}| \\verb*+{\\begin{document}}+}',
+    '\\begin{comment}',
+    '\\begin{document}',
+    '\\end{comment}',
+    '\\begin{verbatim*}',
+    '\\begin{document}',
+    '\\end{verbatim*}',
+    '\\usepackage{xcolor}\\begin{document}',
+    'Body line one.',
+    '\\end{document}',
+  ].join('\n');
+
+  const offset = findDocumentBeginOffset(trickyTex);
+  assert.ok(offset > 0);
+  assert.equal(trickyTex.slice(offset).startsWith('\\begin{document}'), true);
+  assert.equal(trickyTex.slice(0, offset).endsWith('\\usepackage{xcolor}'), true);
+
+  // Escaped \\ followed immediately by \begin{document} outside braces is a real \\ line break + \begin{document}
+  const oddBackslashTex = '\\documentclass{article}\n\\\\\\begin{document}\nHi\n\\end{document}\n';
+  const oddOff = findDocumentBeginOffset(oddBackslashTex);
+  assert.equal(oddBackslashTex.slice(oddOff).startsWith('\\begin{document}'), true);
+
+  // Even backslashes (\\begin{document}) is NOT \begin{document}
+  const evenBackslashTex = '\\documentclass{article}\n\\\\begin{document}\n\\begin{document}\nHi\n\\end{document}\n';
+  const evenOff = findDocumentBeginOffset(evenBackslashTex);
+  assert.equal(evenOff, evenBackslashTex.lastIndexOf('\\begin{document}'));
+
+  // Fragment without \begin{document} returns -1
+  assert.equal(findDocumentBeginOffset('\\section{Notes}\nJust text.\n'), -1);
+
+  // 2. hasUnsafePreambleConstruct: allows standard + difftexr graphics preamble, blocks unsafe constructs
+  const safeDifftexrPreamble = [
+    '\\documentclass[11pt]{article}',
+    '\\usepackage[T1]{fontenc}',
+    '\\usepackage{graphicx,xcolor,ulem}',
+    '\\DeclareRobustCommand\\DIFgraphicsold[2][]{%',
+    '  \\includegraphics[#1,totalheight=\\DIF@oldheight,keepaspectratio]{#2}}',
+    '\\DeclareRobustCommand\\DIFgraphicspair[2]{\\begingroup\\sbox\\DIF@graphicsbox{#2}\\endgroup}',
+    '\\AtBeginDocument{\\hypersetup{allcolors=blue}}',
+  ].join('\n');
+  assert.equal(hasUnsafePreambleConstruct(safeDifftexrPreamble), false);
+
+  for (const unsafe of [
+    '\\section{No docclass}',
+    '\\documentclass{article}\n\\begin{filecontents*}{refs.bib}\n@book{a,title={T}}\n\\end{filecontents*}',
+    '\\documentclass{article}\n\\newwrite\\myout\\openout\\myout=out.txt',
+    '\\documentclass{article}\n\\closeout\\myout',
+    '\\documentclass{article}\n\\write18{echo hi}',
+    '\\documentclass{article}\n\\immediate\\write\\myout{hi}',
+    '\\documentclass{article}\n\\dump',
+    '\\documentclass{article}\n\\endinput',
+    '\\DocumentMetadata{}\n\\documentclass{article}',
+    '\\documentclass{article}\n\\end{document}',
+    '\\documentclass{article}\n\\catcode`\\%=12',
+    '\\documentclass{article}\n\\catcode37=12',
+    '\\documentclass{article}\n\\catcode"25=12',
+    "\\documentclass{article}\n\\catcode'45=12",
+    '\\documentclass{article}\n\\newsavebox\\mybox\\sbox\\mybox{\\includegraphics{fig.png}}',
+    '\\documentclass{article}\n\\savebox{\\mybox}{hi}',
+    '\\documentclass{article}\n\\setbox0=\\hbox{hi}',
+    '\\documentclass{article}\n\\includegraphics{logo.png}',
+    '\\documentclass{article}\n\\pgfdeclareimage{logo}{logo.png}',
+    '\\documentclass{article}\n' + 'x'.repeat(MAX_PREAMBLE_BYTES + 1),
+  ]) {
+    assert.equal(hasUnsafePreambleConstruct(unsafe), true, `Expected unsafe preamble to be rejected: ${unsafe.slice(0, 80)}`);
+  }
+
+  // Escaped % comment containing \dump is ignored
+  assert.equal(
+    hasUnsafePreambleConstruct('\\documentclass{article}\n% \\dump \\write18{x}\n\\usepackage{xcolor}\n'),
+    false,
+  );
+
+  // 3. collectPreambleDependencies & extractPrecompiledPreamblePlan
+  const basePre = [
+    '\\documentclass{mycustomcls}',
+    '\\usepackage{pkgA, pkgB}',
+    '\\input{macros/pre-macros}',
+  ].join('\n');
+  const fullCrlf = `${basePre.replace(/\n/g, '\r\n')}\r\n\\begin{document}\r\n\\input{sections/intro}\r\nHello.\r\n\\end{document}\r\n`;
+
+  const projectFilesV1 = [
+    { path: 'sub/mycustomcls.cls', content: '\\ProvidesClass{mycustomcls}\\LoadClass{article}' },
+    { path: 'sub/pkgB.sty', content: '\\ProvidesPackage{pkgB}\\RequirePackage{nestedpkg}' },
+    { path: 'sub/nestedpkg.sty', content: '\\ProvidesPackage{nestedpkg}\\newcommand{\\x}{1}' },
+    { path: 'sub/macros/pre-macros.tex', content: '\\newcommand{\\myM}{A}' },
+    { path: 'sub/sections/intro.tex', content: '\\section{Intro v1}' },
+  ];
+
+  const deps = collectPreambleDependencies(basePre, projectFilesV1, 'sub/diff.tex');
+  assert.deepEqual(
+    deps.map((d) => d.path),
+    ['sub/macros/pre-macros.tex', 'sub/mycustomcls.cls', 'sub/nestedpkg.sty', 'sub/pkgB.sty'],
+  );
+
+  // Unsupported engine / fragment returns null
+  assert.equal(extractPrecompiledPreamblePlan(fullCrlf, projectFilesV1, 'sub/diff.tex', 'xelatex'), null);
+  assert.equal(extractPrecompiledPreamblePlan('\\section{Frag}\nHi\n', [], 'diff.tex', 'pdflatex'), null);
+
+  const planV1 = extractPrecompiledPreamblePlan(fullCrlf, projectFilesV1, 'sub/diff.tex', 'pdflatex');
+  assert.ok(planV1);
+  assert.equal(planV1.jobStem, 'diff');
+  assert.equal(planV1.prefixNewlines, 3);
+  assert.equal(planV1.paddedBody.startsWith('%\n%\n%\n\\begin{document}'), true);
+  assert.equal(
+    fullCrlf.split(/\r\n|\r|\n/).findIndex((l) => l.startsWith('\\begin{document}')),
+    planV1.paddedBody.split(/\r\n|\r|\n/).findIndex((l) => l.startsWith('\\begin{document}')),
+  );
+
+  // Editing body-only sections/intro.tex preserves preamble key!
+  const bodyEditedFiles = projectFilesV1.map((f) =>
+    f.path === 'sub/sections/intro.tex' ? { ...f, content: '\\section{Intro v2 with edits}' } : f,
+  );
+  const fullCrlfBodyEdited = fullCrlf.replace('Hello.', 'Hello updated world.');
+  const planBodyEdited = extractPrecompiledPreamblePlan(fullCrlfBodyEdited, bodyEditedFiles, 'sub/diff.tex', 'pdflatex');
+  assert.ok(planBodyEdited);
+  assert.equal(planBodyEdited.key, planV1.key);
+  assert.notEqual(planBodyEdited.sourceHash, planV1.sourceHash);
+
+  // Editing local .sty, .cls, preamble \input, mainDir, or jobStem invalidates preamble key!
+  const styEditedFiles = projectFilesV1.map((f) =>
+    f.path === 'sub/pkgB.sty' ? { ...f, content: '\\ProvidesPackage{pkgB}\\newcommand{\\x}{2}' } : f,
+  );
+  const planStyEdited = extractPrecompiledPreamblePlan(fullCrlf, styEditedFiles, 'sub/diff.tex', 'pdflatex');
+  assert.ok(planStyEdited && planStyEdited.key !== planV1.key);
+
+  const macroInputEdited = projectFilesV1.map((f) =>
+    f.path === 'sub/macros/pre-macros.tex' ? { ...f, content: '\\newcommand{\\myM}{B}' } : f,
+  );
+  const planMacroEdited = extractPrecompiledPreamblePlan(fullCrlf, macroInputEdited, 'sub/diff.tex', 'pdflatex');
+  assert.ok(planMacroEdited && planMacroEdited.key !== planV1.key);
+
+  const planDifferentStem = extractPrecompiledPreamblePlan(fullCrlf, projectFilesV1, 'sub/other.tex', 'pdflatex');
+  assert.ok(planDifferentStem && planDifferentStem.key !== planV1.key);
+
+  const planRootDir = extractPrecompiledPreamblePlan(fullCrlf, projectFilesV1, 'diff.tex', 'pdflatex');
+  assert.ok(planRootDir && planRootDir.key !== planV1.key);
+});
+
+test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async () => {
+  const captureScriptPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../public/busytex-aux-capture.js',
+  );
+  const captureScriptSrc = readFileSync(captureScriptPath, 'utf8');
+
+  function makeFakeBusytexWorkerEnv(handlerFn) {
+    const headerSize = 64;
+    const initialHeapSize = 128;
+    const vfs = new Map();
+    const rootNode = { name: '/', parent: null, mode: 0o040755, mount: null, contents: {} };
+    rootNode.parent = rootNode;
+    const rootMount = { mountpoint: '/', root: rootNode };
+    const projMount = { mountpoint: '/proj', root: null };
+
+    const splitNorm = (raw) => {
+      const clean = String(raw || '').replace(/\\/g, '/').replace(/\/+/g, '/');
+      if (clean === '/' || !clean) return [];
+      return clean.replace(/^\//, '').replace(/\/$/, '').split('/').filter(Boolean);
+    };
+
+    const makeDirNode = (parent, name, mount) => ({
+      name,
+      parent,
+      mode: 0o040755,
+      mount,
+      contents: {},
+    });
+
+    const getParentAndName = (p) => {
+      const parts = splitNorm(p);
+      if (parts.length === 0) return { parent: null, name: '' };
+      return { parent: '/' + parts.slice(0, -1).join('/'), name: parts[parts.length - 1] };
+    };
+
+    vfs.set('/', { kind: 'dir', node: rootNode });
+    let cwd = '/proj';
+
+    const MEMFS = {
+      createNode(parent, name, mode) {
+        const isDir = (mode & 0o170000) === 0o040000;
+        const node = {
+          name,
+          parent,
+          mode,
+          mount: parent?.mount || rootMount,
+          contents: isDir ? {} : new Uint8Array(0),
+        };
+        if (parent && parent.contents && typeof parent.contents === 'object') {
+          parent.contents[name] = node;
+        }
+        return node;
+      },
+      node_ops: {
+        rename(oldNode, newDir, newName) {
+          if (oldNode.parent && oldNode.parent.contents) {
+            delete oldNode.parent.contents[oldNode.name];
+          }
+          newDir.contents[newName] = oldNode;
+          oldNode.name = newName;
+          oldNode.parent = newDir;
+        },
+        unlink(parent, name) {
+          delete parent.contents[name];
+        },
+      },
+      ops_table: { dir: { node: null } },
+    };
+    MEMFS.ops_table.dir.node = {
+      rename: MEMFS.node_ops.rename,
+      unlink: MEMFS.node_ops.unlink,
+    };
+
+    const resolveAbs = (p) => {
+      if (!p) return cwd;
+      if (p.startsWith('/')) return '/' + splitNorm(p).join('/');
+      return '/' + splitNorm(`${cwd}/${p}`).join('/');
+    };
+
+    const ensureParentNode = (absPath) => {
+      const parts = splitNorm(absPath);
+      let curPath = '';
+      let parentNode = rootNode;
+      for (let i = 0; i < parts.length - 1; i++) {
+        curPath += '/' + parts[i];
+        let rec = vfs.get(curPath);
+        if (!rec) {
+          const mount = curPath === '/proj' ? projMount : parentNode.mount;
+          const dirNode = makeDirNode(parentNode, parts[i], mount);
+          if (curPath === '/proj') projMount.root = dirNode;
+          parentNode.contents[parts[i]] = dirNode;
+          rec = { kind: 'dir', node: dirNode };
+          vfs.set(curPath, rec);
+        }
+        parentNode = rec.node;
+      }
+      return { parentPath: curPath || '/', parentNode, leafName: parts[parts.length - 1] };
+    };
+
+    const FS = {
+      filesystems: { MEMFS },
+      analyzePath(p) {
+        const abs = resolveAbs(p);
+        const rec = vfs.get(abs);
+        return { exists: Boolean(rec), object: rec ? rec.node : null };
+      },
+      mkdir(p) {
+        const abs = resolveAbs(p);
+        if (vfs.has(abs)) return;
+        const { parentNode, leafName } = ensureParentNode(abs);
+        const mount = abs === '/proj' ? projMount : parentNode.mount;
+        const node = MEMFS.createNode(parentNode, leafName, 0o040755);
+        node.mount = mount;
+        if (abs === '/proj') projMount.root = node;
+        vfs.set(abs, { kind: 'dir', node });
+      },
+      mount(_fs, _opts, mp) {
+        const abs = resolveAbs(mp);
+        const { parentNode, leafName } = ensureParentNode(abs);
+        const node = makeDirNode(parentNode, leafName, projMount);
+        projMount.root = node;
+        parentNode.contents[leafName] = node;
+        vfs.set(abs, { kind: 'dir', node });
+      },
+      unmount(mp) {
+        const abs = resolveAbs(mp);
+        const prefix = abs + '/';
+        for (const k of Array.from(vfs.keys())) {
+          if (k === abs || k.startsWith(prefix)) vfs.delete(k);
+        }
+        const { parentPath, name } = getParentAndName(abs);
+        const parentRec = vfs.get(parentPath);
+        if (parentRec && parentRec.node.contents) delete parentRec.node.contents[name];
+        projMount.root = null;
+      },
+      chdir(p) {
+        cwd = resolveAbs(p);
+      },
+      readdir(p) {
+        const abs = resolveAbs(p);
+        const rec = vfs.get(abs);
+        if (!rec || rec.kind !== 'dir') throw new Error(`ENOTDIR: ${p}`);
+        return Object.keys(rec.node.contents);
+      },
+      stat(p) {
+        const abs = resolveAbs(p);
+        const rec = vfs.get(abs);
+        if (!rec) throw new Error(`ENOENT: ${p}`);
+        return {
+          mode: rec.node.mode,
+          size: rec.kind === 'file' ? rec.data.byteLength : 0,
+        };
+      },
+      lstat(p) {
+        return FS.stat(p);
+      },
+      isDir: (m) => (m & 0o170000) === 0o040000,
+      isLink: () => false,
+      isFile: (m) => (m & 0o170000) === 0o100000,
+      writeFile(p, data) {
+        const abs = resolveAbs(p);
+        const { parentPath } = getParentAndName(abs);
+        if (parentPath && parentPath !== '/' && !vfs.has(parentPath)) {
+          throw new Error(`ENOENT: missing parent dir ${parentPath}`);
+        }
+        const { parentNode, leafName } = ensureParentNode(abs);
+        const bytes =
+          typeof data === 'string'
+            ? encoder.encode(data)
+            : data instanceof Uint8Array
+              ? new Uint8Array(data)
+              : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        const existing = vfs.get(abs);
+        if (existing && existing.kind === 'file') {
+          existing.data = bytes;
+          existing.node.contents = bytes;
+          return;
+        }
+        const node = MEMFS.createNode(parentNode, leafName, 0o100644);
+        node.contents = bytes;
+        vfs.set(abs, { kind: 'file', node, data: bytes });
+      },
+      readFile(p, opts) {
+        const abs = resolveAbs(p);
+        const rec = vfs.get(abs);
+        if (!rec || rec.kind !== 'file') throw new Error(`ENOENT: ${p}`);
+        if (opts && opts.encoding === 'utf8') {
+          return new TextDecoder().decode(rec.data);
+        }
+        return new Uint8Array(rec.data);
+      },
+      unlink(p) {
+        const abs = resolveAbs(p);
+        const rec = vfs.get(abs);
+        if (!rec) throw new Error(`ENOENT: ${p}`);
+        if (rec.node.parent) MEMFS.node_ops.unlink(rec.node.parent, rec.node.name);
+        vfs.delete(abs);
+      },
+      rename(oldP, newP) {
+        const oldAbs = resolveAbs(oldP);
+        const newAbs = resolveAbs(newP);
+        const rec = vfs.get(oldAbs);
+        if (!rec) throw new Error(`ENOENT: ${oldP}`);
+        const { parentNode, leafName } = ensureParentNode(newAbs);
+        MEMFS.node_ops.rename(rec.node, parentNode, leafName);
+        vfs.delete(oldAbs);
+        vfs.set(newAbs, rec);
+      },
+    };
+
+    const PATH = {
+      join: (...parts) => '/' + splitNorm(parts.join('/')).join('/'),
+      basename: (p) => {
+        const norm = String(p).replace(/\\/g, '/');
+        const idx = norm.lastIndexOf('/');
+        return idx === -1 ? norm : norm.slice(idx + 1);
+      },
+      dirname: (p) => {
+        const norm = String(p).replace(/\\/g, '/');
+        const idx = norm.lastIndexOf('/');
+        return idx === -1 ? '.' : norm.slice(0, idx) || '/';
+      },
+    };
+
+    const mod = {
+      FS,
+      PATH,
+      ENV: {},
+      HEAPU8: new Uint8Array(initialHeapSize),
+      callMainWithRedirects(cmd) {
+        // Grow heap & dirty memory during execution to verify pristine header restore + tail zeroing
+        if (mod.HEAPU8.byteLength < initialHeapSize + 32) {
+          mod.HEAPU8 = new Uint8Array(initialHeapSize + 32);
+        }
+        mod.HEAPU8.fill(0xaa);
+        return handlerFn({ cmd, FS, PATH, cwd, vfs, mod });
+      },
+    };
+    for (let i = 0; i < headerSize; i++) {
+      mod.HEAPU8[i] = (i * 7 + 3) & 0xff;
+    }
+
+    const callsLog = [];
+    const pipeline = {
+      constructor: { VerboseSilent: 'silent', VerboseInfo: 'info', VerboseDebug: 'debug' },
+      project_dir: '/proj',
+      mem_header_size: headerSize,
+      fmt: { pdftex: '/texlive/pdflatex.fmt', xetex: '/texlive/xelatex.fmt' },
+      texmflog: '/tmp/texmf.log',
+      missfontlog: 'missfont.log',
+      verbose_args: { silent: { pdftex: [], xetex: [], bibtex8: [], xdvipdfmx: [], biber: [] } },
+      error_messages_fatal: ['Fatal error occurred', '! Undefined control sequence.'],
+      error_messages_all: ['Fatal error occurred', '! Undefined control sequence.', 'no output PDF file produced', 'No pages of output.'],
+      rerun_patterns: ['Rerun to get', 'Label(s) may have changed', 'There were undefined references'],
+      max_tex_passes: 3,
+      supported_drivers: ['pdftex_bibtex8', 'xetex_bibtex8_dvipdfmx'],
+      bibtex_resolver: { resolve: () => false, resolve_backend: () => 'bibtex8' },
+      data_package_resolver: {
+        data_packages_js: [],
+        async resolve() { return {}; },
+      },
+      env: {},
+      Module: Promise.resolve(mod),
+      preload: true,
+      biber: null,
+      print() {},
+      remove(fsObj, p) {
+        if (fsObj.analyzePath(p).exists) fsObj.unlink(p);
+      },
+      read_all_text(fsObj, p) {
+        return fsObj.analyzePath(p).exists ? fsObj.readFile(p, { encoding: 'utf8' }).trim() : '';
+      },
+      read_all_bytes(fsObj, p) {
+        return fsObj.analyzePath(p).exists ? fsObj.readFile(p, { encoding: 'binary' }) : new Uint8Array();
+      },
+      mkdir_p(fsObj, pathObj, dirpath, dirs = new Set()) {
+        if (!dirpath || dirpath === '/' || dirs.has(dirpath)) return;
+        this.mkdir_p(fsObj, pathObj, pathObj.dirname(dirpath), dirs);
+        if (!fsObj.analyzePath(dirpath).exists) fsObj.mkdir(dirpath);
+        dirs.add(dirpath);
+      },
+      reload_module_if_needed() {
+        return this.Module;
+      },
+      async compile(...cargs) {
+        callsLog.push(cargs);
+        throw new Error('origCompile should not run for accelerated pipelines');
+      },
+    };
+
+    const posted = [];
+    const workerGlobal = {
+      pipeline,
+      onmessage: async ({ data }) => {
+        if (data?.files && pipeline) {
+          return await pipeline.compile(
+            data.files,
+            data.main_tex_path,
+            data.bibtex,
+            data.biber,
+            data.makeindex,
+            data.rerun,
+            data.verbose,
+            data.driver,
+            data.data_packages_js || [],
+          );
+        }
+      },
+      postMessage: (m) => posted.push(m),
+    };
+    workerGlobal.self = workerGlobal;
+    runInNewContext(captureScriptSrc, workerGlobal);
+    return { workerGlobal, pipeline, mod, FS, vfs, posted };
+  }
+
+  // Test Part A: Convergence loop (1-pass trivial, 2-pass TOC without rerun log, bibtex8 + converge, header reset) + LRU + dump/fmt fallbacks
+  let docBehavior = 'trivial';
+  let observedCmds = [];
+  let userFilesPreserved = false;
+  let dumpedFmtSize = 256;
+  const env = makeFakeBusytexWorkerEnv(({ cmd, FS, cwd }) => {
+    observedCmds.push(cmd.join(' '));
+    const tool = cmd[0];
+    if (cmd.includes('-ini')) {
+      const outDirArg = cmd.find((a) => a.startsWith('--output-directory='));
+      const outDir = outDirArg ? outDirArg.slice('--output-directory='.length) : cwd;
+      const jobArg = cmd.find((a) => a.startsWith('--jobname='));
+      const job = jobArg ? jobArg.slice('--jobname='.length) : 'pre';
+      // Verify user files in source_dir were NOT touched during dump!
+      userFilesPreserved =
+        FS.analyzePath(`${cwd}/preamble.tex`).exists &&
+        FS.readFile(`${cwd}/preamble.tex`, { encoding: 'utf8' }) === 'USER_PREAMBLE' &&
+        FS.analyzePath(`${cwd}/diff.fmt`).exists &&
+        FS.readFile(`${cwd}/diff.fmt`, { encoding: 'utf8' }) === 'USER_FMT';
+      if (docBehavior === 'dump-fail') {
+        FS.writeFile(`${outDir}/${job}.log`, '! Emergency stop.');
+        return { exit_code: 1, stdout: '! Emergency stop.', stderr: '' };
+      }
+      FS.writeFile(`${outDir}/${job}.fmt`, new Uint8Array(dumpedFmtSize).fill(42));
+      FS.writeFile(`${outDir}/${job}.log`, 'Beginning to dump on file');
+      return { exit_code: 0, stdout: 'Beginning to dump', stderr: '' };
+    }
+
+    if (tool === 'bibtex8') {
+      FS.writeFile(`${cwd}/diff.bbl`, '\\begin{thebibliography}{1}\\bibitem{k}Ref\\end{thebibliography}');
+      FS.writeFile(`${cwd}/diff.blg`, 'Done');
+      return { exit_code: 0, stdout: 'bibtex8 ok', stderr: '' };
+    }
+    if (tool === 'xdvipdfmx') {
+      FS.writeFile(`${cwd}/diff.pdf`, new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+      return { exit_code: 0, stdout: '', stderr: '' };
+    }
+
+    const fmtIdx = cmd.indexOf('--fmt');
+    const usingCustomFmt = fmtIdx !== -1 && cmd[fmtIdx + 1].startsWith(PRECOMPILED_FMT_DIR + '/');
+    const texFile = cmd[cmd.length - 1];
+    const stem = texFile.replace(/\.tex$/, '');
+
+    if (usingCustomFmt && docBehavior === 'fmt-corrupt') {
+      return { exit_code: 1, stdout: 'Fatal format file error; I\'m stymied', stderr: '' };
+    }
+    if (docBehavior === 'body-error') {
+      FS.writeFile(`${cwd}/${stem}.log`, `(./${texFile}\n! Undefined control sequence.\nl.4 \\badcmd\n`);
+      return { exit_code: 1, stdout: `! Undefined control sequence.\n`, stderr: '' };
+    }
+
+    const passCount = observedCmds.filter((c) => c.startsWith('pdflatex ') || c.startsWith('xelatex ')).length;
+    if (docBehavior === 'toc-no-log') {
+      FS.writeFile(`${cwd}/${stem}.aux`, '\\relax \n\\@writefile{toc}{\\contentsline {section}{One}{1}}\n\\gdef \\@abspage@last{1}\n');
+      FS.writeFile(`${cwd}/${stem}.toc`, '\\contentsline {section}{One}{1}\n');
+      FS.writeFile(`${cwd}/${stem}.log`, `(./${texFile}\nOutput written on ${stem}.pdf`);
+    } else if (docBehavior === 'unstable-aux') {
+      FS.writeFile(`${cwd}/${stem}.aux`, passCount === 1 ? '\\newlabel{a}{{1}{1}}\n' : '\\newlabel{a}{{1}{2}}\n');
+      FS.writeFile(`${cwd}/${stem}.log`, passCount === 1 ? `(./${texFile}\nLaTeX Warning: Label(s) may have changed.` : `(./${texFile}\nDone.`);
+    } else {
+      FS.writeFile(`${cwd}/${stem}.aux`, '\\relax \n\\@writefile{toc}{\\contentsline {section}{\\numberline {1}Intro}{1}{}}\n\\gdef \\@abspage@last{1}\n');
+      FS.writeFile(`${cwd}/${stem}.log`, `(./${texFile}\nOutput written on ${stem}.pdf`);
+    }
+
+    if (tool === 'xelatex') {
+      FS.writeFile(`${cwd}/${stem}.xdv`, new Uint8Array([1, 2, 3]));
+    } else {
+      FS.writeFile(`${cwd}/${stem}.pdf`, new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+      FS.writeFile(`${cwd}/${stem}.synctex.gz`, new Uint8Array([0x1f, 0x8b]));
+    }
+    return { exit_code: 0, stdout: 'ok', stderr: '' };
+  });
+
+  // 1. Trivial pdflatex converges in 1 pass; xelatex converges in 1 xelatex + 1 xdvipdfmx pass; header captured once & tail zeroed!
+  observedCmds = [];
+  const resTrivialPdf = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n' }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    true,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(resTrivialPdf.exit_code, 0);
+  assert.equal(observedCmds.length, 1);
+  // Check memory header restored & tail zeroed!
+  assert.equal(env.mod.HEAPU8[0], 3);
+  assert.equal(env.mod.HEAPU8[63], (63 * 7 + 3) & 0xff);
+  assert.equal(env.mod.HEAPU8[64], 0);
+  assert.equal(env.mod.HEAPU8[159], 0);
+
+  observedCmds = [];
+  const resTrivialXe = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n' }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    true,
+    'silent',
+    'xetex_bibtex8_dvipdfmx',
+  );
+  assert.equal(resTrivialXe.exit_code, 0);
+  assert.deepEqual(observedCmds.map((c) => c.split(' ')[0]), ['xelatex', 'xdvipdfmx']);
+
+  // 2. TOC written without rerun warning triggers 2nd pass automatically and stops cleanly!
+  docBehavior = 'toc-no-log';
+  observedCmds = [];
+  const resToc = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: '\\documentclass{article}\n\\begin{document}\n\\tableofcontents\n\\section{One}\n\\end{document}\n' }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    true,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(resToc.exit_code, 0);
+  assert.equal(observedCmds.length, 2);
+
+  // 3. Unstable aux runs 3 passes until aux stabilizes!
+  docBehavior = 'unstable-aux';
+  observedCmds = [];
+  await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: '\\documentclass{article}\n\\begin{document}\n\\label{a}\n\\end{document}\n' }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    true,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds.length, 3);
+
+  // 4. Out-of-tree .fmt build preserves user preamble.tex & diff.fmt, hits on body change, and LRU-evicts at 3 entries!
+  docBehavior = 'trivial';
+  const subDoc1 = '\\documentclass{article}\n\\usepackage{xcolor}\n\\begin{document}\nBody A\n\\end{document}\n';
+  const plan1 = extractPrecompiledPreamblePlan(subDoc1, [], 'sub/diff.tex', 'pdflatex');
+  assert.ok(plan1);
+  await env.workerGlobal.onmessage({
+    data: {
+      difftexr_compile_plan: {
+        ...plan1,
+        allowBuildFmt: true,
+        expectedMainTexPath: 'sub/diff.tex',
+        expectedDriver: 'pdftex_bibtex8',
+        expectedSourceHash: plan1.sourceHash,
+      },
+    },
+  });
+  observedCmds = [];
+  await env.pipeline.compile(
+    [
+      { path: 'sub/diff.tex', contents: subDoc1 },
+      { path: 'sub/preamble.tex', contents: 'USER_PREAMBLE' },
+      { path: 'sub/diff.fmt', contents: 'USER_FMT' },
+    ],
+    'sub/diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(userFilesPreserved, true);
+  assert.equal(observedCmds.length, 2);
+  assert.equal(observedCmds[0].includes('-ini'), true);
+  assert.equal(observedCmds[1].includes(`--fmt ${PRECOMPILED_FMT_DIR}/${plan1.key}.fmt`), true);
+
+  // Second compile with body-only edit -> cache hit (no -ini rebuild!)
+  const subDoc1b = subDoc1.replace('Body A', 'Body B');
+  const plan1b = extractPrecompiledPreamblePlan(subDoc1b, [], 'sub/diff.tex', 'pdflatex');
+  assert.ok(plan1b && plan1b.key === plan1.key);
+  await env.workerGlobal.onmessage({
+    data: {
+      difftexr_compile_plan: {
+        ...plan1b,
+        allowBuildFmt: true,
+        expectedMainTexPath: 'sub/diff.tex',
+        expectedDriver: 'pdftex_bibtex8',
+        expectedSourceHash: plan1b.sourceHash,
+      },
+    },
+  });
+  observedCmds = [];
+  await env.pipeline.compile(
+    [{ path: 'sub/diff.tex', contents: subDoc1b }],
+    'sub/diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds.length, 1);
+  assert.equal(observedCmds[0].includes('-ini'), false);
+  assert.equal(observedCmds[0].includes(`--fmt ${PRECOMPILED_FMT_DIR}/${plan1.key}.fmt`), true);
+
+  // Fill LRU past 3 entries (total 4 distinct preambles) -> oldest unlinked from MEMFS!
+  for (let k = 2; k <= 4; k++) {
+    const docK = `\\documentclass{article}\n\\newcommand{\\kvar}{${k}}\n\\begin{document}\nHi\n\\end{document}\n`;
+    const planK = extractPrecompiledPreamblePlan(docK, [], 'diff.tex', 'pdflatex');
+    await env.workerGlobal.onmessage({
+      data: {
+        difftexr_compile_plan: {
+          ...planK,
+          allowBuildFmt: true,
+          expectedMainTexPath: 'diff.tex',
+          expectedDriver: 'pdftex_bibtex8',
+          expectedSourceHash: planK.sourceHash,
+        },
+      },
+    });
+    await env.pipeline.compile(
+      [{ path: 'diff.tex', contents: docK }],
+      'diff.tex',
+      false,
+      false,
+      false,
+      false,
+      'silent',
+      'pdftex_bibtex8',
+    );
+  }
+
+  await env.workerGlobal.onmessage({ data: { difftexr_get_fmt_stats: { requestId: 99 } } });
+  const stats1 = env.posted.at(-1).difftexr_fmt_stats;
+  assert.equal(stats1.headerCaptures, 1);
+  assert.equal(stats1.builds, 4);
+  assert.equal(stats1.hits, 1);
+  assert.equal(stats1.cacheSize, 3);
+  assert.equal(env.FS.analyzePath(`${PRECOMPILED_FMT_DIR}/${plan1.key}.fmt`).exists, false);
+
+  // 5. Dump failure blacklists & falls back; format error evicts + retries cleanly; body error does NOT retry!
+  const dumpFailDoc = '\\documentclass{article}\n\\newcommand{\\df}{1}\n\\begin{document}\nOk\n\\end{document}\n';
+  const dumpFailPlan = extractPrecompiledPreamblePlan(dumpFailDoc, [], 'diff.tex', 'pdflatex');
+  docBehavior = 'dump-fail';
+  await env.workerGlobal.onmessage({
+    data: {
+      difftexr_compile_plan: {
+        ...dumpFailPlan,
+        allowBuildFmt: true,
+        expectedMainTexPath: 'diff.tex',
+        expectedDriver: 'pdftex_bibtex8',
+        expectedSourceHash: dumpFailPlan.sourceHash,
+      },
+    },
+  });
+  docBehavior = 'trivial';
+  // Swap handler behavior only for -ini on dump-fail via wrapper? Reuse docBehavior === 'dump-fail' during dump then note PASS returns exit 0 if not -ini!
+  docBehavior = 'dump-fail';
+  observedCmds = [];
+  const resDumpFail = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: dumpFailDoc }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(resDumpFail.exit_code, 0);
+  assert.equal(observedCmds.length, 2);
+  assert.equal(observedCmds[0].includes('-ini'), true);
+  assert.equal(observedCmds[1].includes('/texlive/pdflatex.fmt'), true);
+
+  // Repeat compile with blacklisted dumpFailDoc -> skips dump (-ini) immediately!
+  await env.workerGlobal.onmessage({
+    data: {
+      difftexr_compile_plan: {
+        ...dumpFailPlan,
+        allowBuildFmt: true,
+        expectedMainTexPath: 'diff.tex',
+        expectedDriver: 'pdftex_bibtex8',
+        expectedSourceHash: dumpFailPlan.sourceHash,
+      },
+    },
+  });
+  observedCmds = [];
+  await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: dumpFailDoc }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds.length, 1);
+  assert.equal(observedCmds[0].includes('-ini'), false);
+  assert.equal(observedCmds[0].includes('/texlive/pdflatex.fmt'), true);
+
+  // Format error on cached fmt retries cleanly with base fmt!
+  docBehavior = 'fmt-corrupt';
+  const corruptDoc = '\\documentclass{article}\n\\newcommand{\\fc}{1}\n\\begin{document}\nHi\n\\end{document}\n';
+  const corruptPlan = extractPrecompiledPreamblePlan(corruptDoc, [], 'diff.tex', 'pdflatex');
+  await env.workerGlobal.onmessage({
+    data: {
+      difftexr_compile_plan: {
+        ...corruptPlan,
+        allowBuildFmt: true,
+        expectedMainTexPath: 'diff.tex',
+        expectedDriver: 'pdftex_bibtex8',
+        expectedSourceHash: corruptPlan.sourceHash,
+      },
+    },
+  });
+  observedCmds = [];
+  const resFallback = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: corruptDoc }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(resFallback.exit_code, 0);
+  assert.equal(observedCmds.length, 3);
+  assert.equal(observedCmds[0].includes('-ini'), true);
+  assert.equal(observedCmds[1].includes(`${PRECOMPILED_FMT_DIR}/${corruptPlan.key}.fmt`), true);
+  assert.equal(observedCmds[2].includes('/texlive/pdflatex.fmt'), true);
+  assert.equal(env.FS.analyzePath(`${PRECOMPILED_FMT_DIR}/${corruptPlan.key}.fmt`).exists, false);
+
+  // Byte-budget LRU eviction: two 11 MiB formats exceed 20 MiB cap and evict older entries!
+  docBehavior = 'trivial';
+  dumpedFmtSize = 11 * 1024 * 1024;
+  for (const tag of ['big1', 'big2']) {
+    const bigDoc = `\\documentclass{article}\n\\newcommand{\\${tag}}{1}\n\\begin{document}\nHi\n\\end{document}\n`;
+    const bigPlan = extractPrecompiledPreamblePlan(bigDoc, [], 'diff.tex', 'pdflatex');
+    await env.workerGlobal.onmessage({
+      data: {
+        difftexr_compile_plan: {
+          ...bigPlan,
+          allowBuildFmt: true,
+          expectedMainTexPath: 'diff.tex',
+          expectedDriver: 'pdftex_bibtex8',
+          expectedSourceHash: bigPlan.sourceHash,
+        },
+      },
+    });
+    await env.pipeline.compile(
+      [{ path: 'diff.tex', contents: bigDoc }],
+      'diff.tex',
+      false,
+      false,
+      false,
+      false,
+      'silent',
+      'pdftex_bibtex8',
+    );
+  }
+  await env.workerGlobal.onmessage({ data: { difftexr_get_fmt_stats: { requestId: 999 } } });
+  const byteCapStats = env.posted.at(-1).difftexr_fmt_stats;
+  assert.equal(byteCapStats.cacheSize, 1);
+  assert.equal(byteCapStats.cacheTotalBytes, 11 * 1024 * 1024);
+
+  // Ensure a small cached fmt is built for bodyErrDoc and verify body errors do NOT retry or blacklist!
+  dumpedFmtSize = 256;
+  docBehavior = 'body-error';
+  const bodyErrDoc = '\\documentclass{article}\n\\newcommand{\\kvar}{4}\n\\begin{document}\nHi\n\\end{document}\n';
+  const bodyErrPlan = extractPrecompiledPreamblePlan(bodyErrDoc, [], 'diff.tex', 'pdflatex');
+  await env.workerGlobal.onmessage({
+    data: {
+      difftexr_compile_plan: {
+        ...bodyErrPlan,
+        allowBuildFmt: true,
+        expectedMainTexPath: 'diff.tex',
+        expectedDriver: 'pdftex_bibtex8',
+        expectedSourceHash: bodyErrPlan.sourceHash,
+      },
+    },
+  });
+  observedCmds = [];
+  const resBodyErr = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: bodyErrDoc }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.notEqual(resBodyErr.exit_code, 0);
+  assert.equal(observedCmds.length, 2);
+  assert.equal(observedCmds[0].includes('-ini'), true);
+  assert.equal(observedCmds[1].includes(`${PRECOMPILED_FMT_DIR}/${bodyErrPlan.key}.fmt`), true);
+
+  await env.workerGlobal.onmessage({ data: { difftexr_get_fmt_stats: { requestId: 100 } } });
+  const stats2 = env.posted.at(-1).difftexr_fmt_stats;
+  assert.equal(stats2.buildFailures, 1);
+  assert.equal(stats2.fallbacks, 1);
+  assert.equal(stats2.blacklistedKeys.includes(dumpFailPlan.key), true);
+  assert.equal(stats2.blacklistedKeys.includes(corruptPlan.key), true);
+  assert.equal(stats2.blacklistedKeys.includes(bodyErrPlan.key), false);
+
+  // Test Part B: TexCompiler with accelerate: true posts difftexr_compile_plan & detects usedPrecompiledPreamble
+  const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  const workerMessages = [];
+  const accelCompiler = new TexCompiler({
+    createRunnerSession: () => {
+      let initialized = false;
+      const worker = {
+        onmessage: null,
+        postMessage: (msg) => {
+          workerMessages.push(msg);
+          if (msg.load_shell_handler_script) {
+            queueMicrotask(() => {
+              worker.onmessage?.({ data: { shell_handler_script_loaded: msg.load_shell_handler_script } });
+            });
+          }
+        },
+      };
+      const runner = {
+        worker,
+        isInitialized: () => initialized,
+        initialize: async () => { initialized = true; },
+        terminate: () => {},
+      };
+      const tool = {
+        compile: async () => ({
+          success: true,
+          pdf: validPdf,
+          log: '',
+          exitCode: 0,
+          logs: [
+            {
+              cmd: `pdflatex -synctex=1 --fmt ${PRECOMPILED_FMT_DIR}/v1_0123456789abcdef.fmt diff.tex`,
+              log: '',
+              stdout: '',
+              stderr: '',
+              exit_code: 0,
+            },
+          ],
+        }),
+      };
+      return { runner, pdflatex: tool, xelatex: tool };
+    },
+  });
+
+  const accelRes = await accelCompiler.compile(
+    '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n',
+    { engine: 'pdflatex', accelerate: true },
+  );
+  assert.equal(accelRes.success, true);
+  assert.equal(accelRes.usedPrecompiledPreamble, true);
+  const postedPlanMsg = workerMessages.find((m) => Object.prototype.hasOwnProperty.call(m, 'difftexr_compile_plan'));
+  assert.ok(postedPlanMsg && postedPlanMsg.difftexr_compile_plan);
+  assert.equal(postedPlanMsg.difftexr_compile_plan.expectedDriver, 'pdftex_bibtex8');
+  assert.equal(postedPlanMsg.difftexr_compile_plan.expectedMainTexPath, 'diff.tex');
+  accelCompiler.dispose();
+
+  // Graceful degradation when worker hook install fails under accelerate: true
+  const fallbackWorkerMsgs = [];
+  const degradedCompiler = new TexCompiler({
+    createRunnerSession: () => {
+      let initialized = false;
+      const worker = {
+        onmessage: null,
+        postMessage: (msg) => {
+          fallbackWorkerMsgs.push(msg);
+          if (msg.load_shell_handler_script) {
+            queueMicrotask(() => {
+              worker.onmessage?.({ data: { exception: 'hook load failed' } });
+            });
+          }
+        },
+      };
+      const runner = {
+        worker,
+        isInitialized: () => initialized,
+        initialize: async () => { initialized = true; },
+        terminate: () => {},
+      };
+      const tool = {
+        compile: async () => ({
+          success: true,
+          pdf: validPdf,
+          log: '',
+          exitCode: 0,
+          logs: [{ cmd: 'pdflatex diff.tex', log: '', stdout: '', stderr: '', exit_code: 0 }],
+        }),
+      };
+      return { runner, pdflatex: tool, xelatex: tool };
+    },
+  });
+  const degradedRes = await degradedCompiler.compile(
+    '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n',
+    { engine: 'pdflatex', accelerate: true },
+  );
+  assert.equal(degradedRes.success, true);
+  assert.equal(degradedRes.usedPrecompiledPreamble, false);
+  assert.equal(fallbackWorkerMsgs.some((m) => Object.prototype.hasOwnProperty.call(m, 'difftexr_compile_plan')), false);
+  degradedCompiler.dispose();
 });

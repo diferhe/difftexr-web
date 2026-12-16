@@ -5,7 +5,9 @@
   self.__difftexrAuxCaptureInstalled = true;
 
   const CACHEABLE_AUX_RE = /\.(?:aux|bbl|toc|lof|lot|out|nav|snm|vrb)$/i;
+  const CONV_AUX_RE = /\.(?:aux|toc|lof|lot|out|nav|snm|vrb)$/i;
   const MAIN_AUX_EXTENSIONS = ['.aux', '.bbl', '.toc', '.lof', '.lot', '.out', '.nav', '.snm', '.vrb'];
+  const CONV_MAIN_EXTENSIONS = ['.aux', '.toc', '.lof', '.lot', '.out', '.nav', '.snm', '.vrb'];
   const MAX_DEPTH = 32;
   const DEFAULT_MAX_FILES = 32;
   const DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
@@ -13,9 +15,36 @@
   const MAX_RECORDED_AUX = 128;
   const HAS_WEAK_REF = typeof WeakRef === 'function';
 
+  const FMT_CACHE_DIR = '/tmp/difftexr_fmt';
+  const FMT_BUILD_DIR = '/tmp/difftexr_fmt_build';
+  const MAX_CACHED_FMTS = 3;
+  const MAX_CACHED_FMT_TOTAL_BYTES = 20 * 1024 * 1024;
+  const MAX_BLACKLISTED_KEYS = 64;
+  const MAX_SEEN_KEYS = 64;
+  const VALID_FMT_KEY_RE = /^v1_[0-9a-f]{16}$/;
+  const SAFE_JOB_STEM_RE = /^[A-Za-z0-9._-]{1,120}$/;
+  const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
+  const FNV1A_64_PRIME = 0x100000001b3n;
+  const FNV1A_64_MASK = 0xffffffffffffffffn;
+  const EXTRA_RERUN_PATTERNS = [
+    /No file [^\s)]+\.(?:bbl|toc|lof|lot|out|nav|snm|vrb)\b/i,
+    /Table widths have changed/i,
+    /Please \(re\)run/i,
+    /There were undefined citations/i,
+    /Citation [`'"]?[^\n`'"\]]+[`'"]?(?: on page \d+)? undefined/i,
+  ];
+  const TRIVIAL_AUX_LINE_RE = /^(?:\\relax|\\gdef\s*\\@abspage@last\{\d+\})\s*$/;
+  const FORMAT_ERROR_RE =
+    /Fatal format file error|I'm stymied|can't find the format|doesn't match the pool|format file .* (?:error|corrupt)/i;
+
   const hookedModules = new WeakSet();
+  const pristineMemHeaders = new WeakMap();
+  const moduleFmtStates = new WeakMap();
+  const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  const utf8Decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
   let activeRecord = null;
   let lastCompileRecord = null;
+  let pendingCompilePlan = null;
 
   function derefEntry(entry) {
     return HAS_WEAK_REF ? entry.deref() : entry;
@@ -265,6 +294,1008 @@
     }
   }
 
+  function addBoundedKey(set, key, maxSize) {
+    if (set.has(key)) {
+      set.delete(key);
+    } else if (set.size >= maxSize) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(key);
+  }
+
+  function fnv1a64HexBytes(bytes) {
+    let hash = FNV1A_64_OFFSET;
+    for (let i = 0; i < bytes.byteLength; i++) {
+      hash ^= BigInt(bytes[i]);
+      hash = (hash * FNV1A_64_PRIME) & FNV1A_64_MASK;
+    }
+    return hash.toString(16).padStart(16, '0');
+  }
+
+  function computeContentHash(contents) {
+    if (typeof contents === 'string') {
+      const bytes = utf8Encoder
+        ? utf8Encoder.encode(contents)
+        : Uint8Array.from(contents, (c) => c.charCodeAt(0) & 0xff);
+      return fnv1a64HexBytes(bytes);
+    }
+    if (ArrayBuffer.isView(contents)) {
+      return fnv1a64HexBytes(
+        new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength),
+      );
+    }
+    return '';
+  }
+
+  function contentToString(contents) {
+    if (typeof contents === 'string') return contents;
+    if (ArrayBuffer.isView(contents)) {
+      return decodeUtf8(new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength));
+    }
+    return '';
+  }
+
+  function contentToBytes(contents) {
+    if (typeof contents === 'string') {
+      return utf8Encoder
+        ? utf8Encoder.encode(contents)
+        : Uint8Array.from(contents, (c) => c.charCodeAt(0) & 0xff);
+    }
+    if (ArrayBuffer.isView(contents)) {
+      const u8 = new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength);
+      return new Uint8Array(u8);
+    }
+    return new Uint8Array(0);
+  }
+
+  function decodeUtf8(bytes) {
+    if (!bytes || bytes.byteLength === 0) return '';
+    if (utf8Decoder) {
+      return utf8Decoder.decode(bytes);
+    }
+    let out = '';
+    for (let i = 0; i < bytes.byteLength; i++) {
+      out += String.fromCharCode(bytes[i]);
+    }
+    return out;
+  }
+
+  function bytesEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function unlinkSafe(FS, fullPath) {
+    try {
+      if (FS.analyzePath(fullPath).exists) {
+        FS.unlink(fullPath);
+      }
+    } catch {
+      // ignore missing/unlinked paths
+    }
+  }
+
+  function getPristineMemHeader(pipeline, Module) {
+    let header = pristineMemHeaders.get(Module);
+    if (!header) {
+      if (!Module || !Module.HEAPU8 || Module.HEAPU8.byteLength < pipeline.mem_header_size) {
+        return null;
+      }
+      header = Module.HEAPU8.slice(0, pipeline.mem_header_size);
+      pristineMemHeaders.set(Module, header);
+    }
+    return header;
+  }
+
+  function resetWasmHeapFast(Module, memHeader) {
+    const heapLen = Module.HEAPU8.byteLength;
+    const headerLen = memHeader.byteLength;
+    if (heapLen > headerLen) {
+      Module.HEAPU8.fill(0, headerLen);
+    }
+    Module.HEAPU8.set(heapLen >= headerLen ? memHeader : memHeader.subarray(0, heapLen));
+  }
+
+  function getModuleFmtState(Module) {
+    let state = moduleFmtStates.get(Module);
+    if (!state) {
+      state = {
+        cache: new Map(),
+        totalBytes: 0,
+        blacklist: new Set(),
+        seen: new Set(),
+        buildSeq: 0,
+        stats: {
+          hits: 0,
+          misses: 0,
+          builds: 0,
+          buildFailures: 0,
+          fallbacks: 0,
+          headerCaptures: 0,
+        },
+      };
+      moduleFmtStates.set(Module, state);
+    }
+    return state;
+  }
+
+  function evictFmtKey(FS, fmtState, key) {
+    const entry = fmtState.cache.get(key);
+    if (!entry) return;
+    fmtState.cache.delete(key);
+    fmtState.totalBytes = Math.max(0, fmtState.totalBytes - entry.size);
+    unlinkSafe(FS, entry.fmtPath);
+  }
+
+  function evictFmtForCapacity(FS, fmtState, incomingBytes) {
+    while (
+      fmtState.cache.size > 0 &&
+      (fmtState.cache.size >= MAX_CACHED_FMTS ||
+        fmtState.totalBytes + incomingBytes > MAX_CACHED_FMT_TOTAL_BYTES)
+    ) {
+      const oldestKey = fmtState.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      evictFmtKey(FS, fmtState, oldestKey);
+    }
+  }
+
+  function canAcceleratePipeline(pipeline, args) {
+    if (!pipeline || !Array.isArray(args) || args.length < 8) return false;
+    const files = args[0];
+    const mainTexPath = args[1];
+    const driver = args[7];
+    if (!Array.isArray(files) || typeof mainTexPath !== 'string' || !mainTexPath) return false;
+    if (driver !== 'pdftex_bibtex8' && driver !== 'xetex_bibtex8_dvipdfmx') return false;
+    return (
+      typeof pipeline.mem_header_size === 'number' &&
+      pipeline.mem_header_size > 0 &&
+      pipeline.fmt &&
+      typeof pipeline.fmt.pdftex === 'string' &&
+      typeof pipeline.fmt.xetex === 'string' &&
+      typeof pipeline.mkdir_p === 'function' &&
+      typeof pipeline.remove === 'function' &&
+      typeof pipeline.read_all_text === 'function' &&
+      typeof pipeline.read_all_bytes === 'function' &&
+      typeof pipeline.reload_module_if_needed === 'function' &&
+      typeof pipeline.print === 'function' &&
+      pipeline.verbose_args &&
+      Array.isArray(pipeline.error_messages_fatal) &&
+      Array.isArray(pipeline.error_messages_all) &&
+      Array.isArray(pipeline.rerun_patterns) &&
+      Array.isArray(pipeline.supported_drivers) &&
+      pipeline.bibtex_resolver &&
+      pipeline.data_package_resolver
+    );
+  }
+
+  function stageProjectFiles(pipeline, FS, PATH, projectFiles, sourceDir, mainTexPath, mainContentOverride) {
+    const rootInfo = FS.analyzePath(pipeline.project_dir);
+    if (
+      rootInfo &&
+      rootInfo.exists &&
+      rootInfo.object &&
+      rootInfo.object.mount &&
+      rootInfo.object.mount.mountpoint == pipeline.project_dir
+    ) {
+      FS.unmount(pipeline.project_dir);
+    }
+    FS.mount(FS.filesystems.MEMFS, {}, pipeline.project_dir);
+
+    const sortedFiles = [...projectFiles].sort((lhs, rhs) => (lhs.path < rhs.path ? -1 : lhs.path > rhs.path ? 1 : 0));
+    const dirs = new Set(['/', pipeline.project_dir]);
+    let replacedMain = false;
+
+    for (const file of sortedFiles) {
+      const contents =
+        mainContentOverride !== null && file.path === mainTexPath && !replacedMain
+          ? ((replacedMain = true), mainContentOverride)
+          : file.contents;
+      const absolutePath = PATH.join(pipeline.project_dir, file.path);
+      if (contents == null) {
+        pipeline.mkdir_p(FS, PATH, absolutePath, dirs);
+      } else {
+        pipeline.mkdir_p(FS, PATH, PATH.dirname(absolutePath), dirs);
+        FS.writeFile(absolutePath, contents);
+      }
+    }
+
+    pipeline.mkdir_p(FS, PATH, sourceDir, dirs);
+    FS.chdir(sourceDir);
+  }
+
+  function runFastCmd(pipeline, Module, FS, memHeader, cmd, errorMessages, verbose, paths, logs) {
+    const isBibtex = cmd[0].startsWith('bibtex');
+    const cmdLogPath = isBibtex ? paths.blg : paths.log;
+    const cmdAuxPath = isBibtex ? paths.bbl : paths.aux;
+
+    pipeline.remove(FS, pipeline.texmflog);
+    pipeline.remove(FS, pipeline.missfontlog);
+    pipeline.remove(FS, cmdLogPath);
+
+    pipeline.print('$ busytex ' + cmd.join(' '));
+    const verboseInfo = pipeline.constructor.VerboseInfo || 'info';
+    const verboseDebug = pipeline.constructor.VerboseDebug || 'debug';
+    const verboseSilent = pipeline.constructor.VerboseSilent || 'silent';
+    const { exit_code, stdout, stderr } = Module.callMainWithRedirects(
+      [...cmd],
+      verbose != verboseSilent,
+    );
+
+    resetWasmHeapFast(Module, memHeader);
+
+    pipeline.print('$ echo $?');
+    pipeline.print(`${exit_code}\n`);
+
+    const aux = pipeline.read_all_text(FS, cmdAuxPath);
+    const log = pipeline.read_all_text(FS, cmdLogPath);
+    const hasFatalMessage =
+      errorMessages.some((err) => stdout.includes(err)) || FORMAT_ERROR_RE.test(stdout);
+    const effectiveExitCode = stdout.trim() ? (hasFatalMessage ? exit_code : 0) : exit_code;
+
+    logs.push({
+      cmd: cmd.join(' '),
+      texmflog:
+        verbose == verboseInfo || verbose == verboseDebug
+          ? pipeline.read_all_text(FS, pipeline.texmflog)
+          : '',
+      missfontlog:
+        verbose == verboseInfo || verbose == verboseDebug
+          ? pipeline.read_all_text(FS, pipeline.missfontlog)
+          : '',
+      log: log.trim(),
+      aux: aux.trim(),
+      stdout: stdout.trim(),
+      stderr: stderr.trim(),
+      exit_code: effectiveExitCode,
+      _raw_exit_code: exit_code,
+    });
+
+    return { exit_code: effectiveExitCode, raw_exit_code: exit_code, log, stdout };
+  }
+
+  function collectInitialConvAuxMap(files) {
+    const map = new Map();
+    for (const file of files) {
+      if (!file || typeof file.path !== 'string' || file.contents == null) continue;
+      const norm = normalizeAuxRelPath(file.path);
+      if (!norm || !CONV_AUX_RE.test(norm)) continue;
+      map.set(norm, contentToBytes(file.contents));
+    }
+    return map;
+  }
+
+  function snapshotConvergenceAux(FS, PATH, root, rootPrefix, sourceDir, cleanDir, rec, stem) {
+    const map = new Map();
+
+    const tryAdd = (fullPath, relRaw) => {
+      const norm = normalizeAuxRelPath(relRaw);
+      if (!norm || !CONV_AUX_RE.test(norm) || map.has(norm)) return;
+      try {
+        if (!FS.analyzePath(fullPath).exists) return;
+        const stat = typeof FS.lstat === 'function' ? FS.lstat(fullPath) : FS.stat(fullPath);
+        if (!stat) return;
+        if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) return;
+        if (FS.isDir(stat.mode)) return;
+        if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) return;
+        const raw = FS.readFile(fullPath, { encoding: 'binary' });
+        if (raw && typeof raw.byteLength === 'number') {
+          const u8 = ArrayBuffer.isView(raw)
+            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+            : null;
+          if (u8) {
+            map.set(norm, new Uint8Array(u8));
+          }
+        }
+      } catch {
+        // ignore missing or unreadable files during snapshot
+      }
+    };
+
+    for (const ext of CONV_MAIN_EXTENSIONS) {
+      const rel = cleanDir ? `${cleanDir}/${stem}${ext}` : `${stem}${ext}`;
+      tryAdd(PATH.join(sourceDir, `${stem}${ext}`), rel);
+    }
+
+    if (rec && rec.usedRecorder && !rec.overflow) {
+      let rootInfo = null;
+      try {
+        rootInfo = FS.analyzePath(root);
+      } catch {
+        rootInfo = null;
+      }
+      const rootMount =
+        rootInfo && rootInfo.object && rootInfo.object.mount ? rootInfo.object.mount : null;
+      for (const entry of rec.entries) {
+        const node = derefEntry(entry);
+        if (!node) continue;
+        const resolved = resolveNodeRelPath(FS, node, root, rootMount);
+        if (resolved.tooDeep || !resolved.path || !CONV_AUX_RE.test(resolved.path)) {
+          continue;
+        }
+        tryAdd(PATH.join(root, resolved.path), resolved.path);
+      }
+    } else if (typeof FS.readdir === 'function') {
+      try {
+        for (const name of FS.readdir(sourceDir)) {
+          if (name === '.' || name === '..' || !CONV_AUX_RE.test(name)) continue;
+          const rel = cleanDir ? `${cleanDir}/${name}` : name;
+          tryAdd(PATH.join(sourceDir, name), rel);
+        }
+      } catch {
+        // ignore readdir failures
+      }
+    }
+
+    return map;
+  }
+
+  function auxSnapshotsEqual(a, b) {
+    if (a.size !== b.size) return false;
+    for (const [key, bytesA] of a) {
+      const bytesB = b.get(key);
+      if (!bytesB || !bytesEqual(bytesA, bytesB)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function needsRerunFromLog(pipeline, logText) {
+    if (!logText) return false;
+    if (pipeline.rerun_patterns.some((p) => logText.includes(p))) {
+      return true;
+    }
+    return EXTRA_RERUN_PATTERNS.some((re) => re.test(logText));
+  }
+
+  function firstPassAuxRequiresRerun(beforeMap, afterMap, mainAuxRel, fullMainSourceText) {
+    if (beforeMap.size > 0) {
+      return !auxSnapshotsEqual(beforeMap, afterMap);
+    }
+    if (afterMap.size === 0) {
+      return false;
+    }
+    for (const [rel] of afterMap) {
+      if (rel !== mainAuxRel) {
+        return true;
+      }
+    }
+    const allowWritefileToc = !/\\tableofcontents\b/.test(fullMainSourceText);
+    const allowWritefileLof = !/\\listoffigures\b/.test(fullMainSourceText);
+    const allowWritefileLot = !/\\listoftables\b/.test(fullMainSourceText);
+
+    const bytes = afterMap.get(mainAuxRel);
+    if (bytes) {
+      const text = decodeUtf8(bytes);
+      for (const rawLine of text.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (TRIVIAL_AUX_LINE_RE.test(trimmed)) continue;
+        if (allowWritefileToc && trimmed.startsWith('\\@writefile{toc}')) continue;
+        if (allowWritefileLof && trimmed.startsWith('\\@writefile{lof}')) continue;
+        if (allowWritefileLot && trimmed.startsWith('\\@writefile{lot}')) continue;
+        return true;
+      }
+    }
+    if (/\\PreviousTotalPages\b|\\@abspage@last\b/.test(fullMainSourceText)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isLikelyFormatError(logs, texPath, mainTexPath, missingPdf = false) {
+    const texLogs = logs.filter(
+      (entry) =>
+        !entry.cmd.startsWith('bibtex') &&
+        !entry.cmd.startsWith('biber') &&
+        !entry.cmd.startsWith('makeindex') &&
+        !entry.cmd.startsWith('xdvipdfmx'),
+    );
+    if (texLogs.length === 0) return true;
+
+    for (const entry of texLogs) {
+      const combined = `${entry.stdout || ''}\n${entry.log || ''}\n${entry.stderr || ''}`;
+      if (FORMAT_ERROR_RE.test(combined)) {
+        return true;
+      }
+    }
+
+    const lastTex = texLogs[texLogs.length - 1];
+    if (lastTex.exit_code !== 0 || missingPdf) {
+      if (!lastTex.log || !lastTex.log.trim()) {
+        return true;
+      }
+      const hasFileOpen = lastTex.log.includes('(');
+      const mentionsMain =
+        (lastTex.stdout && (lastTex.stdout.includes(texPath) || lastTex.stdout.includes(mainTexPath))) ||
+        lastTex.log.includes(texPath);
+      if (!hasFileOpen && !mentionsMain) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function buildPrecompiledFmt(
+    pipeline,
+    Module,
+    FS,
+    PATH,
+    memHeader,
+    fmtState,
+    plan,
+    files,
+    sourceDir,
+    mainTexPath,
+  ) {
+    const baseFmtNoExt = String(pipeline.fmt.pdftex).replace(/\.fmt$/, '');
+    const buildDirs = new Set(['/']);
+    pipeline.mkdir_p(FS, PATH, FMT_BUILD_DIR, buildDirs);
+    pipeline.mkdir_p(FS, PATH, FMT_CACHE_DIR, buildDirs);
+
+    const preFile = `${FMT_BUILD_DIR}/pre_${++fmtState.buildSeq}.tex`;
+    const builtFmtPath = `${FMT_BUILD_DIR}/${plan.jobStem}.fmt`;
+    const builtLogPath = `${FMT_BUILD_DIR}/${plan.jobStem}.log`;
+    const builtAuxPath = `${FMT_BUILD_DIR}/${plan.jobStem}.aux`;
+    const builtFlsPath = `${FMT_BUILD_DIR}/${plan.jobStem}.fls`;
+
+    try {
+      stageProjectFiles(pipeline, FS, PATH, files, sourceDir, mainTexPath, null);
+      unlinkSafe(FS, builtFmtPath);
+      unlinkSafe(FS, builtLogPath);
+      unlinkSafe(FS, builtAuxPath);
+      unlinkSafe(FS, builtFlsPath);
+      FS.writeFile(preFile, `${plan.preambleText}\n\\dump\n`);
+
+      const iniCmd = [
+        'pdftex',
+        '-ini',
+        '--no-shell-escape',
+        '--interaction=nonstopmode',
+        '--halt-on-error',
+        `--output-directory=${FMT_BUILD_DIR}`,
+        `--jobname=${plan.jobStem}`,
+        `&${baseFmtNoExt}`,
+        preFile,
+      ];
+      const iniRes = Module.callMainWithRedirects(iniCmd, false);
+      resetWasmHeapFast(Module, memHeader);
+
+      if (iniRes.exit_code !== 0 || !FS.analyzePath(builtFmtPath).exists) {
+        addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
+        fmtState.stats.buildFailures += 1;
+        return null;
+      }
+
+      const stat = FS.stat(builtFmtPath);
+      const size = stat && typeof stat.size === 'number' ? stat.size : 0;
+      if (size <= 0 || size > MAX_CACHED_FMT_TOTAL_BYTES) {
+        addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
+        fmtState.stats.buildFailures += 1;
+        return null;
+      }
+
+      const existing = fmtState.cache.get(plan.key);
+      if (existing) {
+        evictFmtKey(FS, fmtState, plan.key);
+      }
+      evictFmtForCapacity(FS, fmtState, size);
+
+      const targetFmtPath = `${FMT_CACHE_DIR}/${plan.key}.fmt`;
+      unlinkSafe(FS, targetFmtPath);
+      if (typeof FS.rename === 'function') {
+        try {
+          FS.rename(builtFmtPath, targetFmtPath);
+        } catch {
+          const bytes = FS.readFile(builtFmtPath, { encoding: 'binary' });
+          FS.writeFile(targetFmtPath, bytes);
+          unlinkSafe(FS, builtFmtPath);
+        }
+      } else {
+        const bytes = FS.readFile(builtFmtPath, { encoding: 'binary' });
+        FS.writeFile(targetFmtPath, bytes);
+        unlinkSafe(FS, builtFmtPath);
+      }
+
+      fmtState.cache.set(plan.key, { fmtPath: targetFmtPath, size });
+      fmtState.totalBytes += size;
+      fmtState.stats.builds += 1;
+      return targetFmtPath;
+    } catch {
+      addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
+      fmtState.stats.buildFailures += 1;
+      return null;
+    } finally {
+      unlinkSafe(FS, preFile);
+      unlinkSafe(FS, builtFmtPath);
+      unlinkSafe(FS, builtLogPath);
+      unlinkSafe(FS, builtAuxPath);
+      unlinkSafe(FS, builtFlsPath);
+    }
+  }
+
+  async function runAcceleratedCompile(pipeline, rec, args, plan, origCompile) {
+    let [
+      files,
+      main_tex_path,
+      bibtex,
+      biber = null,
+      makeindex = null,
+      rerun = null,
+      verbose,
+      driver,
+      data_packages_js = [],
+      remote_endpoint = '',
+      shell_escape = false,
+    ] = args;
+
+    if (!pipeline.supported_drivers.includes(driver)) {
+      throw new Error(
+        `Driver [${driver}] is not supported, only [${pipeline.supported_drivers}] are supported`,
+      );
+    }
+    pipeline.print(`New compilation started: [${main_tex_path}]`);
+
+    if (bibtex === null) {
+      bibtex = pipeline.bibtex_resolver.resolve(files);
+    }
+    const bib_backend =
+      biber === null
+        ? pipeline.bibtex_resolver.resolve_backend(files)
+        : biber
+          ? 'biber'
+          : 'bibtex8';
+    if (biber === true) bibtex = true;
+    if (bib_backend == 'biber' && pipeline.biber == null) {
+      pipeline.print(
+        'biber backend requested but no biber module was configured, falling back to bibtex8',
+      );
+    }
+
+    const resolverCatalog =
+      pipeline.data_package_resolver &&
+      Array.isArray(pipeline.data_package_resolver.data_packages_js)
+        ? pipeline.data_package_resolver.data_packages_js
+        : [];
+    if (
+      (Array.isArray(data_packages_js) && data_packages_js.length > 0) ||
+      resolverCatalog.length > 0
+    ) {
+      const resolved = await pipeline.data_package_resolver.resolve(
+        files,
+        main_tex_path,
+        data_packages_js,
+      );
+      const filterMap = (f, returnTexPackage = true) =>
+        Object.entries(resolved)
+          .filter(([, v]) => f(v))
+          .map(([texPackage, v]) => (returnTexPackage ? texPackage : v.source));
+      data_packages_js = Array.from(
+        new Set(filterMap((v) => v.used && v.source != 'local' && v.source != null, false)),
+      ).sort();
+      if (filterMap((v) => v.source == null).length > 0) {
+        data_packages_js = resolverCatalog;
+      }
+    } else {
+      data_packages_js = [];
+    }
+
+    pipeline.Module = pipeline.reload_module_if_needed(
+      pipeline.Module == null,
+      pipeline.env,
+      pipeline.project_dir,
+      data_packages_js,
+    );
+    const Module = await pipeline.Module;
+    installMemfsRecorder(Module);
+    rec.usedRecorder = Boolean(Module && hookedModules.has(Module));
+
+    if (remote_endpoint) {
+      Module.ENV.TEXLIVE_REMOTE_ENDPOINT = remote_endpoint;
+    }
+
+    const { FS, PATH } = Module;
+    const hadHeader = pristineMemHeaders.has(Module);
+    const memHeader = getPristineMemHeader(pipeline, Module);
+    if (!memHeader) {
+      return await origCompile(...args);
+    }
+    const fmtState = getModuleFmtState(Module);
+    if (!hadHeader) {
+      fmtState.stats.headerCaptures += 1;
+    }
+
+    const texPath = PATH.basename(main_tex_path);
+    const rawDir = PATH.dirname(main_tex_path);
+    const cleanDir = rawDir && rawDir !== '.' ? rawDir : '';
+    const sourceDir = cleanDir ? PATH.join(pipeline.project_dir, cleanDir) : pipeline.project_dir;
+
+    const extMatch = /\.(?:tex|ltx)$/i.exec(texPath);
+    const stem = extMatch ? texPath.slice(0, extMatch.index) : texPath;
+    const xdvPath = `${stem}.xdv`;
+    const pdfPath = `${stem}.pdf`;
+    const logPath = `${stem}.log`;
+    const auxPath = `${stem}.aux`;
+    const blgPath = `${stem}.blg`;
+    const bblPath = `${stem}.bbl`;
+    const idxPath = `${stem}.idx`;
+    const indPath = `${stem}.ind`;
+    const mainAuxRel =
+      normalizeAuxRelPath(cleanDir ? `${cleanDir}/${auxPath}` : auxPath) ||
+      normalizeAuxRelPath(auxPath) ||
+      auxPath;
+
+    const mainEntry = files.find((f) => f && f.path === main_tex_path) || null;
+    const fullMainSourceText = mainEntry ? contentToString(mainEntry.contents) : '';
+    const canUsePlan = Boolean(
+      driver === 'pdftex_bibtex8' &&
+        plan &&
+        typeof plan === 'object' &&
+        typeof plan.key === 'string' &&
+        VALID_FMT_KEY_RE.test(plan.key) &&
+        typeof plan.jobStem === 'string' &&
+        SAFE_JOB_STEM_RE.test(plan.jobStem) &&
+        typeof plan.preambleText === 'string' &&
+        typeof plan.paddedBody === 'string' &&
+        plan.expectedDriver === driver &&
+        plan.expectedMainTexPath === main_tex_path &&
+        mainEntry &&
+        plan.expectedSourceHash === computeContentHash(mainEntry.contents),
+    );
+
+    let activeFmtPath = null;
+    if (canUsePlan) {
+      const cached = fmtState.cache.get(plan.key);
+      if (cached) {
+        if (FS.analyzePath(cached.fmtPath).exists) {
+          fmtState.cache.delete(plan.key);
+          fmtState.cache.set(plan.key, cached);
+          fmtState.stats.hits += 1;
+          activeFmtPath = cached.fmtPath;
+        } else {
+          evictFmtKey(FS, fmtState, plan.key);
+        }
+      }
+
+      if (!activeFmtPath && !fmtState.blacklist.has(plan.key)) {
+        fmtState.stats.misses += 1;
+        const shouldBuild = Boolean(plan.allowBuildFmt || bibtex || fmtState.seen.has(plan.key));
+        addBoundedKey(fmtState.seen, plan.key, MAX_SEEN_KEYS);
+        if (shouldBuild) {
+          rec.active = false;
+          activeFmtPath = buildPrecompiledFmt(
+            pipeline,
+            Module,
+            FS,
+            PATH,
+            memHeader,
+            fmtState,
+            plan,
+            files,
+            sourceDir,
+            main_tex_path,
+          );
+        }
+      }
+    }
+
+    const silentVerboseKey = pipeline.constructor.VerboseSilent || 'silent';
+    const verboseArgsFor = (key) =>
+      (pipeline.verbose_args[verbose] || pipeline.verbose_args[silentVerboseKey] || {})[key] || [];
+    const shellEscapeArgs = shell_escape ? ['--shell-escape'] : ['--no-shell-escape'];
+    const paths = {
+      log: logPath,
+      blg: blgPath,
+      aux: auxPath,
+      bbl: bblPath,
+    };
+    const rootPrefix = rec.root === '/' ? '/' : `${rec.root}/`;
+    const rerunEnabled = rerun === null ? true : rerun;
+    const makeindexEnabled = makeindex === null ? true : makeindex;
+    const maxPasses =
+      typeof pipeline.max_tex_passes === 'number' && pipeline.max_tex_passes >= 1
+        ? pipeline.max_tex_passes
+        : 3;
+
+    const runCompileAttempt = async (useFmtPath) => {
+      rec.entries.clear();
+      rec.seen = new WeakSet();
+      rec.refByNode = new WeakMap();
+      rec.overflow = false;
+      rec.active = true;
+
+      stageProjectFiles(
+        pipeline,
+        FS,
+        PATH,
+        files,
+        sourceDir,
+        main_tex_path,
+        useFmtPath ? plan.paddedBody : null,
+      );
+
+      const auxBefore1 = rerunEnabled ? collectInitialConvAuxMap(files) : new Map();
+
+      const texCmd =
+        driver === 'xetex_bibtex8_dvipdfmx'
+          ? [
+              'xelatex',
+              '-synctex=1',
+              ...shellEscapeArgs,
+              '--interaction=nonstopmode',
+              '--halt-on-error',
+              '--no-pdf',
+              '--fmt',
+              pipeline.fmt.xetex,
+              texPath,
+            ].concat(verboseArgsFor('xetex'))
+          : [
+              'pdflatex',
+              '-synctex=1',
+              ...shellEscapeArgs,
+              '--interaction=nonstopmode',
+              '--halt-on-error',
+              '--output-format=pdf',
+              '--fmt',
+              useFmtPath || pipeline.fmt.pdftex,
+              texPath,
+            ].concat(verboseArgsFor('pdftex'));
+
+      const bibtex8Cmd = ['bibtex8', '--8bit'].concat(verboseArgsFor('bibtex8')).concat([auxPath]);
+      const makeindexCmd = ['makeindex', idxPath];
+      const dviCmd =
+        driver === 'xetex_bibtex8_dvipdfmx'
+          ? ['xdvipdfmx'].concat(verboseArgsFor('xdvipdfmx')).concat(['-o', pdfPath, xdvPath])
+          : null;
+
+      const logs = [];
+      let exitCode = 0;
+      let lastLog = '';
+      let bibActive = bibtex;
+      let bibtexRan = false;
+      let texPassesRun = 0;
+
+      const pass1 = runFastCmd(
+        pipeline,
+        Module,
+        FS,
+        memHeader,
+        texCmd,
+        pipeline.error_messages_fatal,
+        verbose,
+        paths,
+        logs,
+      );
+      exitCode = pass1.exit_code;
+      lastLog = pass1.log;
+      texPassesRun += 1;
+
+      const auxAfter1 =
+        exitCode === 0 && rerunEnabled
+          ? snapshotConvergenceAux(FS, PATH, rec.root, rootPrefix, sourceDir, cleanDir, rec, stem)
+          : new Map();
+
+      if (exitCode == 0 && bibActive) {
+        if (bib_backend == 'biber' && pipeline.biber != null) {
+          exitCode = await pipeline._run_biber(
+            FS,
+            texPath,
+            files,
+            verboseArgsFor('biber'),
+            logs,
+          );
+        } else {
+          ({ exit_code: exitCode } = runFastCmd(
+            pipeline,
+            Module,
+            FS,
+            memHeader,
+            bibtex8Cmd,
+            pipeline.error_messages_fatal,
+            verbose,
+            paths,
+            logs,
+          ));
+        }
+
+        if (exitCode == 0 && pipeline.read_all_text(FS, bblPath).trim() == '') {
+          pipeline.print('$ # bibtex found no citation commands, skipping extra passes');
+          bibActive = false;
+        } else if (exitCode == 0) {
+          bibtexRan = true;
+        }
+      }
+
+      let makeindexActive =
+        makeindexEnabled &&
+        exitCode == 0 &&
+        FS.analyzePath(idxPath).exists &&
+        pipeline.read_all_text(FS, idxPath).trim() != '';
+      if (makeindexActive) {
+        ({ exit_code: exitCode } = runFastCmd(
+          pipeline,
+          Module,
+          FS,
+          memHeader,
+          makeindexCmd,
+          pipeline.error_messages_fatal,
+          verbose,
+          paths,
+          logs,
+        ));
+        if (exitCode == 0 && pipeline.read_all_text(FS, indPath).trim() == '') {
+          pipeline.print('$ # makeindex produced no index entries, skipping extra passes');
+          makeindexActive = false;
+        }
+      } else if (makeindex === false) {
+        pipeline.print('$ # makeindex disabled by caller');
+      }
+
+      if (exitCode == 0 && rerunEnabled) {
+        let needsAnother =
+          bibtexRan ||
+          makeindexActive ||
+          needsRerunFromLog(pipeline, lastLog) ||
+          firstPassAuxRequiresRerun(auxBefore1, auxAfter1, mainAuxRel, fullMainSourceText);
+        let prevAux = auxAfter1;
+
+        for (let pass = 0; pass < maxPasses && needsAnother; pass++) {
+          const isLastPass = pass === maxPasses - 1;
+          const errMsgs = isLastPass
+            ? pipeline.error_messages_all
+            : pipeline.error_messages_fatal;
+          const stepRes = runFastCmd(
+            pipeline,
+            Module,
+            FS,
+            memHeader,
+            texCmd,
+            errMsgs,
+            verbose,
+            paths,
+            logs,
+          );
+          exitCode = stepRes.exit_code;
+          lastLog = stepRes.log;
+          texPassesRun += 1;
+
+          if (exitCode != 0) break;
+
+          const nextAux = snapshotConvergenceAux(
+            FS,
+            PATH,
+            rec.root,
+            rootPrefix,
+            sourceDir,
+            cleanDir,
+            rec,
+            stem,
+          );
+          needsAnother = needsRerunFromLog(pipeline, lastLog) || !auxSnapshotsEqual(prevAux, nextAux);
+          prevAux = nextAux;
+        }
+      }
+
+      // Enforce error_messages_all on the last TeX pass for non-DVI drivers when convergence ended early
+      if (!dviCmd && exitCode === 0) {
+        let lastTexEntry = null;
+        for (let i = logs.length - 1; i >= 0; i--) {
+          const e = logs[i];
+          if (
+            !e.cmd.startsWith('bibtex') &&
+            !e.cmd.startsWith('biber') &&
+            !e.cmd.startsWith('makeindex') &&
+            !e.cmd.startsWith('xdvipdfmx')
+          ) {
+            lastTexEntry = e;
+            break;
+          }
+        }
+        if (lastTexEntry && lastTexEntry._raw_exit_code !== 0) {
+          const rawStdout = lastTexEntry.stdout || '';
+          const hasAllFatal =
+            pipeline.error_messages_all.some((err) => rawStdout.includes(err)) ||
+            FORMAT_ERROR_RE.test(rawStdout);
+          if (hasAllFatal) {
+            exitCode = lastTexEntry._raw_exit_code;
+            lastTexEntry.exit_code = exitCode;
+          }
+        }
+      }
+
+      if (exitCode == 0 && dviCmd) {
+        ({ exit_code: exitCode } = runFastCmd(
+          pipeline,
+          Module,
+          FS,
+          memHeader,
+          dviCmd,
+          pipeline.error_messages_all,
+          verbose,
+          paths,
+          logs,
+        ));
+      }
+
+      return { exitCode, logs };
+    };
+
+    let attempt = await runCompileAttempt(activeFmtPath);
+    const missingPdf =
+      attempt.exitCode === 0 &&
+      driver === 'pdftex_bibtex8' &&
+      (!FS.analyzePath(pdfPath).exists || pipeline.read_all_bytes(FS, pdfPath).byteLength === 0);
+    if (
+      activeFmtPath &&
+      canUsePlan &&
+      (attempt.exitCode !== 0 || missingPdf) &&
+      isLikelyFormatError(attempt.logs, texPath, main_tex_path, missingPdf)
+    ) {
+      evictFmtKey(FS, fmtState, plan.key);
+      addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
+      fmtState.stats.fallbacks += 1;
+      attempt = await runCompileAttempt(null);
+    }
+
+    const { exitCode, logs } = attempt;
+    const isTexLog = (entry) =>
+      !entry.cmd.startsWith('bibtex') &&
+      !entry.cmd.startsWith('biber') &&
+      !entry.cmd.startsWith('makeindex') &&
+      !entry.cmd.startsWith('xdvipdfmx');
+    const lastTexIdx = logs.reduce((acc, entry, i) => (isTexLog(entry) ? i : acc), -1);
+    for (let i = 0; i < logs.length; i++) {
+      delete logs[i]._raw_exit_code;
+      if (isTexLog(logs[i]) && i !== lastTexIdx) {
+        logs[i].log = '';
+      }
+    }
+
+    const synctexPath = extMatch ? `${stem}.synctex.gz` : texPath.replace('.tex', '.synctex.gz');
+    const pdf = exitCode == 0 ? pipeline.read_all_bytes(FS, pdfPath) : null;
+    const synctex = exitCode == 0 ? pipeline.read_all_bytes(FS, synctexPath) : null;
+    const logcat = logs
+      .map(({ cmd, texmflog, missfontlog, log, exit_code: ec, stdout, stderr }) =>
+        [
+          `$ ${cmd}`,
+          `EXITCODE: ${ec}`,
+          '',
+          'TEXMFLOG:',
+          texmflog,
+          '==',
+          'MISSFONTLOG:',
+          missfontlog,
+          '==',
+          'LOG:',
+          log,
+          '==',
+          'STDOUT:',
+          stdout,
+          '==',
+          'STDERR:',
+          stderr,
+          '======',
+        ].join('\n'),
+      )
+      .join('\n\n');
+
+    pipeline.Module = pipeline.preload == false ? null : pipeline.Module;
+
+    return {
+      pdf,
+      synctex,
+      log: logcat,
+      exit_code: exitCode,
+      logs,
+    };
+  }
+
   function installPipelineHooks() {
     const pipeline = self.pipeline;
     if (!pipeline || pipeline.__difftexrCompileHooked) return;
@@ -288,6 +1319,8 @@
     if (typeof pipeline.compile === 'function') {
       const origCompile = pipeline.compile.bind(pipeline);
       pipeline.compile = async (...args) => {
+        const plan = pendingCompilePlan;
+        pendingCompilePlan = null;
         lastCompileRecord = null;
         const root = String(pipeline.project_dir || '').replace(/\/+$/, '') || '/';
         let preMod = null;
@@ -310,6 +1343,9 @@
         };
         activeRecord = rec;
         try {
+          if (canAcceleratePipeline(pipeline, args)) {
+            return await runAcceleratedCompile(pipeline, rec, args, plan, origCompile);
+          }
           return await origCompile(...args);
         } finally {
           rec.active = false;
@@ -632,6 +1668,46 @@
   const prevOnMessage = typeof self.onmessage === 'function' ? self.onmessage : null;
   self.onmessage = async (event) => {
     const data = event && event.data;
+    if (data && typeof data === 'object' && Object.prototype.hasOwnProperty.call(data, 'difftexr_compile_plan')) {
+      pendingCompilePlan = data.difftexr_compile_plan || null;
+      return;
+    }
+
+    if (data && data.difftexr_get_fmt_stats) {
+      const req = data.difftexr_get_fmt_stats;
+      const requestId = req && req.requestId !== undefined ? req.requestId : null;
+      try {
+        installPipelineHooks();
+        const mod = self.pipeline && self.pipeline.Module ? await self.pipeline.Module : null;
+        const st = mod ? moduleFmtStates.get(mod) : null;
+        self.postMessage({
+          requestId,
+          difftexr_fmt_stats: st
+            ? {
+                hits: st.stats.hits,
+                misses: st.stats.misses,
+                builds: st.stats.builds,
+                buildFailures: st.stats.buildFailures,
+                fallbacks: st.stats.fallbacks,
+                headerCaptures: st.stats.headerCaptures,
+                cacheSize: st.cache.size,
+                cacheTotalBytes: st.totalBytes,
+                cachedKeys: Array.from(st.cache.keys()),
+                blacklistedKeys: Array.from(st.blacklist),
+                seenKeys: Array.from(st.seen),
+              }
+            : null,
+        });
+      } catch (err) {
+        self.postMessage({
+          requestId,
+          difftexr_fmt_stats: null,
+          difftexr_fmt_error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
     if (data && data.difftexr_read_aux_files) {
       const req = data.difftexr_read_aux_files;
       const requestId = req && req.requestId !== undefined ? req.requestId : null;

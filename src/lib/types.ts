@@ -117,6 +117,7 @@ export interface CompileResult {
   errorMessage?: string;
   isDraft?: boolean;
   usedCachedAux?: boolean;
+  usedPrecompiledPreamble?: boolean;
   auxFiles?: Array<{ path: string; bytes: Uint8Array }>;
   auxTruncated?: boolean;
   failureKind?: 'tex' | 'bib' | 'timeout' | 'worker' | 'cancelled';

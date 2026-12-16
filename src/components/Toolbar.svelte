@@ -28,6 +28,7 @@
     autoCompile: boolean;
     livePreview: boolean;
     isDraftPdf?: boolean;
+    usedPrecompiledPreamble?: boolean;
     canDownloadTex: boolean;
     canDownloadZip: boolean;
     canDownloadPdf: boolean;
@@ -64,6 +65,7 @@
     autoCompile,
     livePreview,
     isDraftPdf = false,
+    usedPrecompiledPreamble = false,
     canDownloadTex,
     canDownloadZip,
     canDownloadPdf,
@@ -253,10 +255,14 @@
           <span
             class="pill"
             title={isDraftPdf
-              ? 'Time for BusyTeX single-pass draft update (full build runs when typing pauses)'
-              : 'Time for BusyTeX PDF compilation'}
+              ? usedPrecompiledPreamble
+                ? 'Time for BusyTeX single-pass draft update using a cached preamble .fmt (full build runs when typing pauses)'
+                : 'Time for BusyTeX single-pass draft update (full build runs when typing pauses)'
+              : usedPrecompiledPreamble
+                ? 'Time for BusyTeX PDF compilation using a cached preamble .fmt'
+                : 'Time for BusyTeX PDF compilation'}
           >
-            pdf {formatTiming(compileMs)}{#if isDraftPdf}<span class="draft-tag" data-testid="pdf-draft-tag"> · draft</span>{/if}
+            pdf {formatTiming(compileMs)}{#if usedPrecompiledPreamble}<span class="fmt-tag" data-testid="pdf-fmt-tag"> · fmt</span>{/if}{#if isDraftPdf}<span class="draft-tag" data-testid="pdf-draft-tag"> · draft</span>{/if}
           </span>
         {/if}
       </div>
@@ -712,6 +718,11 @@
 
   .draft-tag {
     color: var(--warn);
+    font-weight: 600;
+  }
+
+  .fmt-tag {
+    color: var(--ok, #1d7a46);
     font-weight: 600;
   }
 

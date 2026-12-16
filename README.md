@@ -137,12 +137,16 @@ code:
 - **Live Preview**: turn on **Live** in the toolbar for fast updates as you
   type. When cached auxiliary files (`.aux`, `.bbl`, `.toc`) exist for the
   current project, BusyTeX runs a single fast pass and swaps offscreen-rendered
-  canvases without clearing the page. If cross-references, sections, or
-  citations change, a full multi-pass finalize build runs automatically after a
-  short pause. While **Live** is active, **Follow** keeps the preview near
-  your `New .tex` cursor via SyncTeX without jumping if the line is already in
-  view. If you introduce a TeX error while typing, the previous PDF stays
-  visible with a clickable status pill instead of opening the diagnostics drawer.
+  canvases without clearing the page. For `pdflatex`, the worker also caches a
+  precompiled `.fmt` format dump of the preamble on edits when safe (falling back
+  to a standard compile automatically if the preamble cannot be dumped), reuses
+  the pristine WebAssembly heap snapshot across runs, and skips redundant rerun
+  passes once `.aux`/`.toc` files settle. If cross-references, sections, or
+  citations change, a full finalize build runs automatically after a short
+  pause. While **Live** is active, **Follow** keeps the preview near your
+  `New .tex` cursor via SyncTeX without jumping if the line is already in view. If
+  you introduce a TeX error while typing, the previous PDF stays visible with a
+  clickable status pill instead of opening the diagnostics drawer.
 
 Enforced project and archive limits:
 

@@ -362,6 +362,7 @@
   let livePreview = $state(false);
   let liveFollowCursor = $state(true);
   let isDraftPdf = $state(false);
+  let usedPrecompiledPreamble = $state(false);
   let isTransientLiveError = $state(false);
   let liveErrorLabel = $state('⚠ Preview error');
   let liveCursorTarget = $state<{ path: string; line: number } | null>(null);
@@ -653,6 +654,7 @@
     projectGeneration += 1;
     invalidateAuxCache();
     isDraftPdf = false;
+    usedPrecompiledPreamble = false;
     isTransientLiveError = false;
     liveErrorLabel = '⚠ Preview error';
     liveCursorTarget = null;
@@ -1055,6 +1057,7 @@
         draft: useDraft,
         cachedAuxFiles: useDraft ? draftInputAux : undefined,
         captureAux: livePreview,
+        accelerate: true,
       });
 
       if (unmounted) {
@@ -1157,6 +1160,7 @@
           pdfEngine = activeEngine;
           pdfBibBackend = activeBibBackend;
           isDraftPdf = intermediateNeedsFinalize;
+          usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
           sourceSyncTexIndex = null;
           diffSyncTexIndex = null;
           syncTexPageMediaBoxes = [];
@@ -1269,6 +1273,7 @@
         );
 
         isDraftPdf = needsFinalize;
+        usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
         if (needsFinalize) {
           if (livePreview && autoCompile) {
             scheduleFinalizeCompile(LIVE_FINALIZE_IDLE_MS);
@@ -2352,6 +2357,7 @@
     {autoCompile}
     {livePreview}
     {isDraftPdf}
+    {usedPrecompiledPreamble}
     canDownloadTex={hasFreshDiff}
     canDownloadZip={hasFreshDiff}
     canDownloadPdf={Boolean(latestPdfBytes)}

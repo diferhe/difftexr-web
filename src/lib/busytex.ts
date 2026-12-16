@@ -15,7 +15,18 @@ import {
   mergeCachedAuxFiles,
   type CachedAuxFile,
 } from './live-preview.ts';
+import {
+  PRECOMPILED_FMT_DIR,
+  extractPrecompiledPreamblePlan,
+} from './preamble-cache.ts';
 export { decodeSyncTexPayload } from './synctex.ts';
+export {
+  PRECOMPILED_FMT_DIR,
+  collectPreambleDependencies,
+  extractPrecompiledPreamblePlan,
+  findDocumentBeginOffset,
+  hasUnsafePreambleConstruct,
+} from './preamble-cache.ts';
 import type { BibBackend, BusyTexStage, CompileResult, Diagnostic, EngineKind } from './types';
 
 export interface CompileTexOptions {
@@ -29,6 +40,7 @@ export interface CompileTexOptions {
   draft?: boolean;
   cachedAuxFiles?: ReadonlyArray<CachedAuxFile>;
   captureAux?: boolean;
+  accelerate?: boolean;
 }
 
 export interface DiagnosticParseContext {
@@ -741,6 +753,7 @@ function makeAbortResult(message: string, compileMs = 0): CompileResult {
     diagnostics: [],
     compileMs,
     errorMessage: message,
+    usedPrecompiledPreamble: false,
     failureKind: 'cancelled',
   };
 }
@@ -1898,6 +1911,7 @@ export class TexCompiler {
             errorMessage: collisionError,
             isDraft: false,
             usedCachedAux: false,
+            usedPrecompiledPreamble: false,
             failureKind: 'bib',
           };
         }
@@ -1909,21 +1923,22 @@ export class TexCompiler {
         : additionalFiles;
       const usedCachedAux = isDraft && compileAdditionalFiles.length > additionalFiles.length;
 
-      let captureArmed = false;
-      if (opts.captureAux && this.runner?.isInitialized()) {
+      const needWorkerHook = Boolean(opts.captureAux || opts.accelerate);
+      let workerHookArmed = false;
+      if (needWorkerHook && this.runner?.isInitialized()) {
         const worker =
           (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
         if (worker) {
           let installTimedOut = false;
           try {
             const installRes = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
-            captureArmed = installRes.ok;
+            workerHookArmed = installRes.ok;
             installTimedOut = installRes.timedOut;
           } catch (installErr) {
             if (installErr instanceof CompileAbortedError && installErr.isCancellation) {
               throw installErr;
             }
-            captureArmed = false;
+            workerHookArmed = false;
           }
 
           if (installTimedOut && gen === this.runnerGeneration) {
@@ -1939,7 +1954,7 @@ export class TexCompiler {
             if (!tool || !this.runner?.isInitialized()) {
               throw new Error('BusyTeX compiler is not initialized');
             }
-            captureArmed = false;
+            workerHookArmed = false;
             this.emitStatus(
               'compiling',
               isDraft
@@ -1952,6 +1967,40 @@ export class TexCompiler {
 
       if (gen !== this.runnerGeneration) {
         return makeAbortResult('Compilation cancelled', performance.now() - start);
+      }
+
+      if (workerHookArmed && this.runner?.isInitialized()) {
+        const activeWorker =
+          (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
+        if (activeWorker) {
+          let compilePlanPayload: Record<string, unknown> | null = null;
+          if (opts.accelerate) {
+            const preamblePlan = extractPrecompiledPreamblePlan(
+              texSource,
+              additionalFiles,
+              mainTexPath,
+              opts.engine,
+            );
+            if (preamblePlan) {
+              compilePlanPayload = {
+                key: preamblePlan.key,
+                preambleText: preamblePlan.preambleText,
+                paddedBody: preamblePlan.paddedBody,
+                jobStem: preamblePlan.jobStem,
+                allowBuildFmt: Boolean(isDraft || opts.captureAux || bibtex || biber),
+                expectedMainTexPath: mainTexPath,
+                expectedDriver:
+                  opts.engine === 'xelatex' ? 'xetex_bibtex8_dvipdfmx' : 'pdftex_bibtex8',
+                expectedSourceHash: preamblePlan.sourceHash,
+              };
+            }
+          }
+          try {
+            activeWorker.postMessage({ difftexr_compile_plan: compilePlanPayload });
+          } catch {
+            // Ignore pre-compile plan delivery failures; BusyTeX still compiles normally.
+          }
+        }
       }
 
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -1990,6 +2039,13 @@ export class TexCompiler {
 
       const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
       const success = Boolean(rawResult.success && pdfBytes);
+      const fmtArgPrefix = `--fmt ${PRECOMPILED_FMT_DIR}/`;
+      const usedPrecompiledPreamble = Boolean(
+        Array.isArray(rawResult.logs) &&
+          rawResult.logs.some(
+            (entry) => typeof entry.cmd === 'string' && entry.cmd.includes(fmtArgPrefix),
+          ),
+      );
 
       const compileMs = performance.now() - start;
       const rawLog = selectFinalTexLog(rawResult);
@@ -2021,7 +2077,7 @@ export class TexCompiler {
       let auxTruncated = false;
       let retiredForAuxTimeout = false;
       if (success && opts.captureAux) {
-        if (!captureArmed || !this.runner?.isInitialized()) {
+        if (!workerHookArmed || !this.runner?.isInitialized()) {
           auxTruncated = true;
         } else {
           try {
@@ -2101,6 +2157,7 @@ export class TexCompiler {
           : firstError || `Compilation failed (exit code ${rawResult.exitCode})`,
         isDraft,
         usedCachedAux,
+        usedPrecompiledPreamble,
         auxFiles,
         auxTruncated: opts.captureAux ? auxTruncated : false,
         failureKind,
@@ -2140,6 +2197,7 @@ export class TexCompiler {
         ],
         compileMs,
         errorMessage: msg,
+        usedPrecompiledPreamble: false,
         failureKind,
       };
     } finally {
