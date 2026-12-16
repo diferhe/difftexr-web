@@ -825,7 +825,13 @@ class CancellableBusyTexRunner extends BusyTexRunner {
 
     // Match BusyTexRunner startup by running ensureCacheVersion() directly, bounded by initTimeoutMs and Cancel.
     await this.runWithInitGuard(
-      ensureCacheVersion(),
+      Promise.resolve()
+        .then(() => ensureCacheVersion())
+        .catch(() => {
+          // Restricted browser contexts (e.g. sandboxed iframes or blocked storage) can throw
+          // SecurityError on localStorage/indexedDB access; treat cache version checks as nonfatal
+          // while still enforcing initTimeoutMs and Cancel via runWithInitGuard.
+        }),
       'Timeout waiting for BusyTeX cache initialization',
     );
     if (this.disposed) {
@@ -980,14 +986,26 @@ class CancellableBusyTexRunner extends BusyTexRunner {
     if (this.disposed) {
       return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
     }
-    if (typeof indexedDB === 'undefined') {
+    let idb: IDBFactory | null = null;
+    try {
+      idb = typeof indexedDB === 'undefined' ? null : indexedDB;
+    } catch {
+      return Promise.resolve(null);
+    }
+    if (!idb) {
+      return Promise.resolve(null);
+    }
+
+    let request: IDBOpenDBRequest;
+    try {
+      request = idb.open(EM_CACHE_DB);
+    } catch {
       return Promise.resolve(null);
     }
 
     return new Promise<IDBDatabase | null>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const request = indexedDB.open(EM_CACHE_DB);
 
       const cleanup = () => {
         if (timer !== null) {

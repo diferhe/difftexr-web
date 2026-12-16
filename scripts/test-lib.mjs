@@ -2978,7 +2978,7 @@ test('Live Preview turn-11/12 fixes: cancellable BusyTexRunner init + cache path
   const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
   const origWorker = globalThis.Worker;
   const origIndexedDB = globalThis.indexedDB;
-  const origLocalStorage = globalThis.localStorage;
+  const origLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
 
   try {
     // Part A: CancellableBusyTexRunner handles cache preflight/eviction, init timer, and retry loop on Cancel
@@ -3141,10 +3141,20 @@ test('Live Preview turn-11/12 fixes: cancellable BusyTexRunner init + cache path
                 }
               });
             }
+          } else if (scenario === 'denied-storage') {
+            queueMicrotask(() => {
+              if (!this.terminated) {
+                this.onmessage?.({ data: { initialized: { pdftex: 'ok' } } });
+              }
+            });
           }
           return;
         }
-        if (msg.main_tex_path && scenario === 'non-cancel-retry' && this.idx === 2) {
+        if (
+          msg.main_tex_path &&
+          ((scenario === 'non-cancel-retry' && this.idx === 2) ||
+            (scenario === 'denied-storage' && this.idx === 1))
+        ) {
           queueMicrotask(() => {
             if (!this.terminated) {
               this.onmessage?.({
@@ -3306,10 +3316,56 @@ test('Live Preview turn-11/12 fixes: cancellable BusyTexRunner init + cache path
     assert.deepEqual(metadataKeys, ['metadata/other.data']);
     assert.deepEqual(packageKeys, ['package/other.data/b']);
     compiler5.dispose();
+
+    // Scenario 6: Denied browser storage access (SecurityError) is nonfatal during preflight
+    resetCounters();
+    scenario = 'denied-storage';
+    const securityErr = Object.assign(new Error('Storage access is denied'), {
+      name: 'SecurityError',
+    });
+    globalThis.localStorage = /** @type {any} */ ({
+      getItem: () => {
+        throw securityErr;
+      },
+      setItem: () => {
+        throw securityErr;
+      },
+    });
+    const compiler6a = new TexCompiler({ initTimeoutMs: 50, initRetries: 0 });
+    const res6a = await compiler6a.compile(
+      '\\documentclass{article}\\begin{document}DeniedMethod\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    assert.equal(res6a.success, true);
+    assert.ok(res6a.pdf && res6a.pdf.byteLength === 4);
+    assert.equal(workersCreated, 1);
+    compiler6a.dispose();
+
+    // Throwing global getter for localStorage is also nonfatal
+    resetCounters();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        throw securityErr;
+      },
+    });
+    const compiler6b = new TexCompiler({ initTimeoutMs: 50, initRetries: 0 });
+    const res6b = await compiler6b.compile(
+      '\\documentclass{article}\\begin{document}DeniedGetter\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    assert.equal(res6b.success, true);
+    assert.ok(res6b.pdf && res6b.pdf.byteLength === 4);
+    assert.equal(workersCreated, 1);
+    compiler6b.dispose();
   } finally {
     globalThis.Worker = origWorker;
     globalThis.indexedDB = origIndexedDB;
-    globalThis.localStorage = origLocalStorage;
+    if (origLocalStorageDesc) {
+      Object.defineProperty(globalThis, 'localStorage', origLocalStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
   }
 
   // Part B: unlink frees recorder slots, record clears after capture, and detached buffers GC
