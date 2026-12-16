@@ -22,11 +22,18 @@ import {
 } from '../src/lib/bib-merge.ts';
 import {
   collectReachableTexSources,
+  decodeSyncTexPayload,
   detectBibBackend,
   formatBiberBasenameCollisionError,
   parseTeXDiagnostics,
   stripTexComments,
 } from '../src/lib/busytex.ts';
+import {
+  forwardSync,
+  inverseSync,
+  normalizeSyncTexInputPath,
+  parseSyncTex,
+} from '../src/lib/synctex.ts';
 import { DEMO_PRESETS } from '../src/lib/examples.ts';
 
 const encoder = new TextEncoder();
@@ -1062,4 +1069,96 @@ test('Round 7 Biber: case-only sibling .bib files (Refs.bib vs refs.bib) resolve
     ['Refs.bib', 'refs.bib'],
   );
   assert.deepEqual(ambigCaseFiltered.basenameCollisions, ['refs.bib (Refs.bib, refs.bib)']);
+});
+
+test('SyncTeX: decodeSyncTexPayload, path normalization, = coords, forward & inverse lookup', () => {
+  const SP = 65781.76;
+  const pt = (v) => Math.round(v * SP);
+
+  const sample = [
+    'SyncTeX Version:1',
+    'Input:1:/home/web_user/project_dir/paper/./main.tex',
+    'Input:2:/work/paper/sections/intro.tex',
+    'Input:3:/texlive/texmf-dist/tex/latex/base/article.cls',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '{1',
+    `[1,1:${pt(72)},${pt(700)}:${pt(468)},${pt(640)},0`, // outer page vbox should be bypassed when finer hbox exists
+    `(1,12,4:${pt(72)},${pt(120)}:${pt(180)},${pt(10)},${pt(2)}`,
+    `x1,12:=${pt(140)}`, // horizontal coordinate '=' reuses 72pt
+    `k1,12:=${pt(140)}:${pt(20)}`, // kern ending at '='
+    ')',
+    `]`,
+    `(2,5:${pt(72)},${pt(180)}:${pt(200)},${pt(11)},${pt(3)}`,
+    `g2,5:${pt(280)},=`, // vertical coordinate '=' reuses 180pt
+    ')',
+    `h3,10:${pt(72)},${pt(150)}:${pt(300)},${pt(10)},0`, // TeX Live class record should be ignored
+    '}1',
+    '{2',
+    `(2,18:${pt(72)},${pt(100)}:${pt(120)},${pt(10)},${pt(2)}`,
+    `(2,18:${pt(200)},=:${pt(80)},${pt(10)},${pt(2)}`,
+    ')',
+    ')',
+    '}2',
+    'Postamble:',
+    'Count:10',
+  ].join('\n');
+
+  // 1. Decompression handles plain text, gzipped .synctex.gz, and invalid buffers safely
+  const gzBytes = gzipSync(encoder.encode(sample));
+  assert.equal(decodeSyncTexPayload(gzBytes), sample);
+  assert.equal(decodeSyncTexPayload(encoder.encode(sample)), sample);
+  assert.equal(decodeSyncTexPayload(new Uint8Array([1, 2, 3])), null);
+
+  // 2. Path normalization
+  assert.equal(normalizeSyncTexInputPath('/home/web_user/project_dir/paper/./diff.tex'), 'paper/diff.tex');
+  assert.equal(normalizeSyncTexInputPath('/work/sections/../main.tex'), 'main.tex');
+  assert.equal(normalizeSyncTexInputPath('/texlive/texmf-dist/tex/latex/base/article.cls'), null);
+
+  // 3. Parse index & forwardSync
+  const idx = parseSyncTex(sample, 'paper');
+  assert.ok(idx !== null);
+  assert.equal(idx.files.has('paper/main.tex'), true);
+  assert.equal(idx.files.has('paper/sections/intro.tex'), true);
+
+  const fwd1 = forwardSync(idx, 'paper/main.tex', 12);
+  assert.ok(fwd1 !== null);
+  assert.equal(fwd1.page, 1);
+  assert.equal(fwd1.exact, true);
+  assert.ok(fwd1.rects.length >= 1);
+  assert.ok(Math.abs(fwd1.rects[0].left - 72) < 5);
+
+  // Nearest-line fallback (+-12 lines) when exact line has no SyncTeX records
+  const fwdNear = forwardSync(idx, 'paper/sections/intro.tex', 6);
+  assert.ok(fwdNear !== null);
+  assert.equal(fwdNear.exact, false);
+  assert.equal(fwdNear.matchedLine, 5);
+  assert.equal(fwdNear.page, 1);
+
+  // Adjacent hboxes on line 18 of page 2 merge into one clean highlight strip
+  const fwdMerge = forwardSync(idx, 'paper/sections/intro.tex', 18);
+  assert.ok(fwdMerge !== null);
+  assert.equal(fwdMerge.page, 2);
+  assert.equal(fwdMerge.rects.length, 1);
+  assert.ok(fwdMerge.rects[0].width >= 200);
+
+  // 4. InverseSync: inside hbox (not outer page vbox), margin click fallback, system file ignored
+  const invExact = inverseSync(idx, 1, 282, 178);
+  assert.ok(invExact !== null);
+  assert.equal(invExact.file, 'paper/sections/intro.tex');
+  assert.equal(invExact.line, 5);
+
+  // Click near the blank left margin along y=116 still hits main.tex:12
+  const invMargin = inverseSync(idx, 1, 24, 116);
+  assert.ok(invMargin !== null);
+  assert.equal(invMargin.file, 'paper/main.tex');
+  assert.equal(invMargin.line, 12);
+
+  // Click strictly on TeX Live package record (y=146 where no user node hits) ignores system file
+  const invSys = inverseSync(idx, 1, 150, 146);
+  assert.ok(invSys === null || invSys.file !== 'article.cls');
 });

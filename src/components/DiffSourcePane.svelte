@@ -15,6 +15,8 @@
     outputFileName?: string;
     theme: 'light' | 'dark';
     visible?: boolean;
+    canSyncToPdf?: boolean;
+    onsyncToPdf?: (compiledLine: number) => void;
   }
 
   let {
@@ -26,6 +28,8 @@
     outputFileName = 'diff.tex',
     theme,
     visible = true,
+    canSyncToPdf = false,
+    onsyncToPdf,
   }: Props = $props();
 
   let hostEl: HTMLDivElement | undefined = $state();
@@ -106,6 +110,42 @@
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         StreamLanguage.define(stex),
         themeCompartment.of(buildThemeExtension(theme)),
+        EditorView.domEventHandlers({
+          mousedown(event, editorView) {
+            if (
+              !canSyncToPdf ||
+              !onsyncToPdf ||
+              !displayedSource ||
+              !(event.ctrlKey || event.metaKey) ||
+              event.button !== 0 ||
+              event.altKey ||
+              event.shiftKey
+            ) {
+              return false;
+            }
+            const pos =
+              editorView.posAtCoords({ x: event.clientX, y: event.clientY }, false) ??
+              editorView.state.selection.main.head;
+            event.preventDefault();
+            syncDiffLine(pos);
+            return true;
+          },
+          keydown(event, editorView) {
+            if (
+              !canSyncToPdf ||
+              !onsyncToPdf ||
+              !displayedSource ||
+              !(event.ctrlKey || event.metaKey) ||
+              !event.shiftKey ||
+              event.key.toLowerCase() !== 'j'
+            ) {
+              return false;
+            }
+            event.preventDefault();
+            syncDiffLine(editorView.state.selection.main.head);
+            return true;
+          },
+        }),
       ],
     });
 
@@ -177,6 +217,15 @@
     view.focus();
   }
 
+  function syncDiffLine(pos?: number): void {
+    if (!canSyncToPdf || !onsyncToPdf || !displayedSource || !view) return;
+    const targetPos = pos ?? view.state.selection.main.head;
+    const displayedLine = view.state.doc.lineAt(targetPos).number;
+    const compiledLine =
+      isFragment && !showWrappedSource ? displayedLine + wrapperHeaderLines : displayedLine;
+    onsyncToPdf(compiledLine);
+  }
+
   async function copySource(): Promise<void> {
     try {
       await navigator.clipboard.writeText(displayedSource);
@@ -221,21 +270,34 @@
       {lineCount === 1 ? 'line' : 'lines'} (read-only)
     </span>
 
-    <button
-      type="button"
-      class="ctrl-btn compact"
-      disabled={!displayedSource}
-      onclick={copySource}
-      data-testid="copy-diff-btn"
-    >
-      {#if copyState === 'copied'}
-        Copied
-      {:else if copyState === 'failed'}
-        Copy failed
-      {:else}
-        Copy LaTeX
-      {/if}
-    </button>
+    <div class="source-actions">
+      <button
+        type="button"
+        class="ctrl-btn compact"
+        disabled={!displayedSource || !canSyncToPdf || !onsyncToPdf}
+        title="Jump from the current diff line to the PDF (Ctrl/Cmd+Click or Ctrl/Cmd+Shift+J)"
+        onclick={() => syncDiffLine()}
+        data-testid="diff-source-sync-pdf-btn"
+      >
+        Sync → PDF
+      </button>
+
+      <button
+        type="button"
+        class="ctrl-btn compact"
+        disabled={!displayedSource}
+        onclick={copySource}
+        data-testid="copy-diff-btn"
+      >
+        {#if copyState === 'copied'}
+          Copied
+        {:else if copyState === 'failed'}
+          Copy failed
+        {:else}
+          Copy LaTeX
+        {/if}
+      </button>
+    </div>
   </div>
 
   <div class="cm-host" bind:this={hostEl}></div>
@@ -289,6 +351,12 @@
   .source-meta {
     font-size: 11.5px;
     color: var(--muted);
+  }
+
+  .source-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .ctrl-btn.compact {

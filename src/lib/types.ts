@@ -81,11 +81,35 @@ export interface Diagnostic {
   rawLine: string;
 }
 
+export interface SyncTexRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface SyncTexForwardMatch {
+  page: number;
+  rects: SyncTexRect[];
+  matchedLine: number;
+  exact: boolean;
+}
+
+export interface SyncTexInverseMatch {
+  file: string;
+  line: number;
+  column: number;
+  page: number;
+  rect: SyncTexRect | null;
+}
+
 export interface CompileResult {
   success: boolean;
   pdf: Uint8Array | null;
   log: string;
   rewrittenLog: string;
+  rawSyncTex?: string | null;
+  synctex?: string | null;
   diagnostics: Diagnostic[];
   compileMs: number;
   errorMessage?: string;

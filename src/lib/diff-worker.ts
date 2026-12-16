@@ -1,5 +1,6 @@
 import init, {
   rewrite_log,
+  rewrite_synctex,
   run_diff,
   run_project_diff,
   version,
@@ -39,6 +40,12 @@ export type WorkerRequest =
     }
   | {
       id: number;
+      type: 'rewriteSyncTex';
+      rawSyncTex: string;
+      lineMapText: string;
+    }
+  | {
+      id: number;
       type: 'version';
     };
 
@@ -61,6 +68,12 @@ export type WorkerResponse =
       id: number;
       ok: true;
       type: 'rewriteLog';
+      rewritten: string;
+    }
+  | {
+      id: number;
+      ok: true;
+      type: 'rewriteSyncTex';
       rewritten: string;
     }
   | {
@@ -156,6 +169,18 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         id: req.id,
         ok: true,
         type: 'rewriteLog',
+        rewritten,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (req.type === 'rewriteSyncTex') {
+      const rewritten = rewrite_synctex(req.rawSyncTex, req.lineMapText);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        type: 'rewriteSyncTex',
         rewritten,
       };
       self.postMessage(response);

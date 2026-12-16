@@ -22,12 +22,14 @@
     subtitle?: string;
     theme: 'light' | 'dark';
     testId?: string;
+    canSyncToPdf?: boolean;
     importError?: string | null;
     importNotice?: string | null;
     onclearImportError?: () => void;
     onclearImportNotice?: () => void;
     onselectFile: (path: string) => void;
     oneditText: (path: string, nextText: string) => boolean;
+    onsyncToPdf?: (path: string, line: number) => void;
     onaddFile: (
       file: ProjectFile,
       expectedProjectKey?: number,
@@ -53,12 +55,14 @@
     subtitle = '',
     theme,
     testId = 'editor-pane',
+    canSyncToPdf = false,
     importError = null,
     importNotice = null,
     onclearImportError,
     onclearImportNotice,
     onselectFile,
     oneditText,
+    onsyncToPdf,
     onaddFile,
     ondeleteFile,
     onsetMainFile,
@@ -326,6 +330,40 @@
       doc,
       extensions: [
         EditorView.domEventHandlers({
+          mousedown(event, editorView) {
+            if (
+              !canSyncToPdf ||
+              !onsyncToPdf ||
+              !(event.ctrlKey || event.metaKey) ||
+              event.button !== 0 ||
+              event.altKey ||
+              event.shiftKey
+            ) {
+              return false;
+            }
+            const pos =
+              editorView.posAtCoords({ x: event.clientX, y: event.clientY }, false) ??
+              editorView.state.selection.main.head;
+            event.preventDefault();
+            const line = editorView.state.doc.lineAt(pos).number;
+            onsyncToPdf(activeFile?.path ?? filePath, line);
+            return true;
+          },
+          keydown(event, editorView) {
+            if (
+              !canSyncToPdf ||
+              !onsyncToPdf ||
+              !(event.ctrlKey || event.metaKey) ||
+              !event.shiftKey ||
+              event.key.toLowerCase() !== 'j'
+            ) {
+              return false;
+            }
+            event.preventDefault();
+            const line = editorView.state.doc.lineAt(editorView.state.selection.main.head).number;
+            onsyncToPdf(activeFile?.path ?? filePath, line);
+            return true;
+          },
           dragover(event) {
             if (!hasDraggedFiles(event)) return false;
             event.preventDefault();
@@ -584,6 +622,20 @@
     });
     fileStates.set(activeFile.path, view.state);
     view.focus();
+  }
+
+  function syncCurrentCursor(): void {
+    if (!canSyncToPdf || !onsyncToPdf || !activeFile || activeFile.kind !== 'text') return;
+    let line = 1;
+    if (view && editorLoadedPath === activeFile.path) {
+      line = view.state.doc.lineAt(view.state.selection.main.head).number;
+    } else {
+      const saved = fileStates.get(activeFile.path);
+      if (saved) {
+        line = saved.doc.lineAt(saved.selection.main.head).number;
+      }
+    }
+    onsyncToPdf(activeFile.path, line);
   }
 
   function handleUploadInput(event: Event): void {
@@ -873,6 +925,18 @@
         <span class="line-meta mono">{formatByteSize(activeFile.bytes?.byteLength ?? 0)}</span>
       {:else}
         <span class="line-meta mono">{lineCount} {lineCount === 1 ? 'line' : 'lines'}</span>
+      {/if}
+
+      {#if canSyncToPdf && onsyncToPdf && activeFile?.kind === 'text'}
+        <button
+          type="button"
+          class="ctrl-btn compact"
+          data-testid={`${testId}-sync-pdf-btn`}
+          title="Jump to this line in the PDF (Ctrl/Cmd+Click or Ctrl/Cmd+Shift+J)"
+          onclick={syncCurrentCursor}
+        >
+          Sync → PDF
+        </button>
       {/if}
 
       <button

@@ -8,7 +8,7 @@
     type PdfLoadHandle,
     type PdfRenderHandle,
   } from '../lib/pdf';
-  import type { BusyTexStage } from '../lib/types';
+  import type { BusyTexStage, SyncTexRect } from '../lib/types';
 
   interface Props {
     pdfData: Uint8Array | null;
@@ -18,8 +18,12 @@
     compileError: string | null;
     isStale?: boolean;
     visible?: boolean;
+    hasSyncTex?: boolean;
+    syncHighlight?: { page: number; rects: SyncTexRect[]; id: number } | null;
+    syncNotice?: string | null;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
+    oninverseSync?: (page: number, xPt: number, yPt: number) => void;
   }
 
   let {
@@ -30,8 +34,12 @@
     compileError,
     isStale = false,
     visible = true,
+    hasSyncTex = false,
+    syncHighlight = null,
+    syncNotice = null,
     onopenDiagnostics,
     onretryCompile,
+    oninverseSync,
   }: Props = $props();
 
   const MIN_SCALE = 0.2;
@@ -486,6 +494,56 @@
     pdfRenderError = null;
     pumpRenderQueue();
   }
+
+  function handlePageSyncEvent(pageNum: number, event: MouseEvent): void {
+    if (!hasSyncTex || !oninverseSync) return;
+    const frame = frameEls[pageNum];
+    if (!frame) return;
+    const bounds = frame.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
+
+    const baseSize = pageBaseSizes[pageNum - 1] ?? {
+      width: basePageWidth,
+      height: basePageHeight,
+    };
+    const scaleX = bounds.width / baseSize.width;
+    const scaleY = bounds.height / baseSize.height;
+    const xPt = (event.clientX - bounds.left) / (scaleX > 0 ? scaleX : effectiveScale);
+    const yPt = (event.clientY - bounds.top) / (scaleY > 0 ? scaleY : effectiveScale);
+    oninverseSync(pageNum, xPt, yPt);
+  }
+
+  export async function scrollToSyncTarget(
+    page: number,
+    rects: ReadonlyArray<SyncTexRect>,
+  ): Promise<void> {
+    if (unmounted || !currentDoc || page < 1 || page > pageCount) {
+      return;
+    }
+
+    for (let p = Math.max(1, page - 1); p <= Math.min(pageCount, page + 1); p++) {
+      nearPages.add(p);
+    }
+    pumpRenderQueue();
+    await tick();
+
+    const vp = viewportEl;
+    const frame = frameEls[page];
+    if (!vp || !frame) return;
+
+    const vpRect = vp.getBoundingClientRect();
+    const frameRect = frame.getBoundingClientRect();
+    const targetYInFrame =
+      rects.length > 0
+        ? (rects[0].top + rects[0].height / 2) * effectiveScale
+        : frameRect.height * 0.35;
+    const targetTop =
+      vp.scrollTop + (frameRect.top - vpRect.top) + targetYInFrame - vp.clientHeight * 0.35;
+    vp.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: 'smooth',
+    });
+  }
 </script>
 
 <div class="pdf-preview" data-testid="pdf-preview">
@@ -497,6 +555,22 @@
         </span>
       {:else}
         <span class="pill">No PDF yet</span>
+      {/if}
+
+      {#if hasSyncTex && pageCount > 0}
+        <span
+          class="pill ok"
+          data-testid="synctex-pill"
+          title="SyncTeX ready — double-click or Ctrl/Cmd-click on the PDF to jump to source"
+        >
+          SyncTeX
+        </span>
+      {/if}
+
+      {#if syncNotice}
+        <span class="pill info mono" data-testid="synctex-notice">
+          {syncNotice}
+        </span>
       {/if}
 
       {#if isStale && pageCount > 0}
@@ -604,14 +678,42 @@
           }}
           {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
           {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div
             bind:this={frameEls[pageNum]}
             class="pdf-page-frame"
+            class:synctex-ready={hasSyncTex}
             data-page={pageNum}
             style:width={`${frameW}px`}
             style:height={`${frameH}px`}
+            title={hasSyncTex
+              ? 'Double-click or Ctrl/Cmd-click to jump to LaTeX source'
+              : undefined}
+            ondblclick={(e) => handlePageSyncEvent(pageNum, e)}
+            onclick={(e) => {
+              if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                handlePageSyncEvent(pageNum, e);
+              }
+            }}
           >
             <canvas bind:this={canvasEls[pageNum]} class="pdf-canvas"></canvas>
+            {#if syncHighlight && syncHighlight.page === pageNum && syncHighlight.rects.length > 0}
+              {#key syncHighlight.id}
+                <div class="synctex-overlay" aria-hidden="true">
+                  {#each syncHighlight.rects as r, idx (idx)}
+                    <div
+                      class="synctex-highlight-box"
+                      data-testid="synctex-highlight"
+                      style:left={`${r.left * effectiveScale}px`}
+                      style:top={`${r.top * effectiveScale}px`}
+                      style:width={`${r.width * effectiveScale}px`}
+                      style:height={`${r.height * effectiveScale}px`}
+                    ></div>
+                  {/each}
+                </div>
+              {/key}
+            {/if}
           </div>
         {/each}
       </div>
@@ -772,6 +874,45 @@
   .pdf-canvas {
     display: block;
     max-width: none;
+  }
+
+  .pdf-page-frame.synctex-ready {
+    cursor: text;
+  }
+
+  .synctex-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .synctex-highlight-box {
+    position: absolute;
+    border-radius: 3px;
+    background: rgba(217, 107, 31, 0.24);
+    box-shadow: 0 0 0 1.5px rgba(217, 107, 31, 0.85);
+    animation: synctex-pulse 2.6s ease-out forwards;
+  }
+
+  @keyframes synctex-pulse {
+    0% {
+      opacity: 0;
+      transform: scale(0.985);
+      background: rgba(42, 120, 214, 0.34);
+      box-shadow: 0 0 0 2px rgba(42, 120, 214, 0.95);
+    }
+    15% {
+      opacity: 1;
+      transform: scale(1);
+      background: rgba(217, 107, 31, 0.28);
+      box-shadow: 0 0 0 1.5px rgba(217, 107, 31, 0.9);
+    }
+    75% {
+      opacity: 1;
+    }
+    100% {
+      opacity: 0;
+    }
   }
 
   .empty-state {

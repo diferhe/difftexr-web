@@ -41,7 +41,7 @@ Available scripts (run from `web/`):
 - `npm run dev -- --host 0.0.0.0`: expose the development server on your local
   network.
 - `npm run test`: run the Node unit tests for archive unpacking, path limits,
-  bibliography merging, and TeX log parsing (`scripts/test-lib.mjs`).
+  bibliography merging, SyncTeX parsing, and TeX log parsing (`scripts/test-lib.mjs`).
 - `npm run check`: run `svelte-check` and TypeScript type-checking.
 - `npm run check:assets`: verify that the generated WASM bindings and BusyTeX
   runtime files exist and are non-empty.
@@ -123,6 +123,12 @@ code:
   `.bib`, `.bbl`, `.sty`, `.cls`, and image files. Common build outputs and OS
   metadata files (such as `.aux`, `.log`, `.synctex.gz`, `__MACOSX`, and
   `.git`) are skipped on import.
+- **SyncTeX**: BusyTeX compiles with `-synctex=1`, and difftexr in WebAssembly
+  rewrites the SyncTeX data back to the `New .tex` files (including
+  `--flatten` projects and wrapped fragments). From `New .tex` or `Diff
+  Source`, click **Sync → PDF**, press `Ctrl/Cmd+Click`, or press
+  `Ctrl/Cmd+Shift+J` to jump to the matching spot in the PDF. From the PDF,
+  double-click or `Ctrl/Cmd+Click` to jump back to the source line.
 
 Enforced project and archive limits:
 

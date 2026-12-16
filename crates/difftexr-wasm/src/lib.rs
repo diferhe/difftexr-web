@@ -830,6 +830,85 @@ pub fn rewrite_log_inner(raw_log: &str, line_map_text: &str) -> String {
     }
 }
 
+fn collapse_work_path(rel_under_work: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rel_under_work.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/work".to_owned()
+    } else {
+        format!("/work/{}", parts.join("/"))
+    }
+}
+
+/// Normalizes a SyncTeX `Input:<tag>:<path>` path from BusyTeX (`/home/web_user/project_dir/...`,
+/// relative `./...`, or `../...`) onto `/work/...` so it matches `LineMap` entries.
+fn normalize_synctex_input_path(raw_path: &str, base_dir: &Path) -> String {
+    const BUSYTEX_ROOT: &str = "/home/web_user/project_dir";
+    let posix = raw_path.replace('\\', "/");
+
+    if posix == BUSYTEX_ROOT {
+        return "/work".to_owned();
+    }
+    if let Some(rest) = posix.strip_prefix("/home/web_user/project_dir/") {
+        return collapse_work_path(rest);
+    }
+    if posix == "/work" {
+        return "/work".to_owned();
+    }
+    if let Some(rest) = posix.strip_prefix("/work/") {
+        return collapse_work_path(rest);
+    }
+    if posix.starts_with('/') {
+        return posix;
+    }
+
+    let base_str = base_dir.to_string_lossy().replace('\\', "/");
+    let rel_base = base_str
+        .strip_prefix("/work/")
+        .unwrap_or(if base_str == "/work" { "" } else { &base_str });
+    let combined = if rel_base.is_empty() {
+        posix
+    } else {
+        format!("{rel_base}/{posix}")
+    };
+    collapse_work_path(&combined)
+}
+
+/// Rewrites a plain SyncTeX Version 1 document using `line_map_text` so records from the
+/// generated diff source resolve back to the user's original source files under `/work`.
+pub fn rewrite_synctex_inner(raw_synctex: &str, line_map_text: &str) -> Result<String, String> {
+    let map = LineMap::parse(line_map_text)?;
+    let base_dir = map.output.parent().unwrap_or_else(|| Path::new("/work"));
+
+    let mut normalized = String::with_capacity(raw_synctex.len());
+    for line in raw_synctex.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[body.len()..];
+        if let Some(rest) = body.strip_prefix("Input:")
+            && let Some((tag, raw_path)) = rest.split_once(':')
+        {
+            let clean_path = normalize_synctex_input_path(raw_path, base_dir);
+            normalized.push_str("Input:");
+            normalized.push_str(tag);
+            normalized.push(':');
+            normalized.push_str(&clean_path);
+            normalized.push_str(ending);
+        } else {
+            normalized.push_str(line);
+        }
+    }
+
+    difftexr::synctex::rewrite(&normalized, &map, base_dir)
+}
+
 fn parse_options(options: JsValue) -> Result<DiffOptions, JsValue> {
     if options.is_undefined() || options.is_null() {
         Ok(DiffOptions::default())
@@ -867,6 +946,11 @@ pub fn run_project_diff(
 #[wasm_bindgen]
 pub fn rewrite_log(raw_log: &str, line_map_text: &str) -> String {
     rewrite_log_inner(raw_log, line_map_text)
+}
+
+#[wasm_bindgen]
+pub fn rewrite_synctex(raw_synctex: &str, line_map_text: &str) -> Result<String, JsValue> {
+    rewrite_synctex_inner(raw_synctex, line_map_text).map_err(|e| JsValue::from_str(&e))
 }
 
 #[wasm_bindgen]
@@ -1982,6 +2066,180 @@ mod tests {
         assert!(
             rewritten.contains("l.2 a &= c \\unknownmath"),
             "rewritten log should map to line 2 of fragment.tex:\n{rewritten}"
+        );
+    }
+
+    #[test]
+    fn rewrite_synctex_handles_single_nested_fragment_and_unflattened() {
+        // 1. Single-file with BusyTeX root + `/./` segment
+        let old_single =
+            "\\documentclass{article}\n\\begin{document}\nOld line.\n\\end{document}\n";
+        let new_single =
+            "\\documentclass{article}\n\\begin{document}\nNew line.\n\\end{document}\n";
+        let single_res = run_diff_inner(old_single, new_single, &DiffOptions::default()).unwrap();
+        let new_line_num = single_res
+            .compilable_text
+            .lines()
+            .position(|l| l.contains("\\DIFadd{New"))
+            .unwrap()
+            + 1;
+        let single_synctex = format!(
+            "SyncTeX Version:1\n\
+             Input:1:/home/web_user/project_dir/./diff.tex\n\
+             Input:2:/texlive/texmf-dist/tex/latex/base/article.cls\n\
+             Output:pdf\n\
+             Magnification:1000\n\
+             Unit:1\n\
+             X Offset:0\n\
+             Y Offset:0\n\
+             Content:\n\
+             !123\n\
+             {{1\n\
+             (1,{new_line_num}:4718592,9437184:1310720,786432,0\n\
+             )\n\
+             }}1\n\
+             !42\n"
+        );
+        let rewritten_single =
+            rewrite_synctex_inner(&single_synctex, &single_res.line_map_text).unwrap();
+        assert!(
+            rewritten_single.contains("Input:3:/work/new.tex"),
+            "{rewritten_single}"
+        );
+        assert!(
+            rewritten_single.contains("h") || rewritten_single.contains("(3,3:"),
+            "{rewritten_single}"
+        );
+        let lines_single: Vec<&str> = rewritten_single.lines().collect();
+        let first_bang = rewritten_single.find('!').unwrap();
+        assert!(
+            lines_single.iter().any(|l| l == &format!("!{first_bang}")),
+            "{rewritten_single}"
+        );
+
+        // 2. Nested multi-file flattened project under `paper/`
+        let nested_old = project(
+            "paper/main.tex",
+            &[
+                (
+                    "paper/main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n",
+                ),
+                ("paper/sections/intro.tex", b"Intro baseline.\n"),
+            ],
+        );
+        let nested_new = project(
+            "paper/main.tex",
+            &[
+                (
+                    "paper/main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n",
+                ),
+                ("paper/sections/intro.tex", b"Intro revised sentence.\n"),
+            ],
+        );
+        let nested_res =
+            run_project_diff_inner(&nested_old, &nested_new, &DiffOptions::default()).unwrap();
+        let intro_line = nested_res
+            .compilable_text
+            .lines()
+            .position(|l| l.contains("\\DIFadd{revised"))
+            .unwrap()
+            + 1;
+        let nested_synctex = format!(
+            "SyncTeX Version:1\n\
+             Input:1:/home/web_user/project_dir/paper/./diff.tex\n\
+             Output:pdf\n\
+             Content:\n\
+             !1\n\
+             {{1\n\
+             (1,{intro_line}:4718592,9437184:1310720,786432,0\n\
+             )\n\
+             }}1\n"
+        );
+        let rewritten_nested =
+            rewrite_synctex_inner(&nested_synctex, &nested_res.line_map_text).unwrap();
+        assert!(
+            rewritten_nested.contains("Input:2:/work/paper/main.tex"),
+            "{rewritten_nested}"
+        );
+        assert!(
+            rewritten_nested.contains("Input:3:/work/paper/sections/intro.tex"),
+            "{rewritten_nested}"
+        );
+        assert!(
+            rewritten_nested.contains("(3,1:4718592,9437184:1310720,786432,0"),
+            "expected included section line 1:\n{rewritten_nested}"
+        );
+
+        // 3. Fragment mode maps wrapper-offset lines back to original fragment lines
+        let frag_res = run_diff_inner(
+            "First.\nSecond.\n",
+            "First.\nUpdated.\n",
+            &DiffOptions::default(),
+        )
+        .unwrap();
+        assert!(frag_res.is_fragment);
+        let frag_diff_line = frag_res
+            .compilable_text
+            .lines()
+            .position(|l| l.contains("\\DIFadd{Updated"))
+            .unwrap()
+            + 1;
+        let frag_synctex = format!(
+            "SyncTeX Version:1\n\
+             Input:1:./diff.tex\n\
+             Output:pdf\n\
+             Content:\n\
+             !1\n\
+             {{1\n\
+             x1,{frag_diff_line}:4718592,9437184\n\
+             }}1\n"
+        );
+        let rewritten_frag = rewrite_synctex_inner(&frag_synctex, &frag_res.line_map_text).unwrap();
+        assert!(
+            rewritten_frag.contains("x2,2:4718592,9437184"),
+            "fragment line 2 expected:\n{rewritten_frag}"
+        );
+
+        // 4. Unflattened project preserves direct child inputs alongside main diff rewriting
+        let unflat_opts = DiffOptions {
+            flatten: false,
+            ..DiffOptions::default()
+        };
+        let unflat_res = run_project_diff_inner(&nested_old, &nested_new, &unflat_opts).unwrap();
+        let main_doc_line = unflat_res
+            .compilable_text
+            .lines()
+            .position(|l| l.contains("\\input{sections/intro}"))
+            .unwrap()
+            + 1;
+        let unflat_synctex = format!(
+            "SyncTeX Version:1\n\
+             Input:1:/home/web_user/project_dir/paper/diff.tex\n\
+             Input:2:/home/web_user/project_dir/paper/sections/intro.tex\n\
+             Output:pdf\n\
+             Content:\n\
+             !1\n\
+             {{1\n\
+             (1,{main_doc_line}:4718592,9437184:100,100,0\n\
+             x2,1:5000000,9437184\n\
+             )\n\
+             }}1\n"
+        );
+        let rewritten_unflat =
+            rewrite_synctex_inner(&unflat_synctex, &unflat_res.line_map_text).unwrap();
+        assert!(
+            rewritten_unflat.contains("Input:2:/work/paper/sections/intro.tex"),
+            "{rewritten_unflat}"
+        );
+        assert!(
+            rewritten_unflat.contains("Input:3:/work/paper/main.tex"),
+            "{rewritten_unflat}"
+        );
+        assert!(
+            rewritten_unflat.contains("(3,3:") && rewritten_unflat.contains("x2,1:"),
+            "{rewritten_unflat}"
         );
     }
 

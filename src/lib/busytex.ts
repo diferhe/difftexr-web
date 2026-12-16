@@ -1,3 +1,4 @@
+import { gunzipSync } from 'fflate';
 import {
   BusyTexRunner,
   PdfLatex,
@@ -15,6 +16,7 @@ export interface CompileTexOptions {
   additionalFiles?: Array<{ path: string; content: string | Uint8Array }>;
   lineMapText?: string;
   rewriteLog?: (raw: string, map: string) => Promise<string>;
+  rewriteSyncTex?: (rawSyncTex: string, map: string) => Promise<string>;
   bibBackend?: BibBackend;
   timeoutMs?: number;
 }
@@ -37,6 +39,8 @@ interface ParenFrame {
 
 const SUPPORTED_ENGINES: EngineKind[] = ['pdflatex', 'xelatex'];
 const DEFAULT_COMPILE_TIMEOUT_MS = 90_000;
+const MAX_SYNCTEX_BYTES = 25 * 1024 * 1024;
+const utf8SyncTexDecoder = new TextDecoder('utf-8', { fatal: false });
 const BUSYTEX_PROJECT_ROOT = '/home/web_user/project_dir/';
 const FOOTER_REGEX = /^% difftexr log 1 [0-9a-fA-F]+\s*$/;
 const INLINE_FOOTER_REGEX = /% difftexr log 1 [0-9a-fA-F]+\s*$/;
@@ -696,12 +700,44 @@ export function formatBiberBasenameCollisionError(
   return `Cannot compile with Biber: BusyTeX's Biber worker stages .bib inputs by basename, so active databases sharing a filename would overwrite each other (${collisions.join('; ')}). Rename one of the .bib files or switch the Bib backend.`;
 }
 
+/**
+ * Decompress (if gzipped) and decode a `.synctex.gz` / `.synctex` byte buffer emitted by
+ * BusyTeX, returning `null` if missing, oversized, malformed, or not a SyncTeX Version 1 payload.
+ */
+export function decodeSyncTexPayload(raw: Uint8Array | undefined | null): string | null {
+  if (!raw || raw.byteLength === 0 || raw.byteLength > MAX_SYNCTEX_BYTES) {
+    return null;
+  }
+
+  let plainBytes = raw;
+  const isGzip = raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+  if (isGzip) {
+    if (raw.byteLength < 18) return null;
+    try {
+      plainBytes = gunzipSync(raw);
+    } catch {
+      return null;
+    }
+    if (plainBytes.byteLength === 0 || plainBytes.byteLength > MAX_SYNCTEX_BYTES) {
+      return null;
+    }
+  }
+
+  const decoded = utf8SyncTexDecoder.decode(plainBytes);
+  if (!decoded.startsWith('SyncTeX Version:')) {
+    return null;
+  }
+  return decoded;
+}
+
 function makeAbortResult(message: string, compileMs = 0): CompileResult {
   return {
     success: false,
     pdf: null,
     log: '',
     rewrittenLog: '',
+    rawSyncTex: null,
+    synctex: null,
     diagnostics: [],
     compileMs,
     errorMessage: message,
@@ -927,6 +963,8 @@ export class TexCompiler {
             pdf: null,
             log: collisionError,
             rewrittenLog: collisionError,
+            rawSyncTex: null,
+            synctex: null,
             diagnostics: [
               {
                 severity: 'error',
@@ -996,6 +1034,23 @@ export class TexCompiler {
       const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
       const success = Boolean(rawResult.success && pdfBytes);
 
+      const rawSyncTex = success ? decodeSyncTexPayload(rawResult.synctex) : null;
+      let rewrittenSyncTex: string | null = null;
+      if (rawSyncTex) {
+        if (opts.lineMapText && opts.rewriteSyncTex) {
+          try {
+            rewrittenSyncTex = await opts.rewriteSyncTex(rawSyncTex, opts.lineMapText);
+          } catch {
+            rewrittenSyncTex = null;
+          }
+          if (gen !== this.runnerGeneration) {
+            return makeAbortResult('Compilation cancelled', performance.now() - start);
+          }
+        } else {
+          rewrittenSyncTex = rawSyncTex;
+        }
+      }
+
       const knownFiles = new Set<string>([
         mainTexPath.replace(/\\/g, '/').replace(/^\.\//, ''),
         ...additionalFiles.map((f) => f.path),
@@ -1018,6 +1073,8 @@ export class TexCompiler {
         pdf: pdfBytes,
         log: rawLog,
         rewrittenLog,
+        rawSyncTex,
+        synctex: rewrittenSyncTex,
         diagnostics,
         compileMs,
         errorMessage: success

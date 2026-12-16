@@ -361,6 +361,23 @@ export class DiffClient {
     return response.rewritten;
   }
 
+  async rewriteSyncTex(rawSyncTex: string, lineMapText: string): Promise<string> {
+    if (!rawSyncTex || !lineMapText) {
+      return rawSyncTex;
+    }
+    const response = await this.sendUtil({
+      type: 'rewriteSyncTex',
+      rawSyncTex,
+      lineMapText,
+    });
+
+    if (!response.ok || response.type !== 'rewriteSyncTex') {
+      throw new Error(!response.ok ? response.error : 'Unexpected response from difftexr worker');
+    }
+
+    return response.rewritten;
+  }
+
   async version(): Promise<string> {
     const response = await this.sendUtil({ type: 'version' });
     if (!response.ok || response.type !== 'version') {
