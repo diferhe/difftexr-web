@@ -605,7 +605,9 @@
   }
 
   let hasIncompleteMediaBoxes = $derived(
-    mediaBoxesIncomplete || (pageMediaBoxes.length > 0 && pageMediaBoxes.length !== pageCount),
+    mediaBoxesIncomplete ||
+      (pageCount > 0 && pageMediaBoxes.length !== pageCount) ||
+      pageMediaBoxes.some((b) => b === null),
   );
 
   function getPageMediaBox(pageNum: number): [number, number, number, number] | null {

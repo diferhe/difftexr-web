@@ -1488,6 +1488,22 @@ test('SyncTeX: viewport coordinate transforms across all rotations and nonzero C
     }),
     { boxes: [[0, 0, 612, 792]], incomplete: false },
   );
+
+  // Cropped page with matching /Count 1 but omitted own and inherited /MediaBox marks incomplete
+  const missingMediaBoxPdf = encoder.encode(
+    [
+      '%PDF-1.4',
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /CropBox [50 60 550 720] >> endobj',
+      'trailer << /Root 1 0 R >>',
+    ].join('\n'),
+  );
+  assert.deepEqual(extractPdfPageMediaBoxesDetailed(missingMediaBoxPdf), {
+    boxes: [],
+    incomplete: true,
+  });
+  assert.deepEqual(extractPdfPageMediaBoxes(missingMediaBoxPdf), []);
 });
 
 test('SyncTeX: real XeLaTeX paragraph spans ignore zero-height indent and recover trailing word before kern', () => {
@@ -1789,4 +1805,27 @@ test('SyncTeX: PDF form translation (v5 & root height), template budget, Post sc
   assert.ok(forwardSync(cycIdx, 'c.tex', 2) !== null);
   assert.ok(forwardSync(cycIdx, 'c.tex', 3) !== null);
   assert.equal(parseSyncTex(cyclicV5, '', 2), null);
+
+  // Branching empty-form DAG charges placement visits to maxNodes (no exponential explosion)
+  const dagLines = [
+    'SyncTeX Version:5',
+    'Input:1:/home/web_user/project_dir/dag.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+  ];
+  for (let i = 0; i < 6; i++) {
+    dagLines.push(`<${i}`);
+    dagLines.push(`f${i + 1}:0,0`, `f${i + 1}:0,0`, `f${i + 1}:0,0`, `f${i + 1}:0,0`);
+    dagLines.push('>');
+  }
+  dagLines.push('<6', '>');
+  dagLines.push('{1', `(1,2:${pt(50)},${pt(100)}:${pt(100)},${pt(12)},0`, ')', 'f0:0,0', '}1', 'Postamble:');
+  const dagSample = dagLines.join('\n');
+  assert.equal(parseSyncTex(dagSample, '', 1), null);
+  assert.equal(parseSyncTex(dagSample, '', 10), null);
+  assert.equal(parseSyncTex(dagSample, '', 50), null);
 });

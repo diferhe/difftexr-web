@@ -809,6 +809,9 @@ export function extractPdfPageMediaBoxesDetailed(
     }
 
     if (nodeType === 'Page' || mediaBox !== null) {
+      if (mediaBox === null) {
+        incomplete = true;
+      }
       result.push(mediaBox);
       return 1;
     }
@@ -818,7 +821,7 @@ export function extractPdfPageMediaBoxesDetailed(
   };
 
   visit(pagesRootId, null, 0);
-  if (incomplete) {
+  if (incomplete || result.length === 0) {
     return { boxes: [], incomplete: true };
   }
   return { boxes: result, incomplete: false };

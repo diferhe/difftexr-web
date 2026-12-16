@@ -515,6 +515,7 @@ export function parseSyncTex(
   const forms = new Map<number, FormDefinition>();
   const formPlacements: FormPlacement[] = [];
   let totalNodes = 0;
+  let totalFormRefs = 0;
 
   let inContent = false;
   let currentPage = 0;
@@ -738,12 +739,20 @@ export function parseSyncTex(
           if (vVal !== null) prevV = vVal;
           if (formTag !== null && hVal !== null && vVal !== null) {
             if (activeFormTag !== null) {
+              totalFormRefs += 1;
+              if (totalFormRefs > maxNodes) {
+                return null;
+              }
               ensureFormEntry(activeFormTag).childPlacements.push({
                 formTag,
                 offsetX: hVal * coordScale,
                 offsetY: vVal * coordScale,
               });
             } else if (currentPage >= 1) {
+              totalFormRefs += 1;
+              if (totalFormRefs > maxNodes) {
+                return null;
+              }
               formPlacements.push({
                 page: currentPage,
                 formTag,
@@ -1010,6 +1019,10 @@ export function parseSyncTex(
     activeChain: Set<number>,
     depth: number,
   ): boolean => {
+    totalNodes += 1;
+    if (totalNodes > maxNodes) {
+      return false;
+    }
     if (depth > MAX_FORM_EXPANSION_DEPTH || activeChain.has(formTag)) {
       return true;
     }
