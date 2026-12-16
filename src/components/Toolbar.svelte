@@ -136,7 +136,73 @@
 <header class="toolbar" data-testid="toolbar">
   <div class="toolbar-row primary-row">
     <div class="brand-group">
-      <span class="brand-name">difftexr</span>
+      <span class="brand-lockup">
+        <svg
+          class="brand-mark"
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox="0 0 64 64"
+          width="24"
+          height="24"
+          aria-hidden="true"
+        >
+          <rect
+            x="2"
+            y="2"
+            width="60"
+            height="60"
+            rx="14"
+            fill="var(--brand-tile-bg)"
+            stroke="var(--brand-tile-border)"
+            stroke-width="2"
+          />
+          <defs>
+            <mask id="toolbar-dt-cut">
+              <rect x="-10" y="-10" width="84" height="84" fill="white" />
+              <rect
+                x="4"
+                y="30.6"
+                width="26.5"
+                height="6.8"
+                rx="3.4"
+                transform="rotate(-12 17 34)"
+                fill="black"
+              />
+            </mask>
+          </defs>
+          <g transform="translate(32 32) scale(0.78) translate(-32 -34.5)">
+            <g mask="url(#toolbar-dt-cut)">
+              <path
+                d="M 21.5 11.5 L 27.5 11.5 L 27.5 43.5 L 22 43.5 L 22 40.5 C 19.8 43.2 16.5 44.3 13.5 43.8 C 8.5 42.8 6.5 38.2 6.5 33.2 C 6.5 27.8 9.2 23.2 14.2 22.4 C 17.4 21.9 20.1 22.9 22 25.0 L 22 15.2 L 19.2 15.2 Z M 22 29.2 C 20.4 27.0 18.2 26.2 16.0 26.6 C 13.0 27.1 11.7 29.7 11.7 33.2 C 11.7 36.8 13.1 39.6 16.3 39.8 C 18.8 39.9 20.8 38.5 22 36.4 Z"
+                fill="var(--brand-del)"
+                fill-rule="evenodd"
+              />
+            </g>
+            <rect
+              x="5"
+              y="32"
+              width="24.5"
+              height="4"
+              rx="2"
+              transform="rotate(-12 17 34)"
+              fill="var(--brand-del)"
+            />
+            <path
+              d="M 32.5 17.5 L 57.5 17.5 L 57.5 25.2 L 54.0 25.2 L 52.8 22.0 L 47.7 22.0 L 47.7 45.2 L 51.4 45.2 L 51.4 49.0 L 38.6 49.0 L 38.6 45.2 L 42.3 45.2 L 42.3 22.0 L 37.2 22.0 L 36.0 25.2 L 32.5 25.2 Z"
+              fill="var(--fg)"
+            />
+            <path
+              d="M 32.5 55.2 C 34.71 51.4 36.42 51.4 38.63 55.2 C 40.83 59 42.55 59 44.75 55.2 C 46.96 51.4 48.67 51.4 50.88 55.2 C 53.08 59 54.8 59 57 55.2"
+              fill="none"
+              stroke="var(--bar)"
+              stroke-width="4.1"
+              stroke-linecap="round"
+            />
+          </g>
+        </svg>
+        <span class="brand-name"
+          >diff<span class="brand-tex">tex</span><span class="brand-r">r</span></span
+        >
+      </span>
       <span
         class="pill"
         class:ok={!diffError}
@@ -533,11 +599,31 @@
     gap: 5px;
   }
 
+  .brand-lockup {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .brand-mark {
+    display: block;
+    flex-shrink: 0;
+  }
+
   .brand-name {
+    font-family: var(--font-data);
     font-size: 16.5px;
-    font-weight: 650;
-    letter-spacing: -0.02em;
+    font-weight: 700;
+    letter-spacing: -0.025em;
     color: var(--fg);
+  }
+
+  .brand-tex {
+    color: var(--bar);
+  }
+
+  .brand-r {
+    color: var(--brand-rust);
   }
 
   .field-inline {

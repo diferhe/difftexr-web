@@ -18,6 +18,10 @@
   --faster-soft: rgba(29, 122, 70, 0.11);
   --warn: #9a6700;
   --warn-soft: rgba(154, 103, 0, 0.12);
+  --brand-tile-bg: #ffffff;
+  --brand-tile-border: #d5dce6;
+  --brand-del: #c93b2b;
+  --brand-rust: #d96b1f;
   --shadow-sm: 0 1px 2px rgba(20, 23, 28, 0.05);
   --shadow-page: 0 2px 10px rgba(20, 23, 28, 0.12), 0 0 0 1px rgba(20, 23, 28, 0.06);
   --font-text: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -46,6 +50,10 @@
     --faster-soft: rgba(92, 196, 138, 0.16);
     --warn: #e3b341;
     --warn-soft: rgba(227, 179, 65, 0.16);
+    --brand-tile-bg: #1e232c;
+    --brand-tile-border: #364052;
+    --brand-del: #f2604f;
+    --brand-rust: #f0843c;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
     --shadow-page: 0 4px 16px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.06);
     color-scheme: dark;
@@ -72,6 +80,10 @@
   --faster-soft: rgba(92, 196, 138, 0.16);
   --warn: #e3b341;
   --warn-soft: rgba(227, 179, 65, 0.16);
+  --brand-tile-bg: #1e232c;
+  --brand-tile-border: #364052;
+  --brand-del: #f2604f;
+  --brand-rust: #f0843c;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-page: 0 4px 16px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.06);
   color-scheme: dark;

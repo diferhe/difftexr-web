@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-wordmark-dark.svg" />
+  <img src="../assets/logo-wordmark-light.svg" alt="difftexr" height="44" />
+</picture>
+
 # difftexr web demo
 
 This directory contains a browser-only web demo for difftexr. It compares two
