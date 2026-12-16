@@ -101,6 +101,7 @@ export interface SyncTexInverseMatch {
   column: number;
   page: number;
   rect: SyncTexRect | null;
+  exact: boolean;
 }
 
 export interface CompileResult {

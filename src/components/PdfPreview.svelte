@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
-    extractPdfPageMediaBoxes,
     getPdfPageViewport,
     loadPdfDocument,
     renderPdfPage,
@@ -23,6 +22,7 @@
     isStale?: boolean;
     visible?: boolean;
     hasSyncTex?: boolean;
+    pageMediaBoxes?: Array<[number, number, number, number] | null>;
     syncHighlight?: { page: number; rects: SyncTexRect[]; id: number } | null;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
@@ -40,6 +40,7 @@
     isStale = false,
     visible = true,
     hasSyncTex = false,
+    pageMediaBoxes = [],
     syncHighlight = null,
     onopenDiagnostics,
     onretryCompile,
@@ -61,7 +62,6 @@
   let basePageHeight = $state(792);
   let pageBaseSizes = $state<Array<{ width: number; height: number }>>([]);
   let pageBaseViewports = $state<Array<PageViewport | undefined>>([]);
-  let pageMediaBoxes = $state<Array<[number, number, number, number] | null>>([]);
   let renderedPageScales = $state<Record<number, number>>({});
   let loadedPdfId = $state(0);
   let containerWidth = $state(0);
@@ -404,7 +404,6 @@
         pageCount = 0;
         pageBaseSizes = [];
         pageBaseViewports = [];
-        pageMediaBoxes = [];
         renderedPageScales = {};
         pendingSyncTarget = null;
         pdfRenderError = null;
@@ -460,7 +459,6 @@
             height: h,
           }));
           pageBaseViewports = Array.from({ length: loadedDoc.numPages }, () => firstViewport);
-          pageMediaBoxes = extractPdfPageMediaBoxes(bytes);
           pdfRenderError = null;
           docVersion = myLoadSeq;
           loadedPdfId = targetPdfId;

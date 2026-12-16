@@ -22,6 +22,7 @@ export interface SyncTexNode {
   height: number;
   isVbox: boolean;
   kind: SyncTexNodeKind;
+  approximate?: boolean;
 }
 
 export interface SyncTexIndex {
@@ -66,6 +67,12 @@ interface FormNode {
   height: number;
   isVbox: boolean;
   kind: SyncTexNodeKind;
+  approximate?: boolean;
+}
+
+interface FormDefinition {
+  nodes: FormNode[];
+  rootHeightPt: number | null;
 }
 
 interface FormPlacement {
@@ -82,7 +89,7 @@ const BUSYTEX_PROJECT_ROOT = '/home/web_user/project_dir';
 const SP_PER_BP = 65781.76;
 const MAX_NEAREST_LINE_DELTA = 12;
 const GUNZIP_INPUT_CHUNK_BYTES = 4 * 1024;
-const SYNCTEX_V1_HEADER = 'SyncTeX Version:1';
+const SYNCTEX_SUPPORTED_HEADERS = new Set(['SyncTeX Version:1', 'SyncTeX Version:5']);
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -118,17 +125,17 @@ function collapsePosixSegments(raw: string): string | null {
   return parts.length > 0 ? parts.join('/') : null;
 }
 
-function hasStrictSyncTexV1Header(text: string): boolean {
+function hasSupportedSyncTexHeader(text: string): boolean {
   if (!text) return false;
   const nl = text.indexOf('\n');
   const firstLine = (nl === -1 ? text : text.slice(0, nl)).replace(/\r$/, '');
-  return firstLine === SYNCTEX_V1_HEADER;
+  return SYNCTEX_SUPPORTED_HEADERS.has(firstLine);
 }
 
 /**
- * Decode a BusyTeX `.synctex.gz` (or plain SyncTeX v1) byte buffer into UTF-8 text.
- * Uses bounded 4 KiB streaming gunzip inflation, validates completion and the 8-byte
- * gzip CRC32/ISIZE trailer, and enforces strict `SyncTeX Version:1`.
+ * Decode a BusyTeX `.synctex.gz` (or plain SyncTeX v1/v5) byte buffer into UTF-8 text.
+ * Uses bounded 4 KiB streaming gunzip inflation, validates completion and every gzip
+ * member's 8-byte CRC32/ISIZE trailer, and enforces strict `SyncTeX Version:1` / `Version:5`.
  */
 export function decodeSyncTexPayload(
   raw: Uint8Array | null | undefined,
@@ -150,8 +157,22 @@ export function decodeSyncTexPayload(
       const parts: string[] = [];
       let totalBytes = 0;
       let sawFinal = false;
+      let memberStartOffset = 0;
       let memberCrc = 0xffffffff;
       let memberBytes = 0;
+
+      const validateMemberTrailer = (memberEndOffset: number): void => {
+        if (memberEndOffset - memberStartOffset < 18 || memberEndOffset > raw.byteLength) {
+          throw new Error('Truncated gzip member');
+        }
+        const dv = new DataView(raw.buffer, raw.byteOffset + memberEndOffset - 8, 8);
+        const trailerCrc = dv.getUint32(0, true);
+        const trailerSize = dv.getUint32(4, true);
+        const actualCrc = (memberCrc ^ 0xffffffff) >>> 0;
+        if (trailerCrc !== actualCrc || trailerSize !== memberBytes) {
+          throw new Error('Gzip member trailer CRC32 or ISIZE mismatch');
+        }
+      };
 
       const gunzip = new Gunzip((chunk, final) => {
         if (chunk.byteLength > 0) {
@@ -170,7 +191,9 @@ export function decodeSyncTexPayload(
         }
       });
 
-      gunzip.onmember = () => {
+      gunzip.onmember = (nextMemberOffset) => {
+        validateMemberTrailer(nextMemberOffset);
+        memberStartOffset = nextMemberOffset;
         memberCrc = 0xffffffff;
         memberBytes = 0;
       };
@@ -185,13 +208,7 @@ export function decodeSyncTexPayload(
         return null;
       }
 
-      const dv = new DataView(raw.buffer, raw.byteOffset + raw.byteLength - 8, 8);
-      const trailerCrc = dv.getUint32(0, true);
-      const trailerSize = dv.getUint32(4, true);
-      const actualCrc = (memberCrc ^ 0xffffffff) >>> 0;
-      if (trailerCrc !== actualCrc || trailerSize !== memberBytes) {
-        return null;
-      }
+      validateMemberTrailer(raw.byteLength);
 
       text = parts.join('');
     } catch {
@@ -204,7 +221,7 @@ export function decodeSyncTexPayload(
     text = new TextDecoder('utf-8', { fatal: false }).decode(raw);
   }
 
-  if (!hasStrictSyncTexV1Header(text)) {
+  if (!hasSupportedSyncTexHeader(text)) {
     return null;
   }
 
@@ -259,6 +276,8 @@ function parsePostScriptumDimenPt(token: string): number | null {
   const unit = m[2].toLowerCase();
   switch (unit) {
     case '':
+    case 'sp':
+      return num / SP_PER_BP;
     case 'bp':
       return num;
     case 'in':
@@ -275,8 +294,6 @@ function parsePostScriptumDimenPt(token: string): number | null {
       return num * ((1238 / 1157) * (72 / 72.27));
     case 'cc':
       return num * ((12 * 1238) / 1157) * (72 / 72.27);
-    case 'sp':
-      return num * (72 / (72.27 * 65536));
     default:
       return null;
   }
@@ -377,7 +394,7 @@ function findEnclosingLineBand(
 }
 
 /**
- * Parse a decompressed (and optionally diff-rewritten) SyncTeX Version 1 payload into
+ * Parse a decompressed (and optionally diff-rewritten) SyncTeX Version 1 or 5 payload into
  * a fast lookup index keyed by page and normalized project `(file, line)`.
  */
 export function parseSyncTex(
@@ -385,7 +402,7 @@ export function parseSyncTex(
   mainDir = '',
   maxNodes = MAX_SYNCTEX_NODES,
 ): SyncTexIndex | null {
-  if (!hasStrictSyncTexV1Header(text) || maxNodes <= 0) {
+  if (!hasSupportedSyncTexHeader(text) || maxNodes <= 0) {
     return null;
   }
 
@@ -400,6 +417,8 @@ export function parseSyncTex(
   let postMag = 1;
   let postXOffsetPt = 0;
   let postYOffsetPt = 0;
+  let hasPostXOffset = false;
+  let hasPostYOffset = false;
   let seenContent = false;
   let inPostScriptum = false;
 
@@ -453,10 +472,16 @@ export function parseSyncTex(
         if (Number.isFinite(val) && val > 0) postMag = val;
       } else if (rawLine.startsWith('X Offset:')) {
         const pt = parsePostScriptumDimenPt(rawLine.slice('X Offset:'.length));
-        if (pt !== null) postXOffsetPt = pt;
+        if (pt !== null) {
+          postXOffsetPt = pt;
+          hasPostXOffset = true;
+        }
       } else if (rawLine.startsWith('Y Offset:')) {
         const pt = parsePostScriptumDimenPt(rawLine.slice('Y Offset:'.length));
-        if (pt !== null) postYOffsetPt = pt;
+        if (pt !== null) {
+          postYOffsetPt = pt;
+          hasPostYOffset = true;
+        }
       }
     }
   }
@@ -466,17 +491,17 @@ export function parseSyncTex(
   }
 
   // Preamble offsets are unmagnified true SyncTeX units; node coordinates carry `magnification / 1000`.
-  // Post scriptum floats/dimensions layer cleanly on top.
+  // Post scriptum offsets replace preamble offsets when specified.
   const unitScale = unit > 0 ? unit / SP_PER_BP : 1 / SP_PER_BP;
   const safeUnitScale = Number.isFinite(unitScale) && unitScale > 0 ? unitScale : 1 / SP_PER_BP;
   const magFactor = magnification > 0 ? magnification / 1000 : 1;
   const coordScale = safeUnitScale * magFactor * postMag;
-  const xOffsetPt = xOffset * safeUnitScale + postXOffsetPt;
-  const yOffsetPt = yOffset * safeUnitScale + postYOffsetPt;
+  const xOffsetPt = hasPostXOffset ? postXOffsetPt : xOffset * safeUnitScale;
+  const yOffsetPt = hasPostYOffset ? postYOffsetPt : yOffset * safeUnitScale;
 
   const pages = new Map<number, SyncTexNode[]>();
   const byFileLine = new Map<string, Map<number, SyncTexNode[]>>();
-  const forms = new Map<number, FormNode[]>();
+  const forms = new Map<number, FormDefinition>();
   const formPlacements: FormPlacement[] = [];
   let totalNodes = 0;
 
@@ -522,14 +547,19 @@ export function parseSyncTex(
     height: number,
     isVbox: boolean,
     kind: SyncTexNodeKind,
+    approximate = false,
   ): boolean => {
     if (currentFormTag !== null) {
-      let formList = forms.get(currentFormTag);
-      if (!formList) {
-        formList = [];
-        forms.set(currentFormTag, formList);
+      totalNodes += 1;
+      if (totalNodes > maxNodes) {
+        return false;
       }
-      formList.push({
+      let formEntry = forms.get(currentFormTag);
+      if (!formEntry) {
+        formEntry = { nodes: [], rootHeightPt: null };
+        forms.set(currentFormTag, formEntry);
+      }
+      formEntry.nodes.push({
         file: loc.file,
         line: loc.line,
         column: loc.column,
@@ -539,6 +569,7 @@ export function parseSyncTex(
         height,
         isVbox,
         kind,
+        approximate,
       });
       return true;
     }
@@ -555,6 +586,7 @@ export function parseSyncTex(
       height,
       isVbox,
       kind,
+      approximate,
     });
   };
 
@@ -598,7 +630,7 @@ export function parseSyncTex(
       if (formTag !== null && formTag >= 0) {
         currentFormTag = formTag;
         if (!forms.has(formTag)) {
-          forms.set(formTag, []);
+          forms.set(formTag, { nodes: [], rootHeightPt: null });
         }
         prevH = 0;
         prevV = 0;
@@ -627,6 +659,10 @@ export function parseSyncTex(
           closed.height <= 48 &&
           closed.left + closed.width > closed.cursorX + 1.5
         ) {
+          const isApprox =
+            !closed.source ||
+            closed.source.file !== fallbackSrc.file ||
+            closed.source.line !== fallbackSrc.line;
           const band = findEnclosingLineBand([closed], closed.top + closed.height * 0.78);
           if (
             !recordScopedNode(
@@ -637,6 +673,7 @@ export function parseSyncTex(
               band.height,
               false,
               'text',
+              isApprox,
             )
           ) {
             return null;
@@ -793,6 +830,12 @@ export function parseSyncTex(
       height = Math.max(0, hPt + dPt);
 
       if (pushesBox) {
+        if (currentFormTag !== null && boxStack.length === 0) {
+          const formEntry = forms.get(currentFormTag);
+          if (formEntry && formEntry.rootHeightPt === null) {
+            formEntry.rootHeightPt = hPt;
+          }
+        }
         kind = isVbox ? 'vbox' : 'hbox';
         boxStack.push({
           left,
@@ -844,6 +887,10 @@ export function parseSyncTex(
             ? enclosingHbox.source
             : null);
         if (wordSource) {
+          const isApprox =
+            !nodeSource ||
+            nodeSource.file !== wordSource.file ||
+            nodeSource.line !== wordSource.line;
           if (
             !recordScopedNode(
               wordSource,
@@ -853,6 +900,7 @@ export function parseSyncTex(
               band.height,
               false,
               'text',
+              isApprox,
             )
           ) {
             return null;
@@ -914,14 +962,15 @@ export function parseSyncTex(
 
   for (const placement of formPlacements) {
     const template = forms.get(placement.formTag);
-    if (!template || template.length === 0) continue;
-    for (const item of template) {
+    if (!template || template.nodes.length === 0) continue;
+    const rootHeightPt = template.rootHeightPt ?? 0;
+    for (const item of template.nodes) {
       if (
         !pushPageNode({
           ...item,
           page: placement.page,
           left: item.left + placement.offsetX,
-          top: item.top + placement.offsetY,
+          top: item.top + placement.offsetY - rootHeightPt,
         })
       ) {
         return null;
@@ -1164,15 +1213,36 @@ export function inverseSync(
   const nonVboxFine = fineNonPrimary.filter((n) => !n.isVbox);
   const fineAll = preferFineNodes(filtered);
 
-  let chosen =
-    findSmallestContaining(primary, xPt, yPt) ??
-    findSmallestContaining(glues, xPt, yPt) ??
-    findNearestSameRow(primary, xPt, yPt, 140) ??
-    findSmallestContaining(nonVboxFine, xPt, yPt) ??
-    findSmallestContaining(fineNonPrimary, xPt, yPt) ??
-    findNearestSameRow(fineAll, xPt, yPt, 140) ??
-    findNearestVertical(primary, xPt, yPt, 36) ??
-    findNearestVertical(fineAll, xPt, yPt, 36);
+  let directHit = false;
+  let chosen = findSmallestContaining(primary, xPt, yPt);
+  if (chosen) {
+    directHit = true;
+  } else {
+    const glueHit = findSmallestContaining(glues, xPt, yPt);
+    if (glueHit) {
+      chosen = glueHit;
+      directHit = true;
+    } else {
+      chosen = findNearestSameRow(primary, xPt, yPt, 140);
+    }
+  }
+
+  if (!chosen) {
+    const fineHit =
+      findSmallestContaining(nonVboxFine, xPt, yPt) ??
+      findSmallestContaining(fineNonPrimary, xPt, yPt);
+    if (fineHit) {
+      chosen = fineHit;
+      directHit = true;
+    }
+  }
+
+  if (!chosen) {
+    chosen =
+      findNearestSameRow(fineAll, xPt, yPt, 140) ??
+      findNearestVertical(primary, xPt, yPt, 36) ??
+      findNearestVertical(fineAll, xPt, yPt, 36);
+  }
 
   if (!chosen && options?.fallbackAnyOnPage) {
     chosen =
@@ -1207,6 +1277,7 @@ export function inverseSync(
     column: chosen.column,
     page,
     rect: highlightRect,
+    exact: Boolean(directHit && !chosen.approximate),
   };
 }
 

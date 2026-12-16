@@ -86,7 +86,11 @@ export class DiffClient {
   private activeSyncTex: {
     id: number;
     timer: ReturnType<typeof setTimeout>;
-    resolve: (value: { sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }) => void;
+    resolve: (value: {
+      sourceIndex: SyncTexIndex | null;
+      diffIndex: SyncTexIndex | null;
+      pageMediaBoxes: Array<[number, number, number, number] | null>;
+    }) => void;
     reject: (reason: Error) => void;
     cleanup?: () => void;
   } | null = null;
@@ -472,6 +476,7 @@ export class DiffClient {
           active.resolve({
             sourceIndex: msg.sourceIndex,
             diffIndex: msg.diffIndex,
+            pageMediaBoxes: msg.pageMediaBoxes,
           });
         } else if (!msg.ok) {
           active.reject(new Error(msg.error));
@@ -507,7 +512,12 @@ export class DiffClient {
     lineMapText: string,
     mainDir: string,
     signal?: AbortSignal,
-  ): Promise<{ sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }> {
+    pdfBytes?: Uint8Array,
+  ): Promise<{
+    sourceIndex: SyncTexIndex | null;
+    diffIndex: SyncTexIndex | null;
+    pageMediaBoxes: Array<[number, number, number, number] | null>;
+  }> {
     if (this.disposed) {
       return Promise.reject(new Error('DiffClient has been disposed'));
     }
@@ -515,14 +525,18 @@ export class DiffClient {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
     }
     if (!rawSyncTexBytes || rawSyncTexBytes.byteLength === 0) {
-      return { sourceIndex: null, diffIndex: null };
+      return { sourceIndex: null, diffIndex: null, pageMediaBoxes: [] };
     }
 
     if (this.activeSyncTex) {
       this.resetSyncTexWorker(new DOMException('Superseded by a newer SyncTeX request', 'AbortError'));
     }
 
-    return new Promise<{ sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }>(
+    return new Promise<{
+      sourceIndex: SyncTexIndex | null;
+      diffIndex: SyncTexIndex | null;
+      pageMediaBoxes: Array<[number, number, number, number] | null>;
+    }>(
       (resolve, reject) => {
         let worker: Worker;
         try {
@@ -555,13 +569,19 @@ export class DiffClient {
 
         this.activeSyncTex = { id, timer, resolve, reject, cleanup };
         const transferBytes = new Uint8Array(rawSyncTexBytes);
+        const transferPdfBytes = pdfBytes ? new Uint8Array(pdfBytes) : undefined;
         const payload: WorkerPayload = {
           type: 'processSyncTex',
           rawSyncTexBytes: transferBytes,
+          pdfBytes: transferPdfBytes,
           lineMapText,
           mainDir,
         };
-        worker.postMessage({ ...payload, id } as WorkerRequest, [transferBytes.buffer]);
+        const transferables: Transferable[] = [transferBytes.buffer];
+        if (transferPdfBytes) {
+          transferables.push(transferPdfBytes.buffer);
+        }
+        worker.postMessage({ ...payload, id } as WorkerRequest, transferables);
       },
     );
   }

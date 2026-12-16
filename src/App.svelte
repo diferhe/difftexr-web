@@ -355,6 +355,7 @@
   let diagnostics = $state<Diagnostic[]>([]);
   let sourceSyncTexIndex = $state<SyncTexIndex | null>(null);
   let diffSyncTexIndex = $state<SyncTexIndex | null>(null);
+  let syncTexPageMediaBoxes = $state<Array<[number, number, number, number] | null>>([]);
   let syncTexDiffPath = $state<string | null>(null);
   let pdfCompileId = $state(0);
   let pdfLoadedCompileId = $state(0);
@@ -558,6 +559,7 @@
     rewrittenLog = '';
     sourceSyncTexIndex = null;
     diffSyncTexIndex = null;
+    syncTexPageMediaBoxes = [];
     syncTexDiffPath = null;
   }
 
@@ -847,6 +849,7 @@
         pdfBibBackend = activeBibBackend;
         sourceSyncTexIndex = null;
         diffSyncTexIndex = null;
+        syncTexPageMediaBoxes = [];
         syncTexDiffPath = mainTexPath;
         clearSyncFeedback();
         compileError = null;
@@ -860,8 +863,9 @@
               snap.result.lineMapText,
               snap.mainDir,
               ac.signal,
+              res.pdf,
             )
-            .then(({ sourceIndex, diffIndex }) => {
+            .then(({ sourceIndex, diffIndex, pageMediaBoxes }) => {
               if (
                 unmounted ||
                 ac.signal.aborted ||
@@ -872,6 +876,7 @@
               }
               sourceSyncTexIndex = sourceIndex;
               diffSyncTexIndex = diffIndex;
+              syncTexPageMediaBoxes = pageMediaBoxes;
             })
             .catch(() => {
               // Cancellation or worker failure leaves SyncTeX disabled for this build.
@@ -1682,7 +1687,11 @@
       if (srcMatch.rect) {
         flashPdfHighlight(page, [srcMatch.rect]);
       }
-      showSyncNotice(`${srcMatch.file}:${srcMatch.line}`);
+      showSyncNotice(
+        srcMatch.exact
+          ? `${srcMatch.file}:${srcMatch.line}`
+          : `${srcMatch.file}:≈${srcMatch.line}`,
+      );
       newActiveFile = srcMatch.file;
       await tick();
       newEditorRef?.scrollToLine(srcMatch.line);
@@ -1704,7 +1713,11 @@
       if (diffMatch.rect) {
         flashPdfHighlight(page, [diffMatch.rect]);
       }
-      showSyncNotice(`${diffMatch.file}:${diffMatch.line}`);
+      showSyncNotice(
+        diffMatch.exact
+          ? `${diffMatch.file}:${diffMatch.line}`
+          : `${diffMatch.file}:≈${diffMatch.line}`,
+      );
       if (outputTab === 'pdf') {
         outputTab = 'source';
       }
@@ -1909,6 +1922,7 @@
             isStale={isPdfStale}
             visible={outputTab === 'pdf' || outputTab === 'split'}
             hasSyncTex={isPdfSyncReady}
+            pageMediaBoxes={syncTexPageMediaBoxes}
             syncHighlight={pdfSyncHighlight}
             onopenDiagnostics={() => (diagnosticsOpen = true)}
             onretryCompile={() => void runCompileNow('manual')}

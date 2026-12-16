@@ -1349,13 +1349,15 @@ test('SyncTeX: viewport coordinate transforms across all rotations and nonzero C
     assert.ok(Math.abs(center.yPt - (orig.top + orig.height / 2)) < 0.001);
   }
 
-  // extractPdfPageMediaBoxes supports both plain objects and FlateDecode /ObjStm streams
+  // extractPdfPageMediaBoxes supports plain objects, FlateDecode /ObjStm streams,
+  // nested /PieceInfo sub-dicts, literal strings/comments, and streaming byte caps
   const plainPdf = encoder.encode(
     [
       '%PDF-1.4',
       '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
       '2 0 obj << /Type /Pages /MediaBox [0 0 595.276 841.89] /Kids [3 0 R 4 0 R] /Count 2 >> endobj',
-      '3 0 obj << /Type /Page /Parent 2 0 R /CropBox [50 60 550 720] >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /PieceInfo << /MyTool << /MediaBox [0 0 100 100] >> >> /Note (/MediaBox [0 0 50 50]) /CropBox [50 60 550 720] >> endobj',
+      '% /MediaBox [0 0 99 99]',
       '4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj',
       'trailer << /Root 1 0 R >>',
     ].join('\n'),
@@ -1372,7 +1374,7 @@ test('SyncTeX: viewport coordinate transforms across all rotations and nonzero C
   const headerStr = `1 0 2 ${obj1Body.length} 3 ${obj1Body.length + obj2Body.length} `;
   const stmBytes = zlibSync(encoder.encode(headerStr + bodiesJoined));
   const preObjStm = encoder.encode(
-    `%PDF-1.5\n5 0 obj << /Type /ObjStm /N 3 /First ${headerStr.length} /Length ${stmBytes.length} /Filter /FlateDecode >> stream\n`,
+    `%PDF-1.5\n5 0 obj << /Type /ObjStm /N 3 /First ${headerStr.length} /Length ${stmBytes.length} /Filter [/FlateDecode] >> stream\n`,
   );
   const postObjStm = encoder.encode('\nendstream endobj\ntrailer << /Root 1 0 R >>\n');
   const objStmPdf = new Uint8Array(preObjStm.length + stmBytes.length + postObjStm.length);
@@ -1380,6 +1382,31 @@ test('SyncTeX: viewport coordinate transforms across all rotations and nonzero C
   objStmPdf.set(stmBytes, preObjStm.length);
   objStmPdf.set(postObjStm, preObjStm.length + stmBytes.length);
   assert.deepEqual(extractPdfPageMediaBoxes(objStmPdf), [[0, 0, 595.276, 841.89]]);
+  // Tight decompressed byte cap gracefully aborts inflation without throwing
+  assert.deepEqual(
+    extractPdfPageMediaBoxes(objStmPdf, { maxStreamDecompressedBytes: 32 }),
+    [],
+  );
+  assert.deepEqual(
+    extractPdfPageMediaBoxes(objStmPdf, { maxTotalDecompressedBytes: 32 }),
+    [],
+  );
+
+  // Incremental update + indirect /MediaBox array
+  const incPdf = encoder.encode(
+    [
+      '%PDF-1.5',
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox 10 0 R >> endobj',
+      '10 0 obj [0 0 612 792] endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R >> endobj',
+      'trailer << /Root 1 0 R >>',
+      '11 0 obj [0 0 500 700] endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox 11 0 R >> endobj',
+      'trailer << /Root 1 0 R >>',
+    ].join('\n'),
+  );
+  assert.deepEqual(extractPdfPageMediaBoxes(incPdf), [[0, 0, 500, 700]]);
 });
 
 test('SyncTeX: real XeLaTeX paragraph spans ignore zero-height indent and recover trailing word before kern', () => {
@@ -1431,23 +1458,33 @@ test('SyncTeX: real XeLaTeX paragraph spans ignore zero-height indent and recove
   assert.equal(fwdLine3.rects.length, 1);
   assert.ok(fwdLine3.rects[0].width > 110, `width=${fwdLine3.rects[0].width}`);
 
-  // Inverse click inside final word "too." (x=412pt, y=132pt) hits line 3, not \end{document} line 4
+  // Direct click on XeLaTeX g1,2 word reports exact: true
+  const invLine2 = inverseSync(idx, 1, 200, 132);
+  assert.ok(invLine2 !== null);
+  assert.equal(invLine2.line, 2);
+  assert.equal(invLine2.exact, true);
+
+  // Inverse click inside untagged final word "too." (x=412pt, y=132pt) hits line 3 with exact: false
   const invLastWord = inverseSync(idx, 1, 412, 132);
   assert.ok(invLastWord !== null);
   assert.equal(invLastWord.line, 3);
+  assert.equal(invLastWord.exact, false);
 
-  // Inverse click near page bottom center with fallbackAnyOnPage still resolves to line 3/2
+  // Inverse click near page bottom center with fallbackAnyOnPage resolves to line 3/2 with exact: false
   const invKeyboardSparse = inverseSync(idx, 1, 300, 600, undefined, { fallbackAnyOnPage: true });
   assert.ok(invKeyboardSparse !== null);
   assert.ok(invKeyboardSparse.line === 2 || invKeyboardSparse.line === 3);
+  assert.equal(invKeyboardSparse.exact, false);
 });
 
-test('SyncTeX: PDF form filtering/translation, Post scriptum units, and gzip trailer validation', () => {
+test('SyncTeX: PDF form translation (v5 & root height), template budget, Post scriptum replacement/sp, and multi-member gzip CRC', () => {
   const SP = 65781.76;
   const pt = (v) => Math.round(v * SP);
 
-  // 1. Truncated trailer or corrupted CRC32 rejected by decodeSyncTexPayload
-  const minimalText = 'SyncTeX Version:1\nInput:1:/work/a.tex\nContent:\nPostamble:\n';
+  // 1. Truncated trailer, corrupted CRC32, and corrupted first member in multi-member gzip rejected
+  const minimalPart1 = 'SyncTeX Version:1\nInput:1:/work/a.tex\n';
+  const minimalPart2 = 'Content:\nPostamble:\n';
+  const minimalText = minimalPart1 + minimalPart2;
   const validGz = gzipSync(encoder.encode(minimalText));
   assert.equal(decodeSyncTexPayload(validGz), minimalText);
   assert.equal(decodeSyncTexPayload(validGz.subarray(0, validGz.length - 8)), null);
@@ -1455,21 +1492,38 @@ test('SyncTeX: PDF form filtering/translation, Post scriptum units, and gzip tra
   badCrcGz[badCrcGz.length - 8] ^= 0xff;
   assert.equal(decodeSyncTexPayload(badCrcGz), null);
 
-  // 2. Post scriptum floats & dimensions + orphan pdfxform vs explicit <tag> form placement
+  const gz1 = gzipSync(encoder.encode(minimalPart1));
+  const gz2 = gzipSync(encoder.encode(minimalPart2));
+  const twoMemberGz = new Uint8Array(gz1.length + gz2.length);
+  twoMemberGz.set(gz1, 0);
+  twoMemberGz.set(gz2, gz1.length);
+  assert.equal(decodeSyncTexPayload(twoMemberGz), minimalText);
+
+  const badFirstMemberGz = new Uint8Array(twoMemberGz);
+  badFirstMemberGz[gz1.length - 8] ^= 0xff;
+  assert.equal(decodeSyncTexPayload(badFirstMemberGz), null);
+
+  // 2. SyncTeX Version:5 forms (with rootHeightPt subtraction), orphan pdfxform filtering,
+  //    and Post scriptum offset replacement (instead of adding to preamble) + suffixless sp units
   const formAndPost = [
-    'SyncTeX Version:1',
+    'SyncTeX Version:5',
     'Input:1:/home/web_user/project_dir/form.tex',
     'Output:pdf',
     'Magnification:1000',
     'Unit:1',
-    'X Offset:0',
-    'Y Offset:0',
+    `X Offset:${pt(72)}`,
+    `Y Offset:${pt(72)}`,
     'Content:',
     '!1',
     '<1',
-    `(1,2:${pt(0)},${pt(0)}:${pt(100)},${pt(12)},0`,
+    `[1,2:${pt(0)},${pt(24)}:${pt(100)},${pt(24)},0`,
+    `(1,2:${pt(0)},${pt(12)}:${pt(100)},${pt(12)},0`,
     `x1,2:${pt(80)},=`,
     ')',
+    `(1,3:${pt(0)},${pt(24)}:${pt(100)},${pt(12)},0`,
+    `x1,3:${pt(80)},=`,
+    ')',
+    ']',
     '>',
     '{1',
     `[1,6:${pt(0)},${pt(700)}:${pt(500)},${pt(680)},0`,
@@ -1486,7 +1540,7 @@ test('SyncTeX: PDF form filtering/translation, Post scriptum units, and gzip tra
     'Post scriptum:',
     'Magnification:0.5',
     'X Offset:1in',
-    'Y Offset:10bp',
+    `Y Offset:${pt(10)}`,
   ].join('\n');
 
   const idx = parseSyncTex(formAndPost, '');
@@ -1497,15 +1551,58 @@ test('SyncTeX: PDF form filtering/translation, Post scriptum units, and gzip tra
   const invOrphan = inverseSync(idx, 1, 15, 10);
   assert.ok(invOrphan === null || invOrphan.line !== 9);
 
-  // Explicit form placement line 2 placed at (200 * 0.5 + 72, 300 * 0.5 + 10) = (172, 160)
-  const fwdForm = forwardSync(idx, 'form.tex', 2);
-  assert.ok(fwdForm !== null);
-  assert.equal(fwdForm.page, 1);
-  assert.ok(Math.abs(fwdForm.rects[0].left - 172) < 5, `left=${fwdForm.rects[0].left}`);
-  assert.ok(Math.abs(fwdForm.rects[0].top - 148) < 6, `top=${fwdForm.rects[0].top}`);
+  // Form <1 has rootHeight = 24 * 0.5 = 12pt. Placement f1: (200 * 0.5 + 72 = 172, 300 * 0.5 + 10 = 160).
+  // Line 2 sits near top of vbox form: yTop = 0 + 160 - 12 = 148..154.
+  // Line 3 sits near bottom of vbox form: yTop = 6 + 160 - 12 = 154..160 (NOT double-counted 232pt!).
+  const fwdForm2 = forwardSync(idx, 'form.tex', 2);
+  assert.ok(fwdForm2 !== null);
+  assert.equal(fwdForm2.page, 1);
+  assert.ok(Math.abs(fwdForm2.rects[0].left - 172) < 5, `left=${fwdForm2.rects[0].left}`);
+  assert.ok(Math.abs(fwdForm2.rects[0].top - 148) < 5, `top=${fwdForm2.rects[0].top}`);
 
-  // Line 5 normal text at x=(100 * 0.5 + 72)=122..162, yBaseline=(400 * 0.5 + 10)=210
+  const fwdForm3 = forwardSync(idx, 'form.tex', 3);
+  assert.ok(fwdForm3 !== null);
+  assert.ok(Math.abs(fwdForm3.rects[0].top - 154) < 5, `top=${fwdForm3.rects[0].top}`);
+
+  // Line 5 normal text at x=(100 * 0.5 + 72)=122..162 (preamble X Offset replaced, not doubled to 194!),
+  // yBaseline=(400 * 0.5 + 10)=210 (suffixless Y Offset read as sp = 10bp, preamble Y Offset replaced)
   const invLine5 = inverseSync(idx, 1, 140, 206);
   assert.ok(invLine5 !== null);
   assert.equal(invLine5.line, 5);
+  assert.equal(invLine5.exact, true);
+
+  // Explicit Post scriptum `X Offset:0` replaces non-zero preamble X Offset completely
+  const postZero = formAndPost.replace('X Offset:1in', 'X Offset:0');
+  const idxZero = parseSyncTex(postZero, '');
+  assert.ok(idxZero !== null);
+  const fwdLine5Zero = forwardSync(idxZero, 'form.tex', 5);
+  assert.ok(fwdLine5Zero !== null);
+  assert.ok(Math.abs(fwdLine5Zero.rects[0].left - 50) < 6, `expected x=50pt, got ${fwdLine5Zero.rects[0].left}`);
+
+  // 3. Unplaced form templates also count against MAX_SYNCTEX_NODES budget
+  const budgetSample = [
+    'SyncTeX Version:5',
+    'Input:1:/home/web_user/project_dir/form.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '<1',
+    `[1,2:0,${pt(12)}:${pt(100)},${pt(12)},0`,
+    `x1,2:${pt(20)},=`,
+    `x1,2:${pt(40)},=`,
+    `x1,2:${pt(60)},=`,
+    `x1,2:${pt(80)},=`,
+    `x1,2:${pt(90)},=`,
+    ']',
+    '>',
+    '{1',
+    `(1,5:${pt(50)},${pt(100)}:${pt(100)},${pt(12)},0`,
+    ')',
+    '}1',
+    'Postamble:',
+  ].join('\n');
+  assert.equal(parseSyncTex(budgetSample, '', 5), null);
 });

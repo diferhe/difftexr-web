@@ -5,6 +5,7 @@ import init, {
   run_project_diff,
   version,
 } from './difftexr-wasm/difftexr_wasm.js';
+import { extractPdfPageMediaBoxes } from './pdf-boxes';
 import { decodeSyncTexPayload, parseSyncTex, type SyncTexIndex } from './synctex';
 import type { DiffOptions, DiffResult, OldImageAsset } from './types';
 
@@ -49,6 +50,7 @@ export type WorkerRequest =
       id: number;
       type: 'processSyncTex';
       rawSyncTexBytes: Uint8Array;
+      pdfBytes?: Uint8Array;
       lineMapText: string;
       mainDir: string;
     }
@@ -90,6 +92,7 @@ export type WorkerResponse =
       type: 'processSyncTex';
       sourceIndex: SyncTexIndex | null;
       diffIndex: SyncTexIndex | null;
+      pageMediaBoxes: Array<[number, number, number, number] | null>;
     }
   | {
       id: number;
@@ -203,6 +206,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (req.type === 'processSyncTex') {
+      let pageMediaBoxes: Array<[number, number, number, number] | null> = [];
+      try {
+        pageMediaBoxes = req.pdfBytes ? extractPdfPageMediaBoxes(req.pdfBytes) : [];
+      } catch {
+        pageMediaBoxes = [];
+      }
+
       const rawSyncTex = decodeSyncTexPayload(req.rawSyncTexBytes);
       if (!rawSyncTex) {
         const response: WorkerResponse = {
@@ -211,6 +221,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           type: 'processSyncTex',
           sourceIndex: null,
           diffIndex: null,
+          pageMediaBoxes,
         };
         self.postMessage(response);
         return;
@@ -233,6 +244,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         type: 'processSyncTex',
         sourceIndex,
         diffIndex,
+        pageMediaBoxes,
       };
       self.postMessage(response);
       return;
