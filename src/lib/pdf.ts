@@ -8,6 +8,7 @@ import {
   type RenderTask,
 } from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+export { extractPdfPageMediaBoxes } from './pdf-boxes';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 

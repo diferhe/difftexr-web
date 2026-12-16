@@ -432,6 +432,9 @@
   let syncTexAbortController: AbortController | null = null;
 
   $effect(() => {
+    if (isPdfStale) {
+      abortPendingSyncTex();
+    }
     if (isPdfStale || pdfLoadedCompileId !== pdfCompileId) {
       if (syncHighlightTimer !== undefined) {
         clearTimeout(syncHighlightTimer);
@@ -801,6 +804,7 @@
       activeBibBackend,
     );
 
+    abortPendingSyncTex();
     const myCompileSeq = ++compileSeq;
     inFlightCompileKey = compileKey;
     isCompiling = true;
@@ -1650,7 +1654,12 @@
     await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId);
   }
 
-  async function handleInverseSync(page: number, xPt: number, yPt: number): Promise<void> {
+  async function handleInverseSync(
+    page: number,
+    xPt: number,
+    yPt: number,
+    fromKeyboard = false,
+  ): Promise<void> {
     if (!isPdfSyncReady) {
       showSyncNotice(
         isPdfStale || pdfRevision !== sourceRevision
@@ -1663,10 +1672,11 @@
     const editableNewFiles = new Set(
       newProject.files.filter((f) => f.kind === 'text').map((f) => f.path),
     );
+    const invOpts = fromKeyboard ? { fallbackAnyOnPage: true } : undefined;
 
     const srcMatch =
       isSourceSyncReady && sourceSyncTexIndex
-        ? inverseSync(sourceSyncTexIndex, page, xPt, yPt, editableNewFiles)
+        ? inverseSync(sourceSyncTexIndex, page, xPt, yPt, editableNewFiles, invOpts)
         : null;
     if (srcMatch) {
       if (srcMatch.rect) {
@@ -1687,6 +1697,7 @@
             xPt,
             yPt,
             syncTexDiffPath ? new Set([syncTexDiffPath]) : undefined,
+            invOpts,
           )
         : null;
     if (diffMatch) {
@@ -1902,7 +1913,8 @@
             onopenDiagnostics={() => (diagnosticsOpen = true)}
             onretryCompile={() => void runCompileNow('manual')}
             onpdfLoaded={(id) => (pdfLoadedCompileId = id)}
-            oninverseSync={(page, xPt, yPt) => void handleInverseSync(page, xPt, yPt)}
+            oninverseSync={(page, xPt, yPt, fromKeyboard) =>
+              void handleInverseSync(page, xPt, yPt, fromKeyboard)}
           />
         </div>
 

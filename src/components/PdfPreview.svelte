@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
+    extractPdfPageMediaBoxes,
     getPdfPageViewport,
     loadPdfDocument,
     renderPdfPage,
@@ -26,7 +27,7 @@
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
     onpdfLoaded?: (id: number) => void;
-    oninverseSync?: (page: number, xPt: number, yPt: number) => void;
+    oninverseSync?: (page: number, xPt: number, yPt: number, fromKeyboard?: boolean) => void;
   }
 
   let {
@@ -60,7 +61,8 @@
   let basePageHeight = $state(792);
   let pageBaseSizes = $state<Array<{ width: number; height: number }>>([]);
   let pageBaseViewports = $state<Array<PageViewport | undefined>>([]);
-  let renderedPages = $state<Record<number, boolean>>({});
+  let pageMediaBoxes = $state<Array<[number, number, number, number] | null>>([]);
+  let renderedPageScales = $state<Record<number, number>>({});
   let loadedPdfId = $state(0);
   let containerWidth = $state(0);
   let zoomMode = $state<'fit' | 'manual'>('fit');
@@ -81,12 +83,14 @@
 
   let failedBucketKey = '';
   let loadSeq = 0;
+  let jumpSeq = 0;
   let unmounted = false;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSyncTarget: { pdfId: number; page: number; rects: ReadonlyArray<SyncTexRect> } | null =
     null;
   let activeSyncAnchor: {
     pdfId: number;
+    jumpSeq: number;
     page: number;
     rects: ReadonlyArray<SyncTexRect>;
     expiresAt: number;
@@ -113,6 +117,26 @@
     inFlightRenders.clear();
   }
 
+  function viewportsMatch(a: PageViewport | undefined, b: PageViewport): boolean {
+    if (!a) return false;
+    if (
+      Math.abs(a.width - b.width) > 0.5 ||
+      Math.abs(a.height - b.height) > 0.5 ||
+      a.rotation !== b.rotation
+    ) {
+      return false;
+    }
+    const av = a.viewBox;
+    const bv = b.viewBox;
+    if (!av || !bv || av.length < 4 || bv.length < 4) return false;
+    return (
+      Math.abs(av[0] - bv[0]) <= 0.1 &&
+      Math.abs(av[1] - bv[1]) <= 0.1 &&
+      Math.abs(av[2] - bv[2]) <= 0.1 &&
+      Math.abs(av[3] - bv[3]) <= 0.1
+    );
+  }
+
   function releaseCanvasMemory(pageNum: number): void {
     const inFlight = inFlightRenders.get(pageNum);
     if (inFlight) {
@@ -120,7 +144,7 @@
       inFlightRenders.delete(pageNum);
     }
     renderedScaleByPage.delete(pageNum);
-    delete renderedPages[pageNum];
+    delete renderedPageScales[pageNum];
     const canvas = canvasEls[pageNum];
     if (canvas && (canvas.width > 0 || canvas.height > 0)) {
       canvas.width = 0;
@@ -227,16 +251,11 @@
           }
           if (!res.cancelled) {
             renderedScaleByPage.set(pageNum, targetScale);
-            renderedPages[pageNum] = true;
+            renderedPageScales[pageNum] = targetScale;
             if (res.baseViewport && res.baseViewport.width > 0 && res.baseViewport.height > 0) {
               measuredViewportPages.add(pageNum);
               const prevVp = pageBaseViewports[pageNum - 1];
-              if (
-                !prevVp ||
-                Math.abs(prevVp.width - res.baseViewport.width) > 0.5 ||
-                Math.abs(prevVp.height - res.baseViewport.height) > 0.5 ||
-                prevVp.rotation !== res.baseViewport.rotation
-              ) {
+              if (!viewportsMatch(prevVp, res.baseViewport)) {
                 pageBaseViewports[pageNum - 1] = res.baseViewport;
                 pageBaseSizes[pageNum - 1] = {
                   width: res.baseViewport.width,
@@ -259,11 +278,20 @@
               activeSyncAnchor &&
               Date.now() < activeSyncAnchor.expiresAt &&
               activeSyncAnchor.pdfId === loadedPdfId &&
+              activeSyncAnchor.jumpSeq === jumpSeq &&
+              !isStale &&
+              visible &&
               pageNum <= activeSyncAnchor.page
             ) {
               const anchor = activeSyncAnchor;
               void tick().then(() => {
-                if (!unmounted && loadedPdfId === anchor.pdfId) {
+                if (
+                  !unmounted &&
+                  loadedPdfId === anchor.pdfId &&
+                  jumpSeq === anchor.jumpSeq &&
+                  !isStale &&
+                  visible
+                ) {
                   scrollFrameRectIntoView(anchor.page, anchor.rects, 'auto');
                 }
               });
@@ -360,6 +388,7 @@
       }
 
       loadedPdfId = 0;
+      jumpSeq += 1;
       activeSyncAnchor = null;
       onpdfLoaded?.(0);
 
@@ -375,7 +404,8 @@
         pageCount = 0;
         pageBaseSizes = [];
         pageBaseViewports = [];
-        renderedPages = {};
+        pageMediaBoxes = [];
+        renderedPageScales = {};
         pendingSyncTarget = null;
         pdfRenderError = null;
         docVersion = 0;
@@ -412,7 +442,7 @@
           failedPages.clear();
           measuredViewportPages.clear();
           measuredViewportPages.add(1);
-          renderedPages = {};
+          renderedPageScales = {};
           failedBucketKey = '';
           hasFailedPages = false;
 
@@ -430,6 +460,7 @@
             height: h,
           }));
           pageBaseViewports = Array.from({ length: loadedDoc.numPages }, () => firstViewport);
+          pageMediaBoxes = extractPdfPageMediaBoxes(bytes);
           pdfRenderError = null;
           docVersion = myLoadSeq;
           loadedPdfId = targetPdfId;
@@ -465,6 +496,14 @@
   });
 
   // Pause rendering when hidden; reconnect observer and resume rendering when visible or docVersion changes
+  $effect(() => {
+    if (isStale || !visible) {
+      jumpSeq += 1;
+      activeSyncAnchor = null;
+      pendingSyncTarget = null;
+    }
+  });
+
   $effect(() => {
     const ver = docVersion;
     const isVis = visible;
@@ -568,7 +607,11 @@
   function transformRectForPage(rect: SyncTexRect, pageNum: number): SyncTexRect {
     const baseVp = pageBaseViewports[pageNum - 1];
     if (baseVp) {
-      return syncTexRectToViewportRect(rect, baseVp.clone({ scale: effectiveScale }));
+      return syncTexRectToViewportRect(
+        rect,
+        baseVp.clone({ scale: effectiveScale }),
+        pageMediaBoxes[pageNum - 1],
+      );
     }
     return {
       left: rect.left * effectiveScale,
@@ -589,7 +632,7 @@
     if (baseVp && frameWidth > 0 && frameHeight > 0) {
       const vpX = (offsetX / frameWidth) * baseVp.width;
       const vpY = (offsetY / frameHeight) * baseVp.height;
-      return viewportPointToSyncTexPoint(vpX, vpY, baseVp);
+      return viewportPointToSyncTexPoint(vpX, vpY, baseVp, pageMediaBoxes[pageNum - 1]);
     }
     const baseSize = pageBaseSizes[pageNum - 1] ?? {
       width: basePageWidth,
@@ -609,7 +652,7 @@
       !oninverseSync ||
       loadedPdfId <= 0 ||
       loadedPdfId !== pdfId ||
-      !renderedPages[pageNum]
+      renderedPageScales[pageNum] !== effectiveScale
     ) {
       return;
     }
@@ -625,7 +668,7 @@
       bounds.width,
       bounds.height,
     );
-    oninverseSync(pageNum, xPt, yPt);
+    oninverseSync(pageNum, xPt, yPt, false);
   }
 
   function syncPageCenterToSource(pageNum: number): void {
@@ -634,7 +677,7 @@
       !oninverseSync ||
       loadedPdfId <= 0 ||
       loadedPdfId !== pdfId ||
-      !renderedPages[pageNum]
+      renderedPageScales[pageNum] !== effectiveScale
     ) {
       return;
     }
@@ -666,7 +709,7 @@
       bounds.width,
       bounds.height,
     );
-    oninverseSync(pageNum, xPt, yPt);
+    oninverseSync(pageNum, xPt, yPt, true);
   }
 
   function findBestVisiblePage(): number | null {
@@ -676,7 +719,7 @@
     let bestOverlap = -1;
 
     for (let p = 1; p <= pageCount; p++) {
-      if (!renderedPages[p]) continue;
+      if (renderedPageScales[p] !== effectiveScale) continue;
       const frame = frameEls[p];
       if (!frame) continue;
       const r = frame.getBoundingClientRect();
@@ -740,15 +783,21 @@
     rects: ReadonlyArray<SyncTexRect>,
     targetPdfId?: number,
   ): Promise<void> {
+    if (unmounted || !visible || isStale) {
+      return;
+    }
     if (targetPdfId !== undefined && loadedPdfId !== targetPdfId) {
       pendingSyncTarget = { pdfId: targetPdfId, page, rects };
       return;
     }
 
     const doc = currentDoc;
-    if (unmounted || !doc || page < 1 || page > pageCount) {
+    const activeLoadedPdfId = loadedPdfId;
+    if (!doc || activeLoadedPdfId <= 0 || page < 1 || page > pageCount) {
       return;
     }
+
+    const myJumpSeq = ++jumpSeq;
 
     for (let p = Math.max(1, page - 1); p <= Math.min(pageCount, page + 1); p++) {
       nearPages.add(p);
@@ -766,10 +815,23 @@
       if (measuredViewportPages.has(p)) continue;
       try {
         const vp = await getPdfPageViewport(doc, p);
-        if (unmounted || currentDoc !== doc) return;
+        if (
+          unmounted ||
+          currentDoc !== doc ||
+          loadedPdfId !== activeLoadedPdfId ||
+          myJumpSeq !== jumpSeq ||
+          isStale ||
+          !visible
+        ) {
+          return;
+        }
         measuredViewportPages.add(p);
         if (vp.width > 0 && vp.height > 0) {
-          pageBaseViewports[p - 1] = vp;
+          const prevVp = pageBaseViewports[p - 1];
+          if (!viewportsMatch(prevVp, vp)) {
+            pageBaseViewports[p - 1] = vp;
+            measuredChanged = true;
+          }
           const prev = pageBaseSizes[p - 1];
           if (
             !prev ||
@@ -787,11 +849,21 @@
 
     if (measuredChanged || nearPages.size > 0) {
       await tick();
-      if (unmounted || currentDoc !== doc) return;
+      if (
+        unmounted ||
+        currentDoc !== doc ||
+        loadedPdfId !== activeLoadedPdfId ||
+        myJumpSeq !== jumpSeq ||
+        isStale ||
+        !visible
+      ) {
+        return;
+      }
     }
 
     activeSyncAnchor = {
-      pdfId: loadedPdfId,
+      pdfId: activeLoadedPdfId,
+      jumpSeq: myJumpSeq,
       page,
       rects,
       expiresAt: Date.now() + 2500,
@@ -823,7 +895,7 @@
           type="button"
           class="ctrl-btn compact"
           data-testid="pdf-sync-source-btn"
-          disabled={!Object.values(renderedPages).some(Boolean)}
+          disabled={!Object.values(renderedPageScales).some((s) => s === effectiveScale)}
           title="Jump from the visible PDF center back to LaTeX source"
           onclick={syncVisibleViewportToSource}
         >
@@ -937,7 +1009,10 @@
           {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
           {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
           {@const isPageSyncReady = Boolean(
-            hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && renderedPages[pageNum],
+            hasSyncTex &&
+              loadedPdfId > 0 &&
+              loadedPdfId === pdfId &&
+              renderedPageScales[pageNum] === effectiveScale,
           )}
           <div
             bind:this={frameEls[pageNum]}

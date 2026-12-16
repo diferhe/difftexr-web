@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { gzipSync, zipSync } from 'fflate';
+import { gzipSync, zipSync, zlibSync } from 'fflate';
 import {
   MAX_ARCHIVE_FILES,
   MAX_COMPRESSED_BYTES,
@@ -28,6 +28,7 @@ import {
   parseTeXDiagnostics,
   stripTexComments,
 } from '../src/lib/busytex.ts';
+import { extractPdfPageMediaBoxes } from '../src/lib/pdf-boxes.ts';
 import {
   forwardSync,
   inverseSync,
@@ -1182,7 +1183,8 @@ test('SyncTeX: interleaved Input records between pages, XeLaTeX magnification of
     'SyncTeX Version:1',
     'Input:1:/home/web_user/project_dir/paper/main.tex',
     'Output:xdv',
-    'Magnification:1000',
+    // \mag=1200 applies only to body distances, NOT again to the 72pt true-inch offset
+    'Magnification:1200',
     'Unit:1',
     `X Offset:${pt(72)}`,
     `Y Offset:${pt(72)}`,
@@ -1203,8 +1205,6 @@ test('SyncTeX: interleaved Input records between pages, XeLaTeX magnification of
     'Postamble:',
     'Count:5',
     'Post scriptum:',
-    // \mag=1200 applies only to body distances, NOT again to the 72pt true-inch offset
-    'Magnification:1200',
   ].join('\n');
 
   const idx = parseSyncTex(sample, 'paper');
@@ -1333,16 +1333,179 @@ test('SyncTeX: viewport coordinate transforms across all rotations and nonzero C
   }
 
   const orig = { left: 160, top: 145, width: 92, height: 14 };
+  const mediaBox = [0, 0, 595.276, 841.89];
+  // Top-cropped page CropBox [50, 60, 550, 720] on an A4 MediaBox (841.89pt tall)
   for (const rotation of [0, 90, 180, 270]) {
-    const vp = makeTestViewport([50, 60, 612, 792], 1.5, rotation);
-    const vRect = syncTexRectToViewportRect(orig, vp);
+    const vp = makeTestViewport([50, 60, 550, 720], 1.5, rotation);
+    const vRect = syncTexRectToViewportRect(orig, vp, mediaBox);
     assert.ok(vRect.width > 0 && vRect.height > 0);
     const center = viewportPointToSyncTexPoint(
       vRect.left + vRect.width / 2,
       vRect.top + vRect.height / 2,
       vp,
+      mediaBox,
     );
     assert.ok(Math.abs(center.xPt - (orig.left + orig.width / 2)) < 0.001);
     assert.ok(Math.abs(center.yPt - (orig.top + orig.height / 2)) < 0.001);
   }
+
+  // extractPdfPageMediaBoxes supports both plain objects and FlateDecode /ObjStm streams
+  const plainPdf = encoder.encode(
+    [
+      '%PDF-1.4',
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /MediaBox [0 0 595.276 841.89] /Kids [3 0 R 4 0 R] /Count 2 >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /CropBox [50 60 550 720] >> endobj',
+      '4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj',
+      'trailer << /Root 1 0 R >>',
+    ].join('\n'),
+  );
+  assert.deepEqual(extractPdfPageMediaBoxes(plainPdf), [
+    [0, 0, 595.276, 841.89],
+    [0, 0, 612, 792],
+  ]);
+
+  const obj1Body = '<< /Type /Catalog /Pages 2 0 R >>';
+  const obj2Body = '<< /Type /Pages /MediaBox [0 0 595.276 841.89] /Kids [3 0 R] /Count 1 >>';
+  const obj3Body = '<< /Type /Page /Parent 2 0 R /CropBox [50 60 550 720] >>';
+  const bodiesJoined = `${obj1Body}${obj2Body}${obj3Body}`;
+  const headerStr = `1 0 2 ${obj1Body.length} 3 ${obj1Body.length + obj2Body.length} `;
+  const stmBytes = zlibSync(encoder.encode(headerStr + bodiesJoined));
+  const preObjStm = encoder.encode(
+    `%PDF-1.5\n5 0 obj << /Type /ObjStm /N 3 /First ${headerStr.length} /Length ${stmBytes.length} /Filter /FlateDecode >> stream\n`,
+  );
+  const postObjStm = encoder.encode('\nendstream endobj\ntrailer << /Root 1 0 R >>\n');
+  const objStmPdf = new Uint8Array(preObjStm.length + stmBytes.length + postObjStm.length);
+  objStmPdf.set(preObjStm, 0);
+  objStmPdf.set(stmBytes, preObjStm.length);
+  objStmPdf.set(postObjStm, preObjStm.length + stmBytes.length);
+  assert.deepEqual(extractPdfPageMediaBoxes(objStmPdf), [[0, 0, 595.276, 841.89]]);
+});
+
+test('SyncTeX: real XeLaTeX paragraph spans ignore zero-height indent and recover trailing word before kern', () => {
+  const sample = [
+    'SyncTeX Version:1',
+    'Input:1:/home/web_user/project_dir/x.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!1',
+    '{1',
+    '[1,4:4736287,46220575:26673152,41484288,0',
+    '(1,4:8799519,8865055:22609920,454820,135003',
+    'h1,2:8799519,8865055:983040,0,0',
+    'g1,2:11380982,8865055',
+    'g1,2:12618957,8865055',
+    'g1,2:14499185,8865055',
+    'g1,2:15920661,8865055',
+    'g1,2:16685466,8865055',
+    'g1,2:19821364,8865055',
+    'g1,3:21936211,8865055',
+    'g1,3:23174186,8865055',
+    'g1,3:25054414,8865055',
+    'g1,3:26475890,8865055',
+    'k1,4:31409439,8865055:3822714',
+    'g1,4:31409439,8865055',
+    ')',
+    ']',
+    '}1',
+    'Postamble:',
+  ].join('\n');
+
+  const idx = parseSyncTex(sample, '');
+  assert.ok(idx !== null);
+
+  // Forward sync on line 2 must span words [148.7..301.3], NOT just the 15pt indent [133.7..148.7]
+  const fwdLine2 = forwardSync(idx, 'x.tex', 2);
+  assert.ok(fwdLine2 !== null);
+  assert.equal(fwdLine2.rects.length, 1);
+  assert.ok(fwdLine2.rects[0].left >= 145, `left=${fwdLine2.rects[0].left}`);
+  assert.ok(fwdLine2.rects[0].width > 140, `width=${fwdLine2.rects[0].width}`);
+
+  // Forward sync on line 3 covers from ~301pt through final word "too." (~419.4pt)
+  const fwdLine3 = forwardSync(idx, 'x.tex', 3);
+  assert.ok(fwdLine3 !== null);
+  assert.equal(fwdLine3.rects.length, 1);
+  assert.ok(fwdLine3.rects[0].width > 110, `width=${fwdLine3.rects[0].width}`);
+
+  // Inverse click inside final word "too." (x=412pt, y=132pt) hits line 3, not \end{document} line 4
+  const invLastWord = inverseSync(idx, 1, 412, 132);
+  assert.ok(invLastWord !== null);
+  assert.equal(invLastWord.line, 3);
+
+  // Inverse click near page bottom center with fallbackAnyOnPage still resolves to line 3/2
+  const invKeyboardSparse = inverseSync(idx, 1, 300, 600, undefined, { fallbackAnyOnPage: true });
+  assert.ok(invKeyboardSparse !== null);
+  assert.ok(invKeyboardSparse.line === 2 || invKeyboardSparse.line === 3);
+});
+
+test('SyncTeX: PDF form filtering/translation, Post scriptum units, and gzip trailer validation', () => {
+  const SP = 65781.76;
+  const pt = (v) => Math.round(v * SP);
+
+  // 1. Truncated trailer or corrupted CRC32 rejected by decodeSyncTexPayload
+  const minimalText = 'SyncTeX Version:1\nInput:1:/work/a.tex\nContent:\nPostamble:\n';
+  const validGz = gzipSync(encoder.encode(minimalText));
+  assert.equal(decodeSyncTexPayload(validGz), minimalText);
+  assert.equal(decodeSyncTexPayload(validGz.subarray(0, validGz.length - 8)), null);
+  const badCrcGz = new Uint8Array(validGz);
+  badCrcGz[badCrcGz.length - 8] ^= 0xff;
+  assert.equal(decodeSyncTexPayload(badCrcGz), null);
+
+  // 2. Post scriptum floats & dimensions + orphan pdfxform vs explicit <tag> form placement
+  const formAndPost = [
+    'SyncTeX Version:1',
+    'Input:1:/home/web_user/project_dir/form.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!1',
+    '<1',
+    `(1,2:${pt(0)},${pt(0)}:${pt(100)},${pt(12)},0`,
+    `x1,2:${pt(80)},=`,
+    ')',
+    '>',
+    '{1',
+    `[1,6:${pt(0)},${pt(700)}:${pt(500)},${pt(680)},0`,
+    `f1:${pt(200)},${pt(300)}`,
+    `(1,5:${pt(100)},${pt(400)}:${pt(200)},${pt(12)},0`,
+    `x1,5:${pt(180)},=`,
+    ')',
+    ']',
+    // Orphan form-local records outside any root vbox (BusyTeX default -synctex=1 behavior)
+    `x1,9:${pt(10)},${pt(10)}`,
+    `g1,9:${pt(20)},${pt(10)}`,
+    '}1',
+    'Postamble:',
+    'Post scriptum:',
+    'Magnification:0.5',
+    'X Offset:1in',
+    'Y Offset:10bp',
+  ].join('\n');
+
+  const idx = parseSyncTex(formAndPost, '');
+  assert.ok(idx !== null);
+
+  // Line 9 was an orphan form-local emission outside any open box -> never indexed!
+  assert.equal(idx.byFileLine.get('form.tex')?.has(9) ?? false, false);
+  const invOrphan = inverseSync(idx, 1, 15, 10);
+  assert.ok(invOrphan === null || invOrphan.line !== 9);
+
+  // Explicit form placement line 2 placed at (200 * 0.5 + 72, 300 * 0.5 + 10) = (172, 160)
+  const fwdForm = forwardSync(idx, 'form.tex', 2);
+  assert.ok(fwdForm !== null);
+  assert.equal(fwdForm.page, 1);
+  assert.ok(Math.abs(fwdForm.rects[0].left - 172) < 5, `left=${fwdForm.rects[0].left}`);
+  assert.ok(Math.abs(fwdForm.rects[0].top - 148) < 6, `top=${fwdForm.rects[0].top}`);
+
+  // Line 5 normal text at x=(100 * 0.5 + 72)=122..162, yBaseline=(400 * 0.5 + 10)=210
+  const invLine5 = inverseSync(idx, 1, 140, 206);
+  assert.ok(invLine5 !== null);
+  assert.equal(invLine5.line, 5);
 });

@@ -357,7 +357,7 @@
               !event.shiftKey ||
               event.ctrlKey ||
               event.metaKey ||
-              event.key.toLowerCase() !== 'j'
+              event.code !== 'KeyJ'
             ) {
               return false;
             }

@@ -70,6 +70,7 @@ function encodeProjectForWorker(project: ProjectTree): {
 export class DiffClient {
   private diffWorker: Worker | null = null;
   private utilWorker: Worker | null = null;
+  private syncTexWorker: Worker | null = null;
   private nextId = 1;
   private disposed = false;
 
@@ -77,9 +78,18 @@ export class DiffClient {
   private activeDiff: ActiveDiffJob | null = null;
   private pendingDiff: QueuedDiffJob | null = null;
 
-  // Separate sequential queue for rewriteLog/version, isolated from diff timeouts/resets.
+  // Separate sequential queue for rewriteLog/version, isolated from diff and SyncTeX lanes.
   private activeUtil: ActiveUtilJob | null = null;
   private utilQueue: QueuedUtilJob[] = [];
+
+  // Dedicated cancellable single-slot worker lane for SyncTeX decoding, rewriting, and indexing.
+  private activeSyncTex: {
+    id: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (value: { sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }) => void;
+    reject: (reason: Error) => void;
+    cleanup?: () => void;
+  } | null = null;
 
   private ensureDiffWorker(): Worker {
     if (this.disposed) {
@@ -441,36 +451,119 @@ export class DiffClient {
     return response.rewritten;
   }
 
+  private ensureSyncTexWorker(): Worker {
+    if (this.disposed) {
+      throw new Error('DiffClient has been disposed');
+    }
+    if (!this.syncTexWorker) {
+      const worker = new Worker(new URL('./diff-worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        const msg = event.data;
+        const active = this.activeSyncTex;
+        if (!active || msg.id !== active.id) return;
+
+        this.activeSyncTex = null;
+        clearTimeout(active.timer);
+        active.cleanup?.();
+
+        if (msg.ok && msg.type === 'processSyncTex') {
+          active.resolve({
+            sourceIndex: msg.sourceIndex,
+            diffIndex: msg.diffIndex,
+          });
+        } else if (!msg.ok) {
+          active.reject(new Error(msg.error));
+        } else {
+          active.reject(new Error('Unexpected response from SyncTeX worker'));
+        }
+      };
+      worker.onerror = (event: ErrorEvent) => {
+        const err = new Error(event.message || 'difftexr SyncTeX worker error');
+        this.resetSyncTexWorker(err);
+      };
+      this.syncTexWorker = worker;
+    }
+    return this.syncTexWorker;
+  }
+
+  private resetSyncTexWorker(reason: Error): void {
+    if (this.syncTexWorker) {
+      this.syncTexWorker.terminate();
+      this.syncTexWorker = null;
+    }
+    if (this.activeSyncTex) {
+      const active = this.activeSyncTex;
+      this.activeSyncTex = null;
+      clearTimeout(active.timer);
+      active.cleanup?.();
+      active.reject(reason);
+    }
+  }
+
   async processSyncTex(
     rawSyncTexBytes: Uint8Array,
     lineMapText: string,
     mainDir: string,
     signal?: AbortSignal,
   ): Promise<{ sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }> {
+    if (this.disposed) {
+      return Promise.reject(new Error('DiffClient has been disposed'));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
     if (!rawSyncTexBytes || rawSyncTexBytes.byteLength === 0) {
       return { sourceIndex: null, diffIndex: null };
     }
-    const transferBytes = new Uint8Array(rawSyncTexBytes);
-    const response = await this.sendUtil(
-      {
-        type: 'processSyncTex',
-        rawSyncTexBytes: transferBytes,
-        lineMapText,
-        mainDir,
-      },
-      UTIL_WATCHDOG_MS,
-      [transferBytes.buffer],
-      signal,
-    );
 
-    if (!response.ok || response.type !== 'processSyncTex') {
-      throw new Error(!response.ok ? response.error : 'Unexpected response from difftexr worker');
+    if (this.activeSyncTex) {
+      this.resetSyncTexWorker(new DOMException('Superseded by a newer SyncTeX request', 'AbortError'));
     }
 
-    return {
-      sourceIndex: response.sourceIndex,
-      diffIndex: response.diffIndex,
-    };
+    return new Promise<{ sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }>(
+      (resolve, reject) => {
+        let worker: Worker;
+        try {
+          worker = this.ensureSyncTexWorker();
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+
+        const id = this.nextId++;
+        const timer = setTimeout(() => {
+          if (this.activeSyncTex?.id !== id) return;
+          this.resetSyncTexWorker(
+            new Error(`difftexr SyncTeX worker timed out after ${UTIL_WATCHDOG_MS} ms`),
+          );
+        }, UTIL_WATCHDOG_MS);
+
+        let cleanup: (() => void) | undefined;
+        if (signal) {
+          const onAbort = () => {
+            if (this.activeSyncTex?.id === id) {
+              this.resetSyncTexWorker(new DOMException('Aborted', 'AbortError'));
+            }
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          cleanup = () => {
+            signal.removeEventListener('abort', onAbort);
+          };
+        }
+
+        this.activeSyncTex = { id, timer, resolve, reject, cleanup };
+        const transferBytes = new Uint8Array(rawSyncTexBytes);
+        const payload: WorkerPayload = {
+          type: 'processSyncTex',
+          rawSyncTexBytes: transferBytes,
+          lineMapText,
+          mainDir,
+        };
+        worker.postMessage({ ...payload, id } as WorkerRequest, [transferBytes.buffer]);
+      },
+    );
   }
 
   async version(): Promise<string> {
@@ -486,5 +579,6 @@ export class DiffClient {
     const err = new Error('DiffClient disposed');
     this.resetDiffWorker(err, true);
     this.resetUtilWorker(err, true);
+    this.resetSyncTexWorker(err);
   }
 }
