@@ -33,6 +33,16 @@ import {
   extractPdfPageMediaBoxesDetailed,
 } from '../src/lib/pdf-boxes.ts';
 import {
+  computeBibFingerprint,
+  extractCacheableAuxFiles,
+  isCacheableAuxPath,
+  logIndicatesAuxError,
+  logIndicatesRerunOrUnresolved,
+  mergeCachedAuxFiles,
+  mergeUpdatedAuxCache,
+  shouldPublishIntermediateLivePdf,
+} from '../src/lib/live-preview.ts';
+import {
   forwardSync,
   inverseSync,
   normalizeSyncTexInputPath,
@@ -1828,4 +1838,155 @@ test('SyncTeX: PDF form translation (v5 & root height), template budget, Post sc
   assert.equal(parseSyncTex(dagSample, '', 1), null);
   assert.equal(parseSyncTex(dagSample, '', 10), null);
   assert.equal(parseSyncTex(dagSample, '', 50), null);
+});
+
+test('Live Preview helpers: aux filtering/caps, user override, draft .bbl preservation, logs, and fingerprints', () => {
+  // 1. Path filtering
+  assert.equal(isCacheableAuxPath('diff.aux'), true);
+  assert.equal(isCacheableAuxPath('./sections/ch1.aux'), true);
+  assert.equal(isCacheableAuxPath('diff.bbl'), true);
+  assert.equal(isCacheableAuxPath('diff.toc'), true);
+  assert.equal(isCacheableAuxPath('diff.out'), true);
+  assert.equal(isCacheableAuxPath('diff.lof'), true);
+  assert.equal(isCacheableAuxPath('diff.lot'), true);
+  assert.equal(isCacheableAuxPath('diff.nav'), true);
+  assert.equal(isCacheableAuxPath('diff.snm'), true);
+  assert.equal(isCacheableAuxPath('diff.vrb'), true);
+  assert.equal(isCacheableAuxPath('main.tex'), false);
+  assert.equal(isCacheableAuxPath('refs.bib'), false);
+  assert.equal(isCacheableAuxPath('diff.pdf'), false);
+  assert.equal(isCacheableAuxPath('diff.log'), false);
+  assert.equal(isCacheableAuxPath('diff.bcf'), false);
+  assert.equal(isCacheableAuxPath('diff.synctex.gz'), false);
+  assert.equal(isCacheableAuxPath('/etc/diff.aux'), false);
+  assert.equal(isCacheableAuxPath('../escape.aux'), false);
+
+  // 2. Extraction, size/count caps, and non-detaching clones during merge
+  const extracted = extractCacheableAuxFiles(
+    [
+      { path: './diff.aux', content: 'aux-body' },
+      { path: 'diff.bbl', content: 'bbl-body' },
+      { path: 'diff.tex', content: 'ignored' },
+      { path: 'diff.pdf', content: new Uint8Array([1, 2, 3]) },
+      { path: 'too-big.toc', content: new Uint8Array(64) },
+    ],
+    10,
+    40,
+  );
+  assert.deepEqual(
+    extracted.map((f) => f.path),
+    ['diff.aux', 'diff.bbl'],
+  );
+  assert.equal(extractCacheableAuxFiles(extracted.map((f) => ({ path: f.path, content: f.bytes })), 1, 1000).length, 1);
+
+  const mergedWithUserBbl = mergeCachedAuxFiles(
+    [
+      { path: 'diff.tex', content: 'tex' },
+      { path: 'DIFF.BBL', content: 'user-supplied-bbl' },
+    ],
+    extracted,
+  );
+  assert.equal(mergedWithUserBbl.length, 3);
+  const injectedAux = mergedWithUserBbl.find((f) => f.path === 'diff.aux');
+  assert.ok(injectedAux && injectedAux.content instanceof Uint8Array);
+  assert.notEqual(injectedAux.content, extracted[0].bytes);
+  assert.equal(mergedWithUserBbl.find((f) => f.path === 'DIFF.BBL')?.content, 'user-supplied-bbl');
+
+  // 3. mergeUpdatedAuxCache preserves .bbl across drafts & compares non-.bbl bytes
+  const draftSameAux = mergeUpdatedAuxCache(
+    extracted,
+    [{ path: 'diff.aux', bytes: encoder.encode('aux-body') }],
+    true,
+  );
+  assert.equal(draftSameAux.auxChanged, false);
+  assert.deepEqual(
+    draftSameAux.nextCache.map((f) => f.path),
+    ['diff.aux', 'diff.bbl'],
+  );
+
+  const draftChangedAux = mergeUpdatedAuxCache(
+    extracted,
+    [{ path: 'diff.aux', bytes: encoder.encode('aux-body-updated') }],
+    true,
+  );
+  assert.equal(draftChangedAux.auxChanged, true);
+  assert.equal(draftChangedAux.nextCache.some((f) => f.path === 'diff.bbl'), true);
+
+  const fullWithoutBbl = mergeUpdatedAuxCache(
+    extracted,
+    [{ path: 'diff.aux', bytes: encoder.encode('aux-body') }],
+    false,
+  );
+  assert.equal(fullWithoutBbl.auxChanged, false);
+  assert.equal(fullWithoutBbl.nextCache.some((f) => f.path === 'diff.bbl'), false);
+
+  // 4. Rerun / unresolved / stale-aux log detection
+  assert.equal(logIndicatesRerunOrUnresolved('LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.'), true);
+  assert.equal(logIndicatesRerunOrUnresolved("LaTeX Warning: Citation `newkey' on page 1 undefined on input line 12."), true);
+  assert.equal(logIndicatesRerunOrUnresolved('Package biblatex Warning: Please (re)run Biber on the file: diff'), true);
+  assert.equal(logIndicatesRerunOrUnresolved('Output written on diff.pdf (1 page).'), false);
+
+  assert.equal(logIndicatesAuxError('(./diff.aux\n! Undefined control sequence.\nl.3 \\brokenmacro'), true);
+  assert.equal(logIndicatesAuxError('(diff.aux\n! Undefined control sequence.'), true);
+  assert.equal(logIndicatesAuxError('File ended while scanning use of \\@writefile in diff.aux.'), true);
+  assert.equal(logIndicatesAuxError('(./diff.aux) (./diff.tex\n! Undefined control sequence.\nl.12 \\foo'), false);
+
+  // 5. Bibliography fingerprint & intermediate PDF publication gating
+  const fp1 = computeBibFingerprint(
+    [{ path: 'refs.bib', content: '@article{k1,title={One}}' }],
+    '\\cite{k1}',
+    'auto',
+  );
+  const fp2 = computeBibFingerprint(
+    [{ path: 'refs.bib', content: '@article{k1,title={One}}' }],
+    '\\cite{k2,k1}',
+    'auto',
+  );
+  const fp3 = computeBibFingerprint(
+    [{ path: 'refs.bib', content: '@article{k1,title={Two}}' }],
+    '\\cite{k1}',
+    'auto',
+  );
+  assert.notEqual(fp1, fp2);
+  assert.notEqual(fp1, fp3);
+
+  assert.equal(
+    shouldPublishIntermediateLivePdf({
+      targetRevision: 6,
+      currentPdfRevision: 4,
+      activeEngine: 'pdflatex',
+      currentEngine: 'pdflatex',
+      activeBibBackend: 'auto',
+      currentBibBackend: 'auto',
+      targetProjectGen: 2,
+      currentProjectGen: 2,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPublishIntermediateLivePdf({
+      targetRevision: 4,
+      currentPdfRevision: 4,
+      activeEngine: 'pdflatex',
+      currentEngine: 'pdflatex',
+      activeBibBackend: 'auto',
+      currentBibBackend: 'auto',
+      targetProjectGen: 2,
+      currentProjectGen: 2,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPublishIntermediateLivePdf({
+      targetRevision: 6,
+      currentPdfRevision: 4,
+      activeEngine: 'pdflatex',
+      currentEngine: 'xelatex',
+      activeBibBackend: 'auto',
+      currentBibBackend: 'auto',
+      targetProjectGen: 2,
+      currentProjectGen: 2,
+    }),
+    false,
+  );
 });

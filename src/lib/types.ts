@@ -115,6 +115,9 @@ export interface CompileResult {
   diagnostics: Diagnostic[];
   compileMs: number;
   errorMessage?: string;
+  isDraft?: boolean;
+  usedCachedAux?: boolean;
+  auxFiles?: Array<{ path: string; bytes: Uint8Array }>;
 }
 
 export interface DemoPreset {

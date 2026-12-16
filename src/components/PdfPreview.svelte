@@ -22,11 +22,15 @@
     isStale?: boolean;
     visible?: boolean;
     hasSyncTex?: boolean;
+    livePreview?: boolean;
+    liveFollowCursor?: boolean;
+    isTransientLiveError?: boolean;
     pageMediaBoxes?: Array<[number, number, number, number] | null>;
     mediaBoxesIncomplete?: boolean;
-    syncHighlight?: { page: number; rects: SyncTexRect[]; id: number } | null;
+    syncHighlight?: { page: number; rects: SyncTexRect[]; id: number; subtle?: boolean } | null;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
+    ontoggleLiveFollow?: (enabled: boolean) => void;
     onpdfLoaded?: (id: number) => void;
     oninverseSync?: (page: number, xPt: number, yPt: number, fromKeyboard?: boolean) => void;
   }
@@ -41,11 +45,15 @@
     isStale = false,
     visible = true,
     hasSyncTex = false,
+    livePreview = false,
+    liveFollowCursor = true,
+    isTransientLiveError = false,
     pageMediaBoxes = [],
     mediaBoxesIncomplete = false,
     syncHighlight = null,
     onopenDiagnostics,
     onretryCompile,
+    ontoggleLiveFollow,
     onpdfLoaded,
     oninverseSync,
   }: Props = $props();
@@ -88,13 +96,18 @@
   let jumpSeq = 0;
   let unmounted = false;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingSyncTarget: { pdfId: number; page: number; rects: ReadonlyArray<SyncTexRect> } | null =
-    null;
+  let pendingSyncTarget: {
+    pdfId: number;
+    page: number;
+    rects: ReadonlyArray<SyncTexRect>;
+    gentle?: boolean;
+  } | null = null;
   let activeSyncAnchor: {
     pdfId: number;
     jumpSeq: number;
     page: number;
     rects: ReadonlyArray<SyncTexRect>;
+    gentle?: boolean;
     expiresAt: number;
   } | null = null;
 
@@ -294,7 +307,7 @@
                   !isStale &&
                   visible
                 ) {
-                  scrollFrameRectIntoView(anchor.page, anchor.rects, 'auto');
+                  scrollFrameRectIntoView(anchor.page, anchor.rects, 'auto', Boolean(anchor.gentle));
                 }
               });
             }
@@ -377,6 +390,22 @@
     pumpRenderQueue();
   }
 
+  function computeCurrentlyVisiblePages(numPages: number): number[] {
+    if (!viewportEl || pageCount <= 0 || numPages <= 0) return [1];
+    const vpRect = viewportEl.getBoundingClientRect();
+    const limit = Math.min(pageCount, numPages);
+    const visiblePages: number[] = [];
+    for (let p = 1; p <= limit; p++) {
+      const frame = frameEls[p];
+      if (!frame) continue;
+      const r = frame.getBoundingClientRect();
+      if (r.bottom >= vpRect.top - 400 && r.top <= vpRect.bottom + 400) {
+        visiblePages.push(p);
+      }
+    }
+    return visiblePages.length > 0 ? visiblePages : [1];
+  }
+
   // Load new PDF bytes (or clear document when pdfData becomes null)
   $effect(() => {
     const bytes = pdfData;
@@ -436,9 +465,13 @@
             return;
           }
 
+          const preservedVisible = computeCurrentlyVisiblePages(loadedDoc.numPages);
           disconnectPageObserver();
           cancelAllInFlightRenders();
           nearPages.clear();
+          for (const p of preservedVisible) {
+            nearPages.add(p);
+          }
           renderedScaleByPage.clear();
           failedPages.clear();
           measuredViewportPages.clear();
@@ -469,7 +502,9 @@
           if (pendingSyncTarget && pendingSyncTarget.pdfId === targetPdfId) {
             const queued = pendingSyncTarget;
             pendingSyncTarget = null;
-            void scrollToSyncTarget(queued.page, queued.rects, queued.pdfId);
+            void scrollToSyncTarget(queued.page, queued.rects, queued.pdfId, {
+              gentle: queued.gentle,
+            });
           }
 
           await destroyDoc(oldDoc);
@@ -756,6 +791,7 @@
     page: number,
     rects: ReadonlyArray<SyncTexRect>,
     behavior: ScrollBehavior,
+    gentle = false,
   ): void {
     const vp = viewportEl;
     const frame = frameEls[page];
@@ -764,6 +800,27 @@
     const vpRect = vp.getBoundingClientRect();
     const frameRect = frame.getBoundingClientRect();
     const targetBox = rects.length > 0 ? transformRectForPage(rects[0], page) : null;
+
+    if (gentle && vpRect.height > 0 && vpRect.width > 0) {
+      const topInVp =
+        frameRect.top - vpRect.top + (targetBox ? targetBox.top : frameRect.height * 0.35);
+      const heightInVp = targetBox ? Math.max(8, targetBox.height) : 14;
+      const padY = Math.min(80, vpRect.height * 0.14);
+      const inVertBand = topInVp >= padY && topInVp + heightInVp <= vpRect.height - padY;
+
+      let inHorizBand = true;
+      if (vp.scrollWidth > vp.clientWidth + 2) {
+        const leftInVp =
+          frameRect.left - vpRect.left + (targetBox ? targetBox.left : frameRect.width * 0.5);
+        const widthInVp = targetBox ? Math.max(8, targetBox.width) : 0;
+        const padX = Math.min(60, vpRect.width * 0.1);
+        inHorizBand = leftInVp >= padX && leftInVp + widthInVp <= vpRect.width - padX;
+      }
+
+      if (inVertBand && inHorizBand) {
+        return;
+      }
+    }
 
     const targetCenterYInFrame = targetBox
       ? targetBox.top + targetBox.height / 2
@@ -795,12 +852,14 @@
     page: number,
     rects: ReadonlyArray<SyncTexRect>,
     targetPdfId?: number,
+    scrollOpts?: { gentle?: boolean },
   ): Promise<void> {
     if (unmounted || !visible || isStale) {
       return;
     }
+    const gentle = Boolean(scrollOpts?.gentle);
     if (targetPdfId !== undefined && loadedPdfId !== targetPdfId) {
-      pendingSyncTarget = { pdfId: targetPdfId, page, rects };
+      pendingSyncTarget = { pdfId: targetPdfId, page, rects, gentle };
       return;
     }
 
@@ -879,9 +938,10 @@
       jumpSeq: myJumpSeq,
       page,
       rects,
+      gentle,
       expiresAt: Date.now() + 2500,
     };
-    scrollFrameRectIntoView(page, rects, 'smooth');
+    scrollFrameRectIntoView(page, rects, 'smooth', gentle);
   }
 </script>
 
@@ -915,6 +975,32 @@
           onclick={syncVisibleViewportToSource}
         >
           Sync → Source
+        </button>
+      {/if}
+
+      {#if livePreview}
+        <button
+          type="button"
+          class="ctrl-btn compact"
+          class:active={liveFollowCursor}
+          aria-pressed={liveFollowCursor}
+          data-testid="live-follow-toggle"
+          title="Follow cursor in New .tex via SyncTeX during Live Preview"
+          onclick={() => ontoggleLiveFollow?.(!liveFollowCursor)}
+        >
+          Follow
+        </button>
+      {/if}
+
+      {#if isTransientLiveError && compileError && pageCount > 0}
+        <button
+          type="button"
+          class="pill err live-err-pill"
+          data-testid="pdf-live-error-pill"
+          title={`Live compile error (showing last valid PDF): ${compileError}`}
+          onclick={onopenDiagnostics}
+        >
+          ⚠ Syntax error
         </button>
       {/if}
 
@@ -987,7 +1073,7 @@
     </div>
   </div>
 
-  {#if compileError && pageCount > 0}
+  {#if !isTransientLiveError && compileError && pageCount > 0}
     <div class="non-destructive-error" role="alert" data-testid="pdf-compile-error-banner">
       <div class="err-summary">
         <strong>Compile failed</strong> (showing previous PDF): {compileError}
@@ -1015,7 +1101,7 @@
 
   <div class="pdf-viewport" bind:this={viewportEl}>
     {#if pageCount > 0}
-      <div class="pages-stack" class:recompiling={isCompiling}>
+      <div class="pages-stack" class:recompiling={isCompiling && !livePreview}>
         {#each Array.from({ length: pageCount }, (_, idx) => idx + 1) as pageNum (pageNum)}
           {@const baseSize = pageBaseSizes[pageNum - 1] ?? {
             width: basePageWidth,
@@ -1068,6 +1154,7 @@
                     {@const vr = transformRectForPage(r, pageNum)}
                     <div
                       class="synctex-highlight-box"
+                      class:subtle={Boolean(syncHighlight.subtle)}
                       data-testid="synctex-highlight"
                       style:left={`${vr.left}px`}
                       style:top={`${vr.top}px`}
@@ -1162,6 +1249,18 @@
     height: 23px;
     padding: 0 7px;
     font-size: 11.5px;
+  }
+
+  .live-err-pill {
+    border: 1px solid currentColor;
+    cursor: pointer;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .live-err-pill:hover {
+    filter: brightness(0.95);
   }
 
   .pulse-dot {
@@ -1261,6 +1360,24 @@
     background: rgba(217, 107, 31, 0.24);
     box-shadow: 0 0 0 1.5px rgba(217, 107, 31, 0.85);
     animation: synctex-pulse 2.6s ease-out forwards;
+  }
+
+  .synctex-highlight-box.subtle {
+    background: rgba(42, 120, 214, 0.14);
+    box-shadow: 0 0 0 1px rgba(42, 120, 214, 0.45);
+    animation: synctex-subtle-fade 2.6s ease-out forwards;
+  }
+
+  @keyframes synctex-subtle-fade {
+    0% {
+      opacity: 0.9;
+    }
+    70% {
+      opacity: 0.75;
+    }
+    100% {
+      opacity: 0;
+    }
   }
 
   @keyframes synctex-pulse {

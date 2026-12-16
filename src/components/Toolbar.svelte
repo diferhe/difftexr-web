@@ -26,6 +26,8 @@
     supportedEngines: EngineKind[];
     bibBackend: BibBackend;
     autoCompile: boolean;
+    livePreview: boolean;
+    isDraftPdf?: boolean;
     canDownloadTex: boolean;
     canDownloadZip: boolean;
     canDownloadPdf: boolean;
@@ -36,6 +38,7 @@
     onselectEngine: (engine: EngineKind) => void;
     onselectBibBackend: (backend: BibBackend) => void;
     ontoggleAutoCompile: (enabled: boolean) => void;
+    ontoggleLivePreview: (enabled: boolean) => void;
     oncompile: () => void;
     oncancelCompile: () => void;
     ondownloadTex: () => void;
@@ -59,6 +62,8 @@
     supportedEngines,
     bibBackend,
     autoCompile,
+    livePreview,
+    isDraftPdf = false,
     canDownloadTex,
     canDownloadZip,
     canDownloadPdf,
@@ -69,6 +74,7 @@
     onselectEngine,
     onselectBibBackend,
     ontoggleAutoCompile,
+    ontoggleLivePreview,
     oncompile,
     oncancelCompile,
     ondownloadTex,
@@ -244,8 +250,13 @@
           </span>
         {/if}
         {#if compileMs !== null}
-          <span class="pill" title="Time for BusyTeX PDF compilation">
-            pdf {formatTiming(compileMs)}
+          <span
+            class="pill"
+            title={isDraftPdf
+              ? 'Time for BusyTeX single-pass draft update (full build runs when typing pauses)'
+              : 'Time for BusyTeX PDF compilation'}
+          >
+            pdf {formatTiming(compileMs)}{#if isDraftPdf}<span class="draft-tag" data-testid="pdf-draft-tag"> · draft</span>{/if}
           </span>
         {/if}
       </div>
@@ -294,6 +305,19 @@
         />
         <span>Auto PDF</span>
       </label>
+
+      <button
+        type="button"
+        class="ctrl-btn compact live-toggle"
+        class:active={livePreview}
+        aria-pressed={livePreview}
+        data-testid="live-preview-toggle"
+        title="TeXpresso-style Live Preview: fast single-pass cached builds while typing, cursor following, and full finalization on pause"
+        onclick={() => ontoggleLivePreview(!livePreview)}
+      >
+        <span class="live-dot" aria-hidden="true"></span>
+        <span>Live</span>
+      </button>
 
       <div class="compile-group">
         <button
@@ -653,6 +677,37 @@
     accent-color: var(--bar);
     margin: 0;
     cursor: pointer;
+  }
+
+  .live-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+  }
+
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: background-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .live-toggle.active {
+    border-color: var(--bar-base);
+    background: var(--bar-soft, rgba(42, 120, 214, 0.12));
+    color: var(--bar);
+  }
+
+  .live-toggle.active .live-dot {
+    background: var(--ok, #1d7a46);
+    box-shadow: 0 0 0 2px rgba(29, 122, 70, 0.22);
+  }
+
+  .draft-tag {
+    color: var(--warn);
+    font-weight: 600;
   }
 
   .flatten-toggle {

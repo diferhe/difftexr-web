@@ -30,6 +30,7 @@
     onselectFile: (path: string) => void;
     oneditText: (path: string, nextText: string) => boolean;
     onsyncToPdf?: (path: string, line: number) => void;
+    oncursorChange?: (path: string, line: number, fromEdit: boolean) => void;
     onaddFile: (
       file: ProjectFile,
       expectedProjectKey?: number,
@@ -63,6 +64,7 @@
     onselectFile,
     oneditText,
     onsyncToPdf,
+    oncursorChange,
     onaddFile,
     ondeleteFile,
     onsetMainFile,
@@ -191,6 +193,7 @@
   });
 
   const externalSync = Annotation.define<boolean>();
+  const programmaticCursor = Annotation.define<boolean>();
   const themeCompartment = new Compartment();
   const languageCompartment = new Compartment();
   const handledDropEvents = new WeakSet<Event>();
@@ -204,6 +207,7 @@
 
   let view: EditorView | undefined;
   let editorLoadedPath = '';
+  let lastReportedCursorKey = '';
   let loadedProjectKey = -1;
   let unmounted = false;
   const fileStates = new Map<string, EditorState>();
@@ -392,31 +396,49 @@
           if (editorLoadedPath) {
             fileStates.set(editorLoadedPath, update.state);
           }
-          if (!update.docChanged) return;
-          if (update.transactions.some((tr) => tr.annotation(externalSync))) return;
+          const isExternalOrProgrammatic = update.transactions.some(
+            (tr) => tr.annotation(externalSync) || tr.annotation(programmaticCursor),
+          );
           const current = activeFile;
           if (!current || current.kind !== 'text') return;
-          const docText = update.state.doc.toString();
-          const fallbackText = current.text ?? '';
-          if (docText !== fallbackText) {
-            const accepted = oneditText(current.path, docText);
-            if (!accepted) {
-              const safeAnchor = Math.min(
-                update.startState.selection.main.anchor,
-                fallbackText.length,
-              );
-              update.view.dispatch({
-                changes: {
-                  from: 0,
-                  to: update.view.state.doc.length,
-                  insert: fallbackText,
-                },
-                selection: { anchor: safeAnchor },
-                annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
-              });
-              if (editorLoadedPath === current.path) {
-                fileStates.set(current.path, update.view.state);
+
+          let acceptedEdit = true;
+          if (update.docChanged && !isExternalOrProgrammatic) {
+            const docText = update.state.doc.toString();
+            const fallbackText = current.text ?? '';
+            if (docText !== fallbackText) {
+              acceptedEdit = oneditText(current.path, docText);
+              if (!acceptedEdit) {
+                const safeAnchor = Math.min(
+                  update.startState.selection.main.anchor,
+                  fallbackText.length,
+                );
+                update.view.dispatch({
+                  changes: {
+                    from: 0,
+                    to: update.view.state.doc.length,
+                    insert: fallbackText,
+                  },
+                  selection: { anchor: safeAnchor },
+                  annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+                });
+                if (editorLoadedPath === current.path) {
+                  fileStates.set(current.path, update.view.state);
+                }
               }
+            }
+          }
+
+          if (
+            !isExternalOrProgrammatic &&
+            acceptedEdit &&
+            (update.docChanged || update.selectionSet)
+          ) {
+            const line = update.state.doc.lineAt(update.state.selection.main.head).number;
+            const cursorKey = `${current.path}:${line}`;
+            if (update.docChanged || cursorKey !== lastReportedCursorKey) {
+              lastReportedCursorKey = cursorKey;
+              oncursorChange?.(current.path, line, update.docChanged);
             }
           }
         }),
@@ -509,6 +531,7 @@
       fileStates.clear();
       pathOpTokens.clear();
       editorLoadedPath = '';
+      lastReportedCursorKey = '';
       localBinaryError = null;
     } else {
       // Remove cached states for deleted or binary files so that recreated paths start with a clean history.
@@ -617,13 +640,32 @@
     const totalLines = view.state.doc.lines;
     const clamped = Math.max(1, Math.min(Math.floor(line), totalLines));
     const lineInfo = view.state.doc.line(clamped);
+    lastReportedCursorKey = `${activeFile.path}:${clamped}`;
     view.dispatch({
       selection: { anchor: lineInfo.from, head: lineInfo.to },
       effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
-      annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+      annotations: [
+        externalSync.of(true),
+        programmaticCursor.of(true),
+        Transaction.addToHistory.of(false),
+      ],
     });
     fileStates.set(activeFile.path, view.state);
     view.focus();
+  }
+
+  export function getCursorLocation(): { path: string; line: number } | null {
+    if (!activeFile || activeFile.kind !== 'text') return null;
+    if (view && editorLoadedPath === activeFile.path) {
+      const line = view.state.doc.lineAt(view.state.selection.main.head).number;
+      return { path: activeFile.path, line };
+    }
+    const saved = fileStates.get(activeFile.path);
+    if (saved) {
+      const line = saved.doc.lineAt(saved.selection.main.head).number;
+      return { path: activeFile.path, line };
+    }
+    return { path: activeFile.path, line: 1 };
   }
 
   function syncCurrentCursor(): void {

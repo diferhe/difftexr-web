@@ -7,6 +7,11 @@ import {
 } from 'texlyre-busytex';
 import { PROJECT_LIMITS } from './archive.ts';
 import { filterAdditionalBibFiles } from './bib-merge.ts';
+import {
+  extractCacheableAuxFiles,
+  mergeCachedAuxFiles,
+  type CachedAuxFile,
+} from './live-preview.ts';
 export { decodeSyncTexPayload } from './synctex.ts';
 import type { BibBackend, BusyTexStage, CompileResult, Diagnostic, EngineKind } from './types';
 
@@ -18,6 +23,9 @@ export interface CompileTexOptions {
   rewriteLog?: (raw: string, map: string, signal?: AbortSignal) => Promise<string>;
   bibBackend?: BibBackend;
   timeoutMs?: number;
+  draft?: boolean;
+  cachedAuxFiles?: ReadonlyArray<CachedAuxFile>;
+  captureAux?: boolean;
 }
 
 export interface DiagnosticParseContext {
@@ -903,19 +911,25 @@ export class TexCompiler {
         throw new Error('BusyTeX compiler is not initialized');
       }
 
-      this.emitStatus('compiling', `Compiling with ${opts.engine}...`);
+      const isDraft = Boolean(opts.draft);
+      this.emitStatus(
+        'compiling',
+        isDraft ? `Updating preview with ${opts.engine}...` : `Compiling with ${opts.engine}...`,
+      );
 
       const mainTexPath = opts.mainTexPath || 'diff.tex';
       const rawAdditionalFiles = normalizeAdditionalFiles(mainTexPath, opts.additionalFiles);
-      const { bibtex, biber } = detectBibBackend(
-        texSource,
-        opts.bibBackend ?? 'auto',
-        rawAdditionalFiles,
-        mainTexPath,
-      );
+      const { bibtex, biber } = isDraft
+        ? { bibtex: false, biber: false }
+        : detectBibBackend(
+            texSource,
+            opts.bibBackend ?? 'auto',
+            rawAdditionalFiles,
+            mainTexPath,
+          );
 
       let additionalFiles = rawAdditionalFiles;
-      if (biber) {
+      if (!isDraft && biber) {
         const reachableSources = collectReachableTexSources(
           texSource,
           rawAdditionalFiles,
@@ -949,10 +963,17 @@ export class TexCompiler {
             ],
             compileMs,
             errorMessage: collisionError,
+            isDraft: false,
+            usedCachedAux: false,
           };
         }
         additionalFiles = filtered.additionalFiles;
       }
+
+      const compileAdditionalFiles = isDraft
+        ? mergeCachedAuxFiles(additionalFiles, opts.cachedAuxFiles ?? [])
+        : additionalFiles;
+      const usedCachedAux = isDraft && compileAdditionalFiles.length > additionalFiles.length;
 
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => {
@@ -972,8 +993,8 @@ export class TexCompiler {
       const compilePromise = tool.compile({
         input: texSource,
         mainTexPath,
-        additionalFiles,
-        rerun: true,
+        additionalFiles: compileAdditionalFiles,
+        rerun: !isDraft,
         bibtex,
         biber,
         makeindex: false,
@@ -986,6 +1007,19 @@ export class TexCompiler {
 
       if (gen !== this.runnerGeneration) {
         return makeAbortResult('Compilation cancelled', performance.now() - start);
+      }
+
+      const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
+      const success = Boolean(rawResult.success && pdfBytes);
+
+      let auxFiles: CachedAuxFile[] | undefined;
+      if (success && opts.captureAux && this.runner?.isInitialized()) {
+        const readPromise = this.runner.readProjectFiles().catch(() => []);
+        const projectFiles = await Promise.race([readPromise, timeoutPromise, abortPromise]);
+        if (gen !== this.runnerGeneration) {
+          return makeAbortResult('Compilation cancelled', performance.now() - start);
+        }
+        auxFiles = extractCacheableAuxFiles(projectFiles);
       }
 
       const compileMs = performance.now() - start;
@@ -1008,8 +1042,6 @@ export class TexCompiler {
         return makeAbortResult('Compilation cancelled', performance.now() - start);
       }
 
-      const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
-      const success = Boolean(rawResult.success && pdfBytes);
       const rawSyncTexBytes =
         success && rawResult.synctex && rawResult.synctex.byteLength > 0
           ? new Uint8Array(rawResult.synctex)
@@ -1043,6 +1075,9 @@ export class TexCompiler {
         errorMessage: success
           ? undefined
           : firstError || `Compilation failed (exit code ${rawResult.exitCode})`,
+        isDraft,
+        usedCachedAux,
+        auxFiles,
       };
     } catch (err) {
       const compileMs = performance.now() - start;

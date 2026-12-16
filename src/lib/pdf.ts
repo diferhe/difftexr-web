@@ -111,6 +111,7 @@ export function renderPdfPage(
 
   const promise = (async (): Promise<RenderedPageResult> => {
     const page = await doc.getPage(pageNum);
+    const scratch = document.createElement('canvas');
     try {
       if (cancelled) {
         return { width: 0, height: 0, cancelled: true, baseViewport: null };
@@ -126,27 +127,44 @@ export function renderPdfPage(
       const pixelWidth = Math.max(1, Math.floor(viewport.width * dpr));
       const pixelHeight = Math.max(1, Math.floor(viewport.height * dpr));
 
-      canvas.width = pixelWidth;
-      canvas.height = pixelHeight;
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
+      // Double-buffer offscreen so the visible page canvas never clears or flashes mid-compile.
+      scratch.width = pixelWidth;
+      scratch.height = pixelHeight;
 
       // Check getContext('2d') before calling page.render(). pdfjs-dist v5 registers `canvas`
       // in InternalRenderTask.#canvasInUse before requesting a context, so a null context would
       // leave the canvas stuck as busy on later retries.
-      if (!canvas.getContext('2d', { alpha: false })) {
+      if (!scratch.getContext('2d', { alpha: false })) {
         throw new Error('Unable to acquire 2D canvas context for PDF rendering');
       }
 
       const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
       activeTask = page.render({
-        canvas,
+        canvas: scratch,
         viewport,
         transform,
       });
 
       await activeTask.promise;
       activeTask = null;
+
+      if (cancelled) {
+        return { width: 0, height: 0, cancelled: true, baseViewport: null };
+      }
+
+      const dstCtx = canvas.getContext('2d', { alpha: false });
+      if (!dstCtx) {
+        throw new Error('Unable to acquire target 2D canvas context for PDF display');
+      }
+      if (canvas.width !== pixelWidth) {
+        canvas.width = pixelWidth;
+      }
+      if (canvas.height !== pixelHeight) {
+        canvas.height = pixelHeight;
+      }
+      canvas.style.width = `${viewport.width}px`;
+      canvas.style.height = `${viewport.height}px`;
+      dstCtx.drawImage(scratch, 0, 0);
 
       return {
         width: viewport.width,
@@ -169,6 +187,8 @@ export function renderPdfPage(
       throw err;
     } finally {
       activeTask = null;
+      scratch.width = 0;
+      scratch.height = 0;
       page.cleanup();
     }
   })();
