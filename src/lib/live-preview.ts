@@ -65,6 +65,78 @@ function fnv1a32Hex(bytes: Uint8Array): string {
   return hash.toString(16).padStart(8, '0');
 }
 
+function stripTexLineComments(texSource: string): string {
+  const lines = texSource.split(/\r?\n/);
+  const out: string[] = [];
+  for (const line of lines) {
+    let commentIdx = -1;
+    for (let i = 0; i < line.length; i++) {
+      if (line.charCodeAt(i) === 37 /* '%' */) {
+        let backslashes = 0;
+        let j = i - 1;
+        while (j >= 0 && line.charCodeAt(j) === 92 /* '\\' */) {
+          backslashes++;
+          j--;
+        }
+        if ((backslashes & 1) === 0) {
+          commentIdx = i;
+          break;
+        }
+      }
+    }
+    out.push(commentIdx === -1 ? line : line.slice(0, commentIdx));
+  }
+  return out.join('\n');
+}
+
+function capCacheableAuxEntries(
+  sorted: ReadonlyArray<CachedAuxFile>,
+  maxFiles: number,
+  maxTotalBytes: number,
+): CachedAuxFile[] {
+  if (maxFiles <= 0 || maxTotalBytes <= 0 || sorted.length === 0) {
+    return [];
+  }
+  const accepted: CachedAuxFile[] = [];
+  let totalBytes = 0;
+  for (const item of sorted) {
+    if (accepted.length >= maxFiles) break;
+    if (totalBytes + item.bytes.byteLength > maxTotalBytes) continue;
+    totalBytes += item.bytes.byteLength;
+    accepted.push(item);
+  }
+  return accepted;
+}
+
+function recordPathAndAncestors(
+  normLower: string,
+  filesLower: Set<string>,
+  dirsLower: Set<string>,
+): void {
+  filesLower.add(normLower);
+  const parts = normLower.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    dirsLower.add(parts.slice(0, i).join('/'));
+  }
+}
+
+function hasPathOrPrefixCollisionLower(
+  normLower: string,
+  filesLower: ReadonlySet<string>,
+  dirsLower: ReadonlySet<string>,
+): boolean {
+  if (filesLower.has(normLower) || dirsLower.has(normLower)) {
+    return true;
+  }
+  const parts = normLower.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    if (filesLower.has(parts.slice(0, i).join('/'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Return `true` if `path` is a safe relative TeX auxiliary artifact eligible for
  * reuse across Live Preview single-pass draft compilations.
@@ -98,22 +170,12 @@ export function extractCacheableAuxFiles(
   }
 
   const sorted = Array.from(deduped.values()).sort((a, b) => a.path.localeCompare(b.path));
-  const accepted: CachedAuxFile[] = [];
-  let totalBytes = 0;
-
-  for (const item of sorted) {
-    if (accepted.length >= maxFiles) break;
-    if (totalBytes + item.bytes.byteLength > maxTotalBytes) continue;
-    totalBytes += item.bytes.byteLength;
-    accepted.push(item);
-  }
-
-  return accepted;
+  return capCacheableAuxEntries(sorted, maxFiles, maxTotalBytes);
 }
 
 /**
- * Merge cached auxiliary files into `baseFiles` without overriding any user-provided file,
- * cloning each cached `Uint8Array` so worker transfers never detach cached buffers.
+ * Merge cached auxiliary files into `baseFiles` without overriding any user-provided file or
+ * creating file/directory prefix collisions in MEMFS, cloning each cached `Uint8Array`.
  */
 export function mergeCachedAuxFiles(
   baseFiles: ReadonlyArray<{ path: string; content: string | Uint8Array }>,
@@ -123,11 +185,12 @@ export function mergeCachedAuxFiles(
     return [...baseFiles];
   }
 
-  const existingLower = new Set<string>();
+  const existingFilesLower = new Set<string>();
+  const existingDirsLower = new Set<string>();
   for (const file of baseFiles) {
     const norm = normalizeAuxRelPath(file.path);
     if (norm) {
-      existingLower.add(norm.toLowerCase());
+      recordPathAndAncestors(norm.toLowerCase(), existingFilesLower, existingDirsLower);
     }
   }
 
@@ -135,8 +198,11 @@ export function mergeCachedAuxFiles(
   for (const aux of cachedAux) {
     const norm = normalizeAuxRelPath(aux.path);
     if (!norm) continue;
-    if (existingLower.has(norm.toLowerCase())) continue;
-    existingLower.add(norm.toLowerCase());
+    const normLower = norm.toLowerCase();
+    if (hasPathOrPrefixCollisionLower(normLower, existingFilesLower, existingDirsLower)) {
+      continue;
+    }
+    recordPathAndAncestors(normLower, existingFilesLower, existingDirsLower);
     merged.push({
       path: norm,
       content: new Uint8Array(aux.bytes),
@@ -148,12 +214,15 @@ export function mergeCachedAuxFiles(
 
 /**
  * Update the Live Preview auxiliary cache after a compilation completes, preserving cached
- * `.bbl` outputs across single-pass draft compiles and detecting non-`.bbl` aux changes.
+ * `.bbl` outputs across single-pass draft compiles, enforcing cache limits on the merged
+ * result, and detecting non-`.bbl` aux changes.
  */
 export function mergeUpdatedAuxCache(
   prevCache: ReadonlyArray<CachedAuxFile>,
   freshFiles: ReadonlyArray<CachedAuxFile>,
   wasDraft: boolean,
+  maxFiles = MAX_AUX_CACHE_FILES,
+  maxTotalBytes = MAX_AUX_CACHE_TOTAL_BYTES,
 ): { nextCache: CachedAuxFile[]; auxChanged: boolean } {
   const nextByLower = new Map<string, CachedAuxFile>();
   for (const item of freshFiles) {
@@ -178,6 +247,9 @@ export function mergeUpdatedAuxCache(
     }
   }
 
+  const sorted = Array.from(nextByLower.values()).sort((a, b) => a.path.localeCompare(b.path));
+  const nextCache = capCacheableAuxEntries(sorted, maxFiles, maxTotalBytes);
+
   const prevNonBbl = new Map<string, Uint8Array>();
   for (const prev of prevCache) {
     if (!BBL_EXT_RE.test(prev.path)) {
@@ -186,9 +258,9 @@ export function mergeUpdatedAuxCache(
   }
 
   const nextNonBbl = new Map<string, Uint8Array>();
-  for (const [lower, item] of nextByLower) {
+  for (const item of nextCache) {
     if (!BBL_EXT_RE.test(item.path)) {
-      nextNonBbl.set(lower, item.bytes);
+      nextNonBbl.set(item.path.toLowerCase(), item.bytes);
     }
   }
 
@@ -203,7 +275,6 @@ export function mergeUpdatedAuxCache(
     }
   }
 
-  const nextCache = Array.from(nextByLower.values()).sort((a, b) => a.path.localeCompare(b.path));
   return { nextCache, auxChanged };
 }
 
@@ -249,16 +320,59 @@ export function logIndicatesAuxError(rawLog: string): boolean {
   return false;
 }
 
+function extractBibDirectives(texSources: string | ReadonlyArray<string>): {
+  styles: string[];
+  dbs: string[];
+  nociteAll: boolean;
+} {
+  const sources = typeof texSources === 'string' ? [texSources] : texSources;
+  const styles: string[] = [];
+  const dbs: string[] = [];
+  let nociteAll = false;
+
+  const styleRe = /\\bibliographystyle(?:\s*\[[^\]]*\])?\s*\{([^}]*)\}/g;
+  const dbRe = /\\(?:bibliography|addbibresource)(?:\s*\[[^\]]*\])?\s*\{([^}]*)\}/g;
+  const nociteAllRe = /\\nocite\s*\{\s*\*\s*\}/;
+
+  for (const src of sources) {
+    if (!src) continue;
+    const clean = stripTexLineComments(src);
+
+    styleRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = styleRe.exec(clean)) !== null) {
+      const val = m[1].trim();
+      if (val) styles.push(val);
+    }
+
+    dbRe.lastIndex = 0;
+    while ((m = dbRe.exec(clean)) !== null) {
+      const val = m[1].trim();
+      if (val) dbs.push(val);
+    }
+
+    if (nociteAllRe.test(clean)) {
+      nociteAll = true;
+    }
+  }
+
+  return { styles, dbs, nociteAll };
+}
+
 /**
- * Compute a deterministic fingerprint covering bibliography backend, sorted cited keys, and
- * all `.bib` database contents so edits to citations or `.bib` files trigger a full rebuild.
+ * Compute a deterministic fingerprint covering bibliography backend, style/database
+ * directives, citation order and keys, and all `.bib` database contents so edits to
+ * bibliography settings, citations, or `.bib` files trigger a full rebuild.
  */
 export function computeBibFingerprint(
   additionalFiles: ReadonlyArray<{ path: string; content: string | Uint8Array }>,
   texSources: string | ReadonlyArray<string>,
   bibBackend: BibBackend,
 ): string {
-  const citedKeys = Array.from(extractCitedKeys(texSources)).sort();
+  // JS Set preserves first-appearance order across sources, which matters for styles like unsrt.
+  const citeOrder = Array.from(extractCitedKeys(texSources));
+  const citedKeys = [...citeOrder].sort();
+  const { styles, dbs, nociteAll } = extractBibDirectives(texSources);
   const bibEntries: string[] = [];
 
   for (const file of additionalFiles) {
@@ -269,7 +383,15 @@ export function computeBibFingerprint(
   }
   bibEntries.sort();
 
-  return `${bibBackend}|cites:${citedKeys.join(',')}|bibs:${bibEntries.join(';')}`;
+  return [
+    bibBackend,
+    `styles:${styles.join(',')}`,
+    `dbs:${dbs.join(',')}`,
+    `nociteAll:${nociteAll ? '1' : '0'}`,
+    `order:${citeOrder.join(',')}`,
+    `cites:${citedKeys.join(',')}`,
+    `bibs:${bibEntries.join(';')}`,
+  ].join('|');
 }
 
 /**
@@ -285,11 +407,114 @@ export function shouldPublishIntermediateLivePdf(params: {
   currentBibBackend: BibBackend;
   targetProjectGen: number;
   currentProjectGen: number;
+  targetAuxGen?: number;
+  currentAuxGen?: number;
 }): boolean {
+  const auxGenOk =
+    params.targetAuxGen === undefined ||
+    params.currentAuxGen === undefined ||
+    params.targetAuxGen === params.currentAuxGen;
   return (
+    auxGenOk &&
     params.targetProjectGen === params.currentProjectGen &&
     params.activeEngine === params.currentEngine &&
     params.activeBibBackend === params.currentBibBackend &&
     params.targetRevision > params.currentPdfRevision
   );
+}
+
+function computeAxisScrollTarget(
+  scrollPos: number,
+  clientExtent: number,
+  boxStartInVp: number,
+  boxExtent: number,
+): number {
+  if (clientExtent <= 0) return scrollPos;
+  const effectiveExtent = Math.max(8, boxExtent);
+  const isVisible =
+    (boxStartInVp >= 0 && boxStartInVp + effectiveExtent <= clientExtent) ||
+    (effectiveExtent >= clientExtent &&
+      boxStartInVp <= 0 &&
+      boxStartInVp + effectiveExtent >= clientExtent);
+  if (isVisible) {
+    return scrollPos;
+  }
+  const margin = Math.min(24, clientExtent * 0.1);
+  if (boxStartInVp < 0) {
+    return Math.max(0, scrollPos + boxStartInVp - margin);
+  }
+  return Math.max(0, scrollPos + (boxStartInVp + effectiveExtent - clientExtent) + margin);
+}
+
+/**
+ * Compute independent nearest-edge scroll coordinates for gentle cursor-following so already
+ * visible axes never jump and offscreen targets scroll just enough to come into view.
+ */
+export function computeGentleScrollTarget(params: {
+  scrollTop: number;
+  scrollLeft: number;
+  clientHeight: number;
+  clientWidth: number;
+  scrollWidth: number;
+  boxTopInVp: number;
+  boxHeight: number;
+  boxLeftInVp: number;
+  boxWidth: number;
+}): { top: number; left: number; changed: boolean } {
+  const top = computeAxisScrollTarget(
+    params.scrollTop,
+    params.clientHeight,
+    params.boxTopInVp,
+    params.boxHeight,
+  );
+  const left =
+    params.scrollWidth > params.clientWidth + 2
+      ? computeAxisScrollTarget(
+          params.scrollLeft,
+          params.clientWidth,
+          params.boxLeftInVp,
+          params.boxWidth,
+        )
+      : params.scrollLeft;
+
+  return {
+    top,
+    left,
+    changed: Math.abs(top - params.scrollTop) >= 1 || Math.abs(left - params.scrollLeft) >= 1,
+  };
+}
+
+/**
+ * Classify a Live Preview compilation failure into an accurate concise badge label without
+ * mislabeling timeouts, bibliography failures, or worker errors as TeX syntax errors.
+ */
+export function classifyLiveCompileError(params: {
+  errorMessage: string;
+  diagnostics: ReadonlyArray<{ severity: string; message: string }>;
+  rawLog: string;
+  origin: 'manual' | 'auto' | 'live-draft' | 'live-finalize';
+  fromException?: boolean;
+}): string {
+  const { errorMessage, diagnostics, rawLog, origin, fromException = false } = params;
+  if (/\btim(?:ed out|eout)\b/i.test(errorMessage)) {
+    return '⚠ Compile timed out';
+  }
+  if (
+    /\b(?:bibtex|biber|biblatex)\b/i.test(errorMessage) ||
+    diagnostics.some(
+      (d) => d.severity === 'error' && /\b(?:bibtex|biber|biblatex)\b/i.test(d.message),
+    )
+  ) {
+    return '⚠ Bibliography error';
+  }
+  if (
+    !fromException &&
+    (diagnostics.some((d) => d.severity === 'error') || /^!\s+/m.test(rawLog))
+  ) {
+    return '⚠ Syntax error';
+  }
+  if (origin === 'live-finalize') {
+    return '⚠ Finalize failed';
+  }
+  return '⚠ Preview error';
 }

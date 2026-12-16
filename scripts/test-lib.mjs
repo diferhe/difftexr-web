@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { gzipSync, zipSync, zlibSync } from 'fflate';
 import {
   MAX_ARCHIVE_FILES,
@@ -33,7 +37,9 @@ import {
   extractPdfPageMediaBoxesDetailed,
 } from '../src/lib/pdf-boxes.ts';
 import {
+  classifyLiveCompileError,
   computeBibFingerprint,
+  computeGentleScrollTarget,
   extractCacheableAuxFiles,
   isCacheableAuxPath,
   logIndicatesAuxError,
@@ -1989,4 +1995,250 @@ test('Live Preview helpers: aux filtering/caps, user override, draft .bbl preser
     }),
     false,
   );
+  assert.equal(
+    shouldPublishIntermediateLivePdf({
+      targetRevision: 6,
+      currentPdfRevision: 4,
+      activeEngine: 'pdflatex',
+      currentEngine: 'pdflatex',
+      activeBibBackend: 'auto',
+      currentBibBackend: 'auto',
+      targetProjectGen: 2,
+      currentProjectGen: 2,
+      targetAuxGen: 1,
+      currentAuxGen: 2,
+    }),
+    false,
+  );
+});
+
+test('Live Preview review fixes: style/order fingerprints, bounded merge, MEMFS collisions, gentle scroll, error labels, and worker aux capture', async () => {
+  // 1. Style, bibliography directive, and citation order changes alter computeBibFingerprint
+  const bibFiles = [{ path: 'refs.bib', content: '@article{a,title={A}}\n@article{b,title={B}}' }];
+  const fpPlain = computeBibFingerprint(
+    bibFiles,
+    '\\bibliographystyle{plain}\\cite{a}\\cite{b}\\bibliography{refs}',
+    'bibtex',
+  );
+  const fpUnsrt = computeBibFingerprint(
+    bibFiles,
+    '\\bibliographystyle{unsrt}\\cite{a}\\cite{b}\\bibliography{refs}',
+    'bibtex',
+  );
+  const fpOrderSwapped = computeBibFingerprint(
+    bibFiles,
+    '\\bibliographystyle{unsrt}\\cite{b}\\cite{a}\\bibliography{refs}',
+    'bibtex',
+  );
+  assert.notEqual(fpPlain, fpUnsrt);
+  assert.notEqual(fpUnsrt, fpOrderSwapped);
+
+  // 2. mergeUpdatedAuxCache enforces maxFiles and maxTotalBytes across merged prev .bbl + fresh aux
+  const thirtyTwoAux = Array.from({ length: 32 }, (_, idx) => ({
+    path: `sec${String(idx + 1).padStart(2, '0')}.aux`,
+    bytes: encoder.encode('x'),
+  }));
+  const mergedCountBounded = mergeUpdatedAuxCache(
+    [{ path: 'z-prev.bbl', bytes: encoder.encode('bbl-entry') }],
+    thirtyTwoAux,
+    true,
+  );
+  assert.equal(mergedCountBounded.nextCache.length, 32);
+
+  const threeMiB = new Uint8Array(3 * 1024 * 1024);
+  const mergedBytesBounded = mergeUpdatedAuxCache(
+    [{ path: 'prev.bbl', bytes: threeMiB }],
+    [{ path: 'main.aux', bytes: threeMiB }],
+    true,
+  );
+  const totalMergedBytes = mergedBytesBounded.nextCache.reduce((sum, f) => sum + f.bytes.byteLength, 0);
+  assert.ok(totalMergedBytes <= 4 * 1024 * 1024);
+  assert.equal(mergedBytesBounded.nextCache.length, 1);
+
+  // 3. mergeCachedAuxFiles blocks case-insensitive file/dir prefix collisions in both directions
+  const mergedSafe = mergeCachedAuxFiles(
+    [
+      { path: 'Sections', content: 'regular-file-named-sections' },
+      { path: 'Diff.Aux/child.tex', content: 'child-under-dir-named-diff.aux' },
+    ],
+    [
+      { path: 'sections/ch1.aux', bytes: encoder.encode('bad1') },
+      { path: 'diff.aux', bytes: encoder.encode('bad2') },
+      { path: 'ok.aux', bytes: encoder.encode('good') },
+    ],
+  );
+  assert.deepEqual(
+    mergedSafe.map((f) => f.path),
+    ['Sections', 'Diff.Aux/child.tex', 'ok.aux'],
+  );
+
+  // 4. computeGentleScrollTarget scrolls axes independently only when offscreen
+  const visibleNoMove = computeGentleScrollTarget({
+    scrollTop: 200,
+    scrollLeft: 50,
+    clientHeight: 600,
+    clientWidth: 500,
+    scrollWidth: 900,
+    boxTopInVp: 12,
+    boxHeight: 16,
+    boxLeftInVp: 40,
+    boxWidth: 120,
+  });
+  assert.equal(visibleNoMove.changed, false);
+  assert.equal(visibleNoMove.top, 200);
+  assert.equal(visibleNoMove.left, 50);
+
+  const offscreenXOnly = computeGentleScrollTarget({
+    scrollTop: 200,
+    scrollLeft: 50,
+    clientHeight: 600,
+    clientWidth: 500,
+    scrollWidth: 900,
+    boxTopInVp: 25,
+    boxHeight: 16,
+    boxLeftInVp: 490,
+    boxWidth: 100,
+  });
+  assert.equal(offscreenXOnly.changed, true);
+  assert.equal(offscreenXOnly.top, 200);
+  assert.ok(offscreenXOnly.left > 50);
+
+  const offscreenYOnly = computeGentleScrollTarget({
+    scrollTop: 200,
+    scrollLeft: 50,
+    clientHeight: 600,
+    clientWidth: 500,
+    scrollWidth: 900,
+    boxTopInVp: -30,
+    boxHeight: 16,
+    boxLeftInVp: 20,
+    boxWidth: 100,
+  });
+  assert.equal(offscreenYOnly.changed, true);
+  assert.equal(offscreenYOnly.left, 50);
+  assert.ok(offscreenYOnly.top < 200);
+
+  // 5. classifyLiveCompileError classifies error types accurately
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'LaTeX compilation timed out',
+      diagnostics: [],
+      rawLog: '',
+      origin: 'live-draft',
+    }),
+    '⚠ Compile timed out',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'BibTeX Error: I found no database files',
+      diagnostics: [],
+      rawLog: '',
+      origin: 'live-finalize',
+    }),
+    '⚠ Bibliography error',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'Undefined control sequence',
+      diagnostics: [{ severity: 'error', message: 'Undefined control sequence' }],
+      rawLog: '! Undefined control sequence.',
+      origin: 'live-draft',
+    }),
+    '⚠ Syntax error',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'Worker crashed',
+      diagnostics: [],
+      rawLog: '',
+      origin: 'live-draft',
+      fromException: true,
+    }),
+    '⚠ Preview error',
+  );
+
+  // 6. busytex-aux-capture.js filters/budgets inside worker before FS.readFile
+  const captureScriptPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../public/busytex-aux-capture.js',
+  );
+  const captureScriptSrc = readFileSync(captureScriptPath, 'utf8');
+  const readPaths = [];
+  const posted = [];
+  const heapData = new Uint8Array([10, 20, 30, 40]);
+
+  const entries = {
+    '/proj': ['diff.aux', 'diff.pdf', 'huge.aux', 'link.aux', 'plot.png', 'sub', 'z.bbl'],
+    '/proj/sub': ['ch1.aux', 'ignore.tex'],
+  };
+  const stats = {
+    '/proj/diff.aux': { mode: 0o100644, size: 4 },
+    '/proj/diff.pdf': { mode: 0o100644, size: 5000 },
+    '/proj/huge.aux': { mode: 0o100644, size: 500 },
+    '/proj/link.aux': { mode: 0o120777, size: 4 },
+    '/proj/plot.png': { mode: 0o100644, size: 100 },
+    '/proj/sub': { mode: 0o040755, size: 0 },
+    '/proj/sub/ch1.aux': { mode: 0o100644, size: 3 },
+    '/proj/sub/ignore.tex': { mode: 0o100644, size: 10 },
+    '/proj/z.bbl': { mode: 0o100644, size: 8 },
+  };
+  const contents = {
+    '/proj/diff.aux': heapData,
+    '/proj/sub/ch1.aux': new Uint8Array([1, 2, 3]),
+    '/proj/z.bbl': new Uint8Array([5, 6, 7, 8, 9, 10, 11, 12]),
+  };
+
+  let forwarded = null;
+  const mockWorkerGlobal = {
+    pipeline: {
+      project_dir: '/proj',
+      Module: Promise.resolve({
+        FS: {
+          analyzePath: (p) => ({ exists: p === '/proj' }),
+          readdir: (d) => entries[d] ?? [],
+          lstat: (p) => stats[p],
+          stat: (p) => stats[p],
+          isDir: (m) => (m & 0o170000) === 0o040000,
+          isLink: (m) => (m & 0o170000) === 0o120000,
+          isFile: (m) => (m & 0o170000) === 0o100000,
+          readFile: (p) => {
+            readPaths.push(p);
+            return contents[p];
+          },
+        },
+        PATH: {
+          join: (a, b) => (a.endsWith('/') ? `${a}${b}` : `${a}/${b}`),
+        },
+      }),
+    },
+    onmessage: (ev) => {
+      forwarded = ev.data;
+    },
+    postMessage: (msg, transferables) => {
+      posted.push({ msg, transferables });
+    },
+  };
+  mockWorkerGlobal.self = mockWorkerGlobal;
+
+  runInNewContext(captureScriptSrc, mockWorkerGlobal);
+  await mockWorkerGlobal.onmessage({
+    data: { difftexr_read_aux_files: { requestId: 42, maxFiles: 2, maxTotalBytes: 20 } },
+  });
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].msg.requestId, 42);
+  assert.deepEqual(
+    Array.from(posted[0].msg.difftexr_aux_files, (f) => String(f.path)),
+    ['diff.aux', 'sub/ch1.aux'],
+  );
+  // Assert FS.readFile was never touched for .pdf, .png, symlinks, oversized files, or files beyond maxFiles
+  assert.deepEqual(Array.from(readPaths), ['/proj/diff.aux', '/proj/sub/ch1.aux']);
+  // Transferred buffers must be independent of WASM heapData.buffer
+  assert.equal(posted[0].transferables.length, 2);
+  assert.equal(posted[0].msg.difftexr_aux_files[0].bytes.byteLength, 4);
+  assert.equal(posted[0].transferables[0], posted[0].msg.difftexr_aux_files[0].bytes.buffer);
+  assert.notEqual(posted[0].msg.difftexr_aux_files[0].bytes.buffer, heapData.buffer);
+
+  await mockWorkerGlobal.onmessage({ data: { ping: 'other-message' } });
+  assert.equal(forwarded?.ping, 'other-message');
 });

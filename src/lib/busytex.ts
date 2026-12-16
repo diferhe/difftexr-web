@@ -8,6 +8,8 @@ import {
 import { PROJECT_LIMITS } from './archive.ts';
 import { filterAdditionalBibFiles } from './bib-merge.ts';
 import {
+  MAX_AUX_CACHE_FILES,
+  MAX_AUX_CACHE_TOTAL_BYTES,
   extractCacheableAuxFiles,
   mergeCachedAuxFiles,
   type CachedAuxFile,
@@ -46,6 +48,7 @@ interface ParenFrame {
 
 const SUPPORTED_ENGINES: EngineKind[] = ['pdflatex', 'xelatex'];
 const DEFAULT_COMPILE_TIMEOUT_MS = 90_000;
+const AUX_CAPTURE_TIMEOUT_MS = 2_500;
 const BUSYTEX_PROJECT_ROOT = '/home/web_user/project_dir/';
 const FOOTER_REGEX = /^% difftexr log 1 [0-9a-fA-F]+\s*$/;
 const INLINE_FOOTER_REGEX = /% difftexr log 1 [0-9a-fA-F]+\s*$/;
@@ -251,6 +254,12 @@ function resolveBusyTexBaseUrl(): string {
   const base = import.meta.env.BASE_URL || './';
   const baseUrl = new URL(base, window.location.href);
   return new URL('core/busytex', baseUrl).href.replace(/\/+$/, '');
+}
+
+function resolveAuxCaptureScriptUrl(): string {
+  const base = import.meta.env.BASE_URL || './';
+  const baseUrl = new URL(base, window.location.href);
+  return new URL('busytex-aux-capture.js', baseUrl).href;
 }
 
 function dirnameOf(path: string): string {
@@ -738,6 +747,8 @@ export class TexCompiler {
   private statusCallback: ((stage: BusyTexStage, detail: string) => void) | null = null;
 
   private runnerGeneration = 0;
+  private auxCaptureInstalledGen = -1;
+  private auxCaptureRequestSeq = 0;
   private running = false;
   private queued: PendingJob | null = null;
   private activeAbort: ((err: CompileAbortedError) => void) | null = null;
@@ -752,6 +763,7 @@ export class TexCompiler {
 
   private terminateRunner(): void {
     this.runnerGeneration++;
+    this.auxCaptureInstalledGen = -1;
     const runner = this.runner;
     this.runner = null;
     this.pdflatex = null;
@@ -865,6 +877,133 @@ export class TexCompiler {
     }
 
     this.emitStatus('idle', 'Compilation cancelled (will reinitialize on next compile)');
+  }
+
+  private async ensureAuxCaptureInstalled(
+    worker: Worker,
+    gen: number,
+    abortPromise: Promise<never>,
+  ): Promise<boolean> {
+    if (this.auxCaptureInstalledGen === gen) {
+      return true;
+    }
+    if (gen !== this.runnerGeneration) {
+      return false;
+    }
+
+    const scriptUrl = resolveAuxCaptureScriptUrl();
+    const installPromise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
+        if (!data) return;
+        if (data.shell_handler_script_loaded === scriptUrl) {
+          settle(true);
+        } else if (typeof data.exception === 'string') {
+          settle(false);
+        }
+      };
+
+      const settle = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (worker.onmessage === onMessage) {
+          worker.onmessage = null;
+        }
+        resolve(ok);
+      };
+
+      timer = setTimeout(() => settle(false), AUX_CAPTURE_TIMEOUT_MS);
+      worker.onmessage = onMessage;
+      try {
+        worker.postMessage({ load_shell_handler_script: scriptUrl });
+      } catch {
+        settle(false);
+      }
+    });
+
+    const ok = await Promise.race([installPromise, abortPromise]);
+    if (ok && gen === this.runnerGeneration) {
+      this.auxCaptureInstalledGen = gen;
+      return true;
+    }
+    return false;
+  }
+
+  private async captureBoundedAuxFiles(
+    gen: number,
+    abortPromise: Promise<never>,
+  ): Promise<CachedAuxFile[] | undefined> {
+    const worker =
+      (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
+    if (!worker || gen !== this.runnerGeneration) {
+      return undefined;
+    }
+
+    const installed = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
+    if (!installed || gen !== this.runnerGeneration) {
+      return undefined;
+    }
+
+    const requestId = ++this.auxCaptureRequestSeq;
+    const readPromise = new Promise<Array<{ path: string; bytes: Uint8Array }> | undefined>(
+      (resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
+          if (!data || data.requestId !== requestId) return;
+          if (Array.isArray(data.difftexr_aux_files)) {
+            settle(data.difftexr_aux_files as Array<{ path: string; bytes: Uint8Array }>);
+          } else if (data.difftexr_aux_error !== undefined || data.exception !== undefined) {
+            settle(undefined);
+          }
+        };
+
+        const settle = (files: Array<{ path: string; bytes: Uint8Array }> | undefined) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (worker.onmessage === onMessage) {
+            worker.onmessage = null;
+          }
+          resolve(files);
+        };
+
+        timer = setTimeout(() => settle(undefined), AUX_CAPTURE_TIMEOUT_MS);
+        worker.onmessage = onMessage;
+        try {
+          worker.postMessage({
+            difftexr_read_aux_files: {
+              requestId,
+              maxFiles: MAX_AUX_CACHE_FILES,
+              maxTotalBytes: MAX_AUX_CACHE_TOTAL_BYTES,
+            },
+          });
+        } catch {
+          settle(undefined);
+        }
+      },
+    );
+
+    const rawFiles = await Promise.race([readPromise, abortPromise]);
+    if (gen !== this.runnerGeneration || !rawFiles) {
+      return undefined;
+    }
+
+    return extractCacheableAuxFiles(
+      rawFiles.map((f) => ({ path: f.path, content: f.bytes })),
+      MAX_AUX_CACHE_FILES,
+      MAX_AUX_CACHE_TOTAL_BYTES,
+    );
   }
 
   private async drainQueue(): Promise<void> {
@@ -1012,16 +1151,6 @@ export class TexCompiler {
       const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
       const success = Boolean(rawResult.success && pdfBytes);
 
-      let auxFiles: CachedAuxFile[] | undefined;
-      if (success && opts.captureAux && this.runner?.isInitialized()) {
-        const readPromise = this.runner.readProjectFiles().catch(() => []);
-        const projectFiles = await Promise.race([readPromise, timeoutPromise, abortPromise]);
-        if (gen !== this.runnerGeneration) {
-          return makeAbortResult('Compilation cancelled', performance.now() - start);
-        }
-        auxFiles = extractCacheableAuxFiles(projectFiles);
-      }
-
       const compileMs = performance.now() - start;
       const rawLog = selectFinalTexLog(rawResult);
 
@@ -1036,6 +1165,28 @@ export class TexCompiler {
           },
         );
         rewrittenLog = await Promise.race([rewritePromise, timeoutPromise, abortPromise]);
+      }
+
+      if (gen !== this.runnerGeneration) {
+        return makeAbortResult('Compilation cancelled', performance.now() - start);
+      }
+
+      // PDF compilation and log rewriting succeeded; disarm the compile deadline before aux capture.
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+
+      let auxFiles: CachedAuxFile[] | undefined;
+      if (success && opts.captureAux && this.runner?.isInitialized()) {
+        try {
+          auxFiles = await this.captureBoundedAuxFiles(gen, abortPromise);
+        } catch (auxErr) {
+          if (auxErr instanceof CompileAbortedError && auxErr.isCancellation) {
+            throw auxErr;
+          }
+          auxFiles = undefined;
+        }
       }
 
       if (gen !== this.runnerGeneration) {

@@ -21,6 +21,7 @@
     LIVE_DIFF_DEBOUNCE_MS,
     LIVE_DRAFT_COMPILE_DEBOUNCE_MS,
     LIVE_FINALIZE_IDLE_MS,
+    classifyLiveCompileError,
     computeBibFingerprint,
     logIndicatesAuxError,
     logIndicatesRerunOrUnresolved,
@@ -362,6 +363,7 @@
   let liveFollowCursor = $state(true);
   let isDraftPdf = $state(false);
   let isTransientLiveError = $state(false);
+  let liveErrorLabel = $state('⚠ Preview error');
   let liveCursorTarget = $state<{ path: string; line: number } | null>(null);
   let pendingFollowAfterCompile = $state(false);
 
@@ -440,6 +442,9 @@
   let diffSeq = 0;
   let compileSeq = 0;
   let projectGeneration = 0;
+  let auxGeneration = 0;
+  let cancelEpoch = 0;
+  let followSeq = 0;
   let oldImportGen = 0;
   let newImportGen = 0;
   let oldEditGen = 0;
@@ -447,10 +452,18 @@
   let initInFlight = false;
   let unmounted = false;
   let pendingCompileAfterInit: CompileOrigin | null = null;
-  let inFlightCompileKey: string | null = null;
+  let inFlightCompileMeta: {
+    revision: number;
+    engine: EngineKind;
+    bibBackend: BibBackend;
+    isDraft: boolean;
+    origin: CompileOrigin;
+    auxGen: number;
+  } | null = null;
   let activeDiffEntry: { seq: number; revision: number; promise: Promise<boolean> } | null = null;
   let auxCache: { scopeKey: string; files: CachedAuxFile[]; bibFingerprint: string } | null = null;
   let lastFullBibFingerprint: string | null = null;
+  let pendingFinalizeScopeKey: string | null = null;
 
   let diffTimer: ReturnType<typeof setTimeout> | undefined;
   let compileTimer: ReturnType<typeof setTimeout> | undefined;
@@ -481,6 +494,7 @@
       pendingFollowAfterCompile &&
       isSourceSyncReady &&
       liveCursorTarget &&
+      liveCursorTarget.path === newActiveFile &&
       outputTab !== 'source'
     ) {
       const target = liveCursorTarget;
@@ -596,24 +610,45 @@
     }, 3500);
   }
 
+  function invalidateAuxCache(): void {
+    auxGeneration += 1;
+    auxCache = null;
+    lastFullBibFingerprint = null;
+    pendingFinalizeScopeKey = null;
+  }
+
+  function cancelPendingCursorFollow(): void {
+    followSeq += 1;
+    pendingFollowAfterCompile = false;
+    clearCursorFollowTimer();
+    pdfPreviewRef?.cancelPendingFollow();
+    if (pdfSyncHighlight?.subtle) {
+      if (syncHighlightTimer !== undefined) {
+        clearTimeout(syncHighlightTimer);
+        syncHighlightTimer = undefined;
+      }
+      pdfSyncHighlight = null;
+    }
+  }
+
   function clearCompilationOutputs(): void {
     clearCompileTimer();
     clearFinalizeTimer();
-    clearCursorFollowTimer();
+    cancelPendingCursorFollow();
     abortPendingSyncTex();
     clearSyncFeedback();
+    cancelEpoch += 1;
     if (pendingCompileAfterInit !== 'manual') {
       pendingCompileAfterInit = null;
     }
     projectGeneration += 1;
-    auxCache = null;
-    lastFullBibFingerprint = null;
+    invalidateAuxCache();
     isDraftPdf = false;
     isTransientLiveError = false;
+    liveErrorLabel = '⚠ Preview error';
     liveCursorTarget = null;
-    pendingFollowAfterCompile = false;
     compileSeq += 1;
-    inFlightCompileKey = null;
+    inFlightCompileMeta = null;
     isCompiling = false;
     latestPdfBytes = null;
     pdfRevision = 0;
@@ -642,6 +677,7 @@
   function runDiffNow(compilePolicy: PostDiffCompilePolicy): Promise<boolean> {
     clearDiffTimer();
     const targetRevision = sourceRevision;
+    const startCancelEpoch = cancelEpoch;
     const mySeq = ++diffSeq;
     isDiffing = true;
 
@@ -677,12 +713,23 @@
         diffErrorRevision = 0;
         isDiffing = false;
 
-        if (compilePolicy.kind === 'live-draft' && autoCompile) {
-          scheduleAutoCompile(compilePolicy.delayMs, livePreview ? 'live-draft' : 'auto');
-        } else if (compilePolicy.kind === 'auto-immediate' && autoCompile) {
-          scheduleAutoCompile(0, livePreview ? 'live-draft' : 'auto');
-        } else if (compilePolicy.kind === 'auto-debounced' && autoCompile) {
-          scheduleAutoCompile(compilePolicy.delayMs, livePreview ? 'live-draft' : 'auto');
+        const fullCompileAlreadyRunning = Boolean(
+          isCompiling &&
+            inFlightCompileMeta &&
+            !inFlightCompileMeta.isDraft &&
+            inFlightCompileMeta.revision === targetRevision &&
+            inFlightCompileMeta.engine === engine &&
+            inFlightCompileMeta.bibBackend === bibBackend &&
+            inFlightCompileMeta.auxGen === auxGeneration,
+        );
+        if (startCancelEpoch === cancelEpoch && autoCompile && !fullCompileAlreadyRunning) {
+          if (compilePolicy.kind === 'live-draft') {
+            scheduleAutoCompile(compilePolicy.delayMs, livePreview ? 'live-draft' : 'auto');
+          } else if (compilePolicy.kind === 'auto-immediate') {
+            scheduleAutoCompile(0, livePreview ? 'live-draft' : 'auto');
+          } else if (compilePolicy.kind === 'auto-debounced') {
+            scheduleAutoCompile(compilePolicy.delayMs, livePreview ? 'live-draft' : 'auto');
+          }
         }
         return true;
       } catch (err) {
@@ -878,6 +925,7 @@
   async function runCompileNow(origin: CompileOrigin = 'manual'): Promise<void> {
     clearCompileTimer();
     clearFinalizeTimer();
+    const startCancelEpoch = cancelEpoch;
     if (origin !== 'manual' && !autoCompile) {
       return;
     }
@@ -886,7 +934,7 @@
     let syncAttempts = 0;
     while ((diffRevision !== sourceRevision || !diffProjectSnapshot) && syncAttempts < 8) {
       syncAttempts += 1;
-      if (unmounted) return;
+      if (unmounted || startCancelEpoch !== cancelEpoch) return;
       if (origin !== 'manual' && !autoCompile) return;
       if (diffError && diffErrorRevision === sourceRevision) return;
 
@@ -900,9 +948,10 @@
         const ok = await runDiffNow({ kind: 'none' });
         if (!ok && diffError && diffErrorRevision === sourceRevision) return;
       }
+      if (unmounted || startCancelEpoch !== cancelEpoch) return;
     }
 
-    if (unmounted) return;
+    if (unmounted || startCancelEpoch !== cancelEpoch) return;
     if (origin !== 'manual' && !autoCompile) return;
     if (
       !diffProjectSnapshot ||
@@ -912,9 +961,12 @@
       return;
     }
 
+    const effectiveOrigin: CompileOrigin =
+      origin === 'live-draft' && !livePreview ? 'auto' : origin;
+
     if (!texReady) {
       pendingCompileAfterInit =
-        origin === 'manual' ? 'manual' : (pendingCompileAfterInit ?? origin);
+        effectiveOrigin === 'manual' ? 'manual' : (pendingCompileAfterInit ?? effectiveOrigin);
       if (!initInFlight) {
         void initBusyTex();
       }
@@ -924,17 +976,26 @@
     const snap = diffProjectSnapshot;
     const targetRevision = snap.revision;
     const startProjectGen = projectGeneration;
+    const startAuxGen = auxGeneration;
     const activeEngine = engine;
     const activeBibBackend = bibBackend;
     const mainTexPath = snap.mainDir ? `${snap.mainDir}/${snap.outputName}` : snap.outputName;
-    const scopeKey = `${startProjectGen}:${activeEngine}:${activeBibBackend}:${mainTexPath}`;
+    const scopeKey = `${startProjectGen}:${startAuxGen}:${activeEngine}:${activeBibBackend}:${mainTexPath}`;
     const hasWarmAux = Boolean(
       auxCache && auxCache.scopeKey === scopeKey && auxCache.files.length > 0,
     );
-    const useDraft = origin === 'live-draft' && hasWarmAux;
+    const useDraft = effectiveOrigin === 'live-draft' && livePreview && hasWarmAux;
     const draftInputAux = useDraft && auxCache ? auxCache.files : [];
-    const compileKey = `${targetRevision}:${activeEngine}:${activeBibBackend}:${useDraft ? 'draft' : 'full'}`;
-    if (origin !== 'manual' && isCompiling && inFlightCompileKey === compileKey) {
+    if (
+      effectiveOrigin !== 'manual' &&
+      isCompiling &&
+      inFlightCompileMeta &&
+      inFlightCompileMeta.revision === targetRevision &&
+      inFlightCompileMeta.engine === activeEngine &&
+      inFlightCompileMeta.bibBackend === activeBibBackend &&
+      inFlightCompileMeta.auxGen === startAuxGen &&
+      (!inFlightCompileMeta.isDraft || useDraft)
+    ) {
       return;
     }
 
@@ -947,7 +1008,14 @@
 
     abortPendingSyncTex();
     const myCompileSeq = ++compileSeq;
-    inFlightCompileKey = compileKey;
+    inFlightCompileMeta = {
+      revision: targetRevision,
+      engine: activeEngine,
+      bibBackend: activeBibBackend,
+      isDraft: useDraft,
+      origin: effectiveOrigin,
+      auxGen: startAuxGen,
+    };
     isCompiling = true;
 
     try {
@@ -960,7 +1028,7 @@
         rewriteLog: (raw, map, signal) => diffClient.rewriteLog(raw, map, signal),
         draft: useDraft,
         cachedAuxFiles: useDraft ? draftInputAux : undefined,
-        captureAux: true,
+        captureAux: livePreview,
       });
 
       if (unmounted) {
@@ -970,14 +1038,14 @@
       const isLatestSeq = myCompileSeq === compileSeq;
       if (isLatestSeq) {
         isCompiling = false;
-        inFlightCompileKey = null;
+        inFlightCompileMeta = null;
       }
 
       if (!isLatestSeq || targetRevision !== sourceRevision) {
-        if (
+        const allowIntermediatePublish =
           res.success &&
           res.pdf &&
-          (origin === 'live-draft' || origin === 'live-finalize') &&
+          (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
           livePreview &&
           shouldPublishIntermediateLivePdf({
             targetRevision,
@@ -988,9 +1056,16 @@
             currentBibBackend: bibBackend,
             targetProjectGen: startProjectGen,
             currentProjectGen: projectGeneration,
-          })
-        ) {
-          if (res.auxFiles) {
+            targetAuxGen: startAuxGen,
+            currentAuxGen: auxGeneration,
+          }) &&
+          (!res.isDraft || livePreview);
+
+        if (allowIntermediatePublish && res.pdf) {
+          const sameCacheScope =
+            startProjectGen === projectGeneration && startAuxGen === auxGeneration;
+          let auxChangedFromInput = false;
+          if (res.auxFiles && sameCacheScope) {
             const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
             const merged = mergeUpdatedAuxCache(prevFiles, res.auxFiles, Boolean(res.isDraft));
             auxCache = {
@@ -998,9 +1073,29 @@
               files: merged.nextCache,
               bibFingerprint: bibFp,
             };
+            auxChangedFromInput = res.isDraft
+              ? mergeUpdatedAuxCache(draftInputAux, res.auxFiles, true).auxChanged
+              : merged.auxChanged;
           }
-          if (!res.isDraft) {
-            lastFullBibFingerprint = bibFp;
+          const bibChangedSinceFull =
+            lastFullBibFingerprint === null || lastFullBibFingerprint !== bibFp;
+          let intermediateNeedsFinalize = false;
+          if (sameCacheScope) {
+            if (res.isDraft) {
+              intermediateNeedsFinalize = Boolean(
+                pendingFinalizeScopeKey === scopeKey ||
+                  !res.auxFiles ||
+                  auxChangedFromInput ||
+                  logIndicatesRerunOrUnresolved(res.log) ||
+                  bibChangedSinceFull,
+              );
+              if (intermediateNeedsFinalize) {
+                pendingFinalizeScopeKey = scopeKey;
+              }
+            } else {
+              pendingFinalizeScopeKey = null;
+              lastFullBibFingerprint = bibFp;
+            }
           }
           abortPendingSyncTex();
           pdfCompileId += 1;
@@ -1009,7 +1104,7 @@
           pdfRevision = targetRevision;
           pdfEngine = activeEngine;
           pdfBibBackend = activeBibBackend;
-          isDraftPdf = Boolean(res.isDraft);
+          isDraftPdf = intermediateNeedsFinalize;
           sourceSyncTexIndex = null;
           diffSyncTexIndex = null;
           syncTexPageMediaBoxes = [];
@@ -1032,8 +1127,10 @@
       diagnostics = res.diagnostics;
 
       if (res.success && res.pdf) {
+        const sameCacheScope =
+          startProjectGen === projectGeneration && startAuxGen === auxGeneration;
         let auxChanged = false;
-        if (res.auxFiles && startProjectGen === projectGeneration) {
+        if (res.auxFiles && sameCacheScope) {
           const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
           const merged = mergeUpdatedAuxCache(prevFiles, res.auxFiles, Boolean(res.isDraft));
           auxCache = {
@@ -1044,11 +1141,29 @@
           auxChanged = res.isDraft
             ? mergeUpdatedAuxCache(draftInputAux, res.auxFiles, true).auxChanged
             : merged.auxChanged;
-        } else if (!res.isDraft && startProjectGen === projectGeneration && !res.auxFiles) {
+        } else if (!res.isDraft && sameCacheScope && !res.auxFiles) {
           auxCache = null;
         }
-        if (!res.isDraft) {
-          lastFullBibFingerprint = bibFp;
+
+        const bibChangedSinceFull =
+          lastFullBibFingerprint === null || lastFullBibFingerprint !== bibFp;
+        const needsFinalize = Boolean(
+          res.isDraft &&
+            (pendingFinalizeScopeKey === scopeKey ||
+              !res.auxFiles ||
+              logIndicatesRerunOrUnresolved(res.log) ||
+              auxChanged ||
+              bibChangedSinceFull),
+        );
+        if (sameCacheScope) {
+          if (res.isDraft) {
+            if (needsFinalize) {
+              pendingFinalizeScopeKey = scopeKey;
+            }
+          } else {
+            pendingFinalizeScopeKey = null;
+            lastFullBibFingerprint = bibFp;
+          }
         }
 
         abortPendingSyncTex();
@@ -1077,28 +1192,36 @@
           myPdfCompileId,
         );
 
-        const bibChangedSinceFull =
-          lastFullBibFingerprint !== null && lastFullBibFingerprint !== bibFp;
-        const needsFinalize = Boolean(
-          res.isDraft &&
-            (logIndicatesRerunOrUnresolved(res.log) || auxChanged || bibChangedSinceFull),
-        );
         isDraftPdf = needsFinalize;
-        if (needsFinalize && livePreview) {
-          scheduleFinalizeCompile(LIVE_FINALIZE_IDLE_MS);
+        if (needsFinalize) {
+          if (livePreview && autoCompile) {
+            scheduleFinalizeCompile(LIVE_FINALIZE_IDLE_MS);
+          } else if (autoCompile) {
+            scheduleAutoCompile(0, 'auto');
+          }
         } else {
           clearFinalizeTimer();
         }
       } else {
-        if (res.usedCachedAux && logIndicatesAuxError(res.log) && origin === 'live-draft') {
-          auxCache = null;
-          void runCompileNow('live-finalize');
+        if (res.usedCachedAux && logIndicatesAuxError(res.log) && effectiveOrigin === 'live-draft') {
+          if (startProjectGen === projectGeneration && startAuxGen === auxGeneration) {
+            invalidateAuxCache();
+          }
+          void runCompileNow(livePreview ? 'live-finalize' : 'auto');
           return;
         }
         compileError = res.errorMessage ?? 'LaTeX compilation failed';
-        isDraftPdf = false;
+        if (latestPdfBytes === null) {
+          isDraftPdf = false;
+        }
+        liveErrorLabel = classifyLiveCompileError({
+          errorMessage: compileError,
+          diagnostics: res.diagnostics,
+          rawLog: res.log,
+          origin: effectiveOrigin,
+        });
         if (
-          (origin === 'live-draft' || origin === 'live-finalize') &&
+          (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
           livePreview &&
           latestPdfBytes !== null
         ) {
@@ -1113,14 +1236,23 @@
         return;
       }
       isCompiling = false;
-      inFlightCompileKey = null;
+      inFlightCompileMeta = null;
       if (targetRevision !== sourceRevision) {
         return;
       }
       compileError = err instanceof Error ? err.message : String(err);
-      isDraftPdf = false;
+      if (latestPdfBytes === null) {
+        isDraftPdf = false;
+      }
+      liveErrorLabel = classifyLiveCompileError({
+        errorMessage: compileError,
+        diagnostics: [],
+        rawLog: '',
+        origin: effectiveOrigin,
+        fromException: true,
+      });
       if (
-        (origin === 'live-draft' || origin === 'live-finalize') &&
+        (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
         livePreview &&
         latestPdfBytes !== null
       ) {
@@ -1133,13 +1265,14 @@
   }
 
   function cancelCompile(): void {
+    cancelEpoch += 1;
     clearCompileTimer();
     clearFinalizeTimer();
-    clearCursorFollowTimer();
+    cancelPendingCursorFollow();
     abortPendingSyncTex();
     pendingCompileAfterInit = null;
     compileSeq += 1;
-    inFlightCompileKey = null;
+    inFlightCompileMeta = null;
     isCompiling = false;
     texReady = false;
     texCompiler.cancel();
@@ -1148,6 +1281,7 @@
   async function initBusyTex(): Promise<void> {
     if (initInFlight) return;
     initInFlight = true;
+    const startCancelEpoch = cancelEpoch;
     try {
       await texCompiler.init((stage, detail) => {
         if (unmounted) return;
@@ -1165,6 +1299,9 @@
 
       const pending = pendingCompileAfterInit;
       pendingCompileAfterInit = null;
+      if (startCancelEpoch !== cancelEpoch) {
+        return;
+      }
       if (pending === 'manual') {
         void runCompileNow('manual');
       } else if (pending && autoCompile) {
@@ -1389,8 +1526,7 @@
     });
     setActiveFile(side, normalizedFile.path);
     markCustomProjectMutation();
-    auxCache = null;
-    lastFullBibFingerprint = null;
+    invalidateAuxCache();
     void runDiffNow({ kind: 'auto-immediate' });
   }
 
@@ -1408,8 +1544,7 @@
       setActiveFile(side, proj.mainFile);
     }
     markCustomProjectMutation();
-    auxCache = null;
-    lastFullBibFingerprint = null;
+    invalidateAuxCache();
     void runDiffNow({ kind: 'auto-immediate' });
   }
 
@@ -1424,8 +1559,7 @@
     });
     setActiveFile(side, path);
     markCustomProjectMutation();
-    auxCache = null;
-    lastFullBibFingerprint = null;
+    invalidateAuxCache();
     void runDiffNow({ kind: 'auto-immediate' });
   }
 
@@ -1532,8 +1666,7 @@
       if (replacedWholeProject) {
         clearCompilationOutputs();
       } else {
-        auxCache = null;
-        lastFullBibFingerprint = null;
+        invalidateAuxCache();
       }
       void runDiffNow({ kind: 'auto-immediate' });
     }
@@ -1624,6 +1757,9 @@
       [key]: value,
     };
     sourceRevision += 1;
+    if (key === 'flatten') {
+      invalidateAuxCache();
+    }
 
     const isTextColorInput = key === 'addColor' || key === 'delColor';
     if (isTextColorInput) {
@@ -1657,11 +1793,11 @@
     if (enabled) {
       scheduleAutoCompile(0, livePreview ? 'live-draft' : 'auto');
     } else {
+      cancelEpoch += 1;
       livePreview = false;
       clearCompileTimer();
       clearFinalizeTimer();
-      clearCursorFollowTimer();
-      pendingFollowAfterCompile = false;
+      cancelPendingCursorFollow();
       if (isTransientLiveError && compileError) {
         isTransientLiveError = false;
       }
@@ -1676,26 +1812,32 @@
     if (enabled) {
       autoCompile = true;
       const loc = newEditorRef?.getCursorLocation() ?? null;
-      if (loc) {
+      if (loc && loc.path === newActiveFile) {
         liveCursorTarget = loc;
+      } else {
+        liveCursorTarget = null;
       }
-      if (isPdfStale || !latestPdfBytes) {
-        pendingFollowAfterCompile = liveFollowCursor && loc !== null;
-        scheduleAutoCompile(0, 'live-draft');
+      if (isPdfStale || !latestPdfBytes || (isDraftPdf && compileError)) {
+        pendingFollowAfterCompile = liveFollowCursor && liveCursorTarget !== null;
+        scheduleAutoCompile(0, isDraftPdf && compileError ? 'live-finalize' : 'live-draft');
       } else if (isDraftPdf) {
-        pendingFollowAfterCompile = liveFollowCursor && loc !== null;
+        pendingFollowAfterCompile = liveFollowCursor && liveCursorTarget !== null;
         scheduleAutoCompile(0, 'live-finalize');
-      } else if (liveFollowCursor && loc && isSourceSyncReady && outputTab !== 'source') {
-        void runGentleCursorFollow(loc.path, loc.line);
+      } else if (
+        liveFollowCursor &&
+        liveCursorTarget &&
+        isSourceSyncReady &&
+        outputTab !== 'source'
+      ) {
+        void runGentleCursorFollow(liveCursorTarget.path, liveCursorTarget.line);
       }
     } else {
       clearFinalizeTimer();
-      clearCursorFollowTimer();
-      pendingFollowAfterCompile = false;
+      cancelPendingCursorFollow();
       if (isTransientLiveError && compileError) {
         isTransientLiveError = false;
       }
-      if (isDraftPdf && autoCompile) {
+      if (isDraftPdf && autoCompile && !compileError) {
         scheduleAutoCompile(0, 'auto');
       }
     }
@@ -1704,17 +1846,25 @@
   function handleToggleLiveFollow(enabled: boolean): void {
     liveFollowCursor = enabled;
     if (!enabled) {
-      pendingFollowAfterCompile = false;
-      clearCursorFollowTimer();
+      cancelPendingCursorFollow();
       return;
     }
     if (livePreview && isSourceSyncReady && outputTab !== 'source') {
-      const loc = liveCursorTarget ?? newEditorRef?.getCursorLocation() ?? null;
-      if (loc) {
+      const loc =
+        (liveCursorTarget?.path === newActiveFile ? liveCursorTarget : null) ??
+        newEditorRef?.getCursorLocation() ??
+        null;
+      if (loc && loc.path === newActiveFile) {
         liveCursorTarget = loc;
         void runGentleCursorFollow(loc.path, loc.line);
       }
     }
+  }
+
+  function handleSelectNewFile(path: string): void {
+    newActiveFile = path;
+    liveCursorTarget = null;
+    cancelPendingCursorFollow();
   }
 
   function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -1890,6 +2040,7 @@
   }
 
   async function handleForwardSyncFromNew(path: string, line: number): Promise<void> {
+    cancelPendingCursorFollow();
     if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
       return;
@@ -1923,6 +2074,7 @@
   }
 
   async function handleForwardSyncFromDiff(compiledLine: number): Promise<void> {
+    cancelPendingCursorFollow();
     if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
       return;
@@ -1964,6 +2116,7 @@
     if (
       !livePreview ||
       !liveFollowCursor ||
+      path !== newActiveFile ||
       !latestPdfBytes ||
       isPdfStale ||
       pdfRevision !== sourceRevision ||
@@ -1974,15 +2127,28 @@
     ) {
       return;
     }
+    const myFollowSeq = ++followSeq;
     const targetPdfId = pdfCompileId;
     const match = forwardSync(sourceSyncTexIndex, path, line);
     if (!match) return;
-    if (pdfCompileId !== targetPdfId || isPdfStale || !livePreview || !liveFollowCursor) return;
+    if (
+      myFollowSeq !== followSeq ||
+      path !== newActiveFile ||
+      pdfCompileId !== targetPdfId ||
+      isPdfStale ||
+      !livePreview ||
+      !liveFollowCursor
+    ) {
+      return;
+    }
     flashPdfHighlight(match.page, match.rects, true);
     await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId, { gentle: true });
   }
 
   function handleNewCursorChange(path: string, line: number, fromEdit: boolean): void {
+    if (path !== newActiveFile) {
+      return;
+    }
     liveCursorTarget = { path, line };
     if (!livePreview || !liveFollowCursor) {
       return;
@@ -1993,9 +2159,14 @@
       return;
     }
     clearCursorFollowTimer();
-    if (!isSourceSyncReady || outputTab === 'source') {
+    if (outputTab === 'source') {
       return;
     }
+    if (!isSourceSyncReady) {
+      pendingFollowAfterCompile = true;
+      return;
+    }
+    pendingFollowAfterCompile = false;
     cursorFollowTimer = setTimeout(() => {
       cursorFollowTimer = undefined;
       if (
@@ -2004,6 +2175,7 @@
         liveFollowCursor &&
         isSourceSyncReady &&
         outputTab !== 'source' &&
+        path === newActiveFile &&
         liveCursorTarget?.path === path &&
         liveCursorTarget?.line === line
       ) {
@@ -2018,8 +2190,7 @@
     yPt: number,
     fromKeyboard = false,
   ): Promise<void> {
-    pendingFollowAfterCompile = false;
-    clearCursorFollowTimer();
+    cancelPendingCursorFollow();
     if (!isPdfSyncReady) {
       showSyncNotice(
         isPdfStale || pdfRevision !== sourceRevision
@@ -2187,7 +2358,7 @@
           importNotice={newImportNotice}
           onclearImportError={() => (newImportError = null)}
           onclearImportNotice={() => (newImportNotice = null)}
-          onselectFile={(path) => (newActiveFile = path)}
+          onselectFile={(path) => handleSelectNewFile(path)}
           oneditText={(path, text) => handleEditText('new', path, text)}
           onsyncToPdf={(path, line) => void handleForwardSyncFromNew(path, line)}
           oncursorChange={(path, line, fromEdit) => handleNewCursorChange(path, line, fromEdit)}
@@ -2283,7 +2454,9 @@
             hasSyncTex={isPdfSyncReady}
             {livePreview}
             {liveFollowCursor}
+            {isDraftPdf}
             {isTransientLiveError}
+            {liveErrorLabel}
             pageMediaBoxes={syncTexPageMediaBoxes}
             mediaBoxesIncomplete={syncTexMediaBoxesIncomplete}
             syncHighlight={pdfSyncHighlight}

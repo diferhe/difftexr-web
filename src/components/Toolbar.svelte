@@ -374,16 +374,21 @@
           type="button"
           class="ctrl-btn"
           class:stale-pdf-btn={isPdfStale && canDownloadPdf}
+          class:draft-pdf-btn={!isPdfStale && isDraftPdf && canDownloadPdf}
           data-testid="download-pdf-btn"
           disabled={!canDownloadPdf}
           title={isPdfStale && canDownloadPdf
             ? 'Download last compiled diff.pdf (out of date — click Compile to refresh)'
-            : 'Download compiled diff.pdf'}
+            : !isPdfStale && isDraftPdf && canDownloadPdf
+              ? 'Download single-pass draft diff.pdf (not yet finalized — click Compile for full build)'
+              : 'Download compiled diff.pdf'}
           onclick={ondownloadPdf}
         >
           <span>↓ diff.pdf</span>
           {#if isPdfStale && canDownloadPdf}
             <span class="stale-tag" data-testid="download-pdf-stale-badge">stale</span>
+          {:else if isDraftPdf && canDownloadPdf}
+            <span class="stale-tag draft-download-tag" data-testid="download-pdf-draft-badge">draft</span>
           {/if}
         </button>
       </div>
@@ -737,7 +742,8 @@
     filter: brightness(0.96);
   }
 
-  .stale-pdf-btn {
+  .stale-pdf-btn,
+  .draft-pdf-btn {
     border-color: var(--warn);
   }
 

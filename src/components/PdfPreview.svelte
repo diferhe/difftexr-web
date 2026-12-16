@@ -9,6 +9,7 @@
     type PdfLoadHandle,
     type PdfRenderHandle,
   } from '../lib/pdf';
+  import { computeGentleScrollTarget } from '../lib/live-preview';
   import { syncTexRectToViewportRect, viewportPointToSyncTexPoint } from '../lib/synctex';
   import type { BusyTexStage, SyncTexRect } from '../lib/types';
 
@@ -24,7 +25,9 @@
     hasSyncTex?: boolean;
     livePreview?: boolean;
     liveFollowCursor?: boolean;
+    isDraftPdf?: boolean;
     isTransientLiveError?: boolean;
+    liveErrorLabel?: string;
     pageMediaBoxes?: Array<[number, number, number, number] | null>;
     mediaBoxesIncomplete?: boolean;
     syncHighlight?: { page: number; rects: SyncTexRect[]; id: number; subtle?: boolean } | null;
@@ -47,7 +50,9 @@
     hasSyncTex = false,
     livePreview = false,
     liveFollowCursor = true,
+    isDraftPdf = false,
     isTransientLiveError = false,
+    liveErrorLabel = '⚠ Preview error',
     pageMediaBoxes = [],
     mediaBoxesIncomplete = false,
     syncHighlight = null,
@@ -94,6 +99,7 @@
   let failedBucketKey = '';
   let loadSeq = 0;
   let jumpSeq = 0;
+  let gentleFollowSeq = 0;
   let unmounted = false;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSyncTarget: {
@@ -101,6 +107,7 @@
     page: number;
     rects: ReadonlyArray<SyncTexRect>;
     gentle?: boolean;
+    gentleSeq?: number;
   } | null = null;
   let activeSyncAnchor: {
     pdfId: number;
@@ -108,8 +115,31 @@
     page: number;
     rects: ReadonlyArray<SyncTexRect>;
     gentle?: boolean;
+    gentleSeq?: number;
     expiresAt: number;
   } | null = null;
+  let reloadScrollAnchor: {
+    loadSeq: number;
+    page: number;
+    offsetRatio: number;
+    scrollLeft: number;
+    atOrigin?: boolean;
+    expiresAt: number;
+  } | null = null;
+
+  /**
+   * Cancel any in-flight or queued gentle cursor-follow scroll without disturbing explicit syncs.
+   */
+  export function cancelPendingFollow(): void {
+    gentleFollowSeq += 1;
+    if (pendingSyncTarget?.gentle) {
+      pendingSyncTarget = null;
+    }
+    if (activeSyncAnchor?.gentle) {
+      jumpSeq += 1;
+      activeSyncAnchor = null;
+    }
+  }
 
   let effectiveScale = $derived.by(() => {
     if (zoomMode === 'manual') {
@@ -294,6 +324,8 @@
               Date.now() < activeSyncAnchor.expiresAt &&
               activeSyncAnchor.pdfId === loadedPdfId &&
               activeSyncAnchor.jumpSeq === jumpSeq &&
+              (!activeSyncAnchor.gentle ||
+                (livePreview && liveFollowCursor && activeSyncAnchor.gentleSeq === gentleFollowSeq)) &&
               !isStale &&
               visible &&
               pageNum <= activeSyncAnchor.page
@@ -304,10 +336,32 @@
                   !unmounted &&
                   loadedPdfId === anchor.pdfId &&
                   jumpSeq === anchor.jumpSeq &&
+                  (!anchor.gentle ||
+                    (livePreview && liveFollowCursor && anchor.gentleSeq === gentleFollowSeq)) &&
                   !isStale &&
                   visible
                 ) {
                   scrollFrameRectIntoView(anchor.page, anchor.rects, 'auto', Boolean(anchor.gentle));
+                }
+              });
+            } else if (
+              reloadScrollAnchor &&
+              Date.now() < reloadScrollAnchor.expiresAt &&
+              reloadScrollAnchor.loadSeq === docVersion &&
+              !activeSyncAnchor &&
+              visible &&
+              pageNum <= reloadScrollAnchor.page
+            ) {
+              const anchor = reloadScrollAnchor;
+              void tick().then(() => {
+                if (
+                  !unmounted &&
+                  reloadScrollAnchor === anchor &&
+                  docVersion === anchor.loadSeq &&
+                  !activeSyncAnchor &&
+                  visible
+                ) {
+                  restoreScrollAnchor(anchor);
                 }
               });
             }
@@ -406,6 +460,61 @@
     return visiblePages.length > 0 ? visiblePages : [1];
   }
 
+  function captureViewportAnchor(
+    maxPage: number,
+  ): { page: number; offsetRatio: number; scrollLeft: number; atOrigin: boolean } | null {
+    const vp = viewportEl;
+    if (!vp || pageCount <= 0 || maxPage <= 0) return null;
+    if (vp.scrollTop <= 1 && vp.scrollLeft <= 1) {
+      return { page: 1, offsetRatio: 0, scrollLeft: 0, atOrigin: true };
+    }
+    const vpRect = vp.getBoundingClientRect();
+    const limit = Math.min(pageCount, maxPage);
+    for (let p = 1; p <= limit; p++) {
+      const frame = frameEls[p];
+      if (!frame) continue;
+      const r = frame.getBoundingClientRect();
+      if (r.bottom > vpRect.top) {
+        const height = r.height > 0 ? r.height : 1;
+        const offsetPx = Math.max(0, Math.min(height, vpRect.top - r.top));
+        return {
+          page: p,
+          offsetRatio: offsetPx / height,
+          scrollLeft: vp.scrollLeft,
+          atOrigin: false,
+        };
+      }
+    }
+    return null;
+  }
+
+  function restoreScrollAnchor(anchor: {
+    page: number;
+    offsetRatio: number;
+    scrollLeft: number;
+    atOrigin?: boolean;
+  }): void {
+    const vp = viewportEl;
+    if (!vp) return;
+    if (anchor.atOrigin) {
+      if (vp.scrollTop !== 0 || vp.scrollLeft !== 0) {
+        vp.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      }
+      return;
+    }
+    const frame = frameEls[anchor.page];
+    if (!frame) return;
+    const vpRect = vp.getBoundingClientRect();
+    const frameRect = frame.getBoundingClientRect();
+    const targetTop =
+      vp.scrollTop + (frameRect.top - vpRect.top) + frameRect.height * anchor.offsetRatio;
+    vp.scrollTo({
+      top: Math.max(0, targetTop),
+      left: Math.max(0, anchor.scrollLeft),
+      behavior: 'auto',
+    });
+  }
+
   // Load new PDF bytes (or clear document when pdfData becomes null)
   $effect(() => {
     const bytes = pdfData;
@@ -421,6 +530,7 @@
       loadedPdfId = 0;
       jumpSeq += 1;
       activeSyncAnchor = null;
+      reloadScrollAnchor = null;
       onpdfLoaded?.(0);
 
       if (!bytes || bytes.byteLength === 0) {
@@ -460,12 +570,33 @@
             return;
           }
 
+          const preservedVisible = computeCurrentlyVisiblePages(loadedDoc.numPages);
+          const anchor = captureViewportAnchor(loadedDoc.numPages);
+          const prevSizes = pageBaseSizes;
+          const prevViewports = pageBaseViewports;
+
           const firstViewport = await getPdfPageViewport(loadedDoc, 1);
           if (unmounted || myLoadSeq !== loadSeq) {
             return;
           }
 
-          const preservedVisible = computeCurrentlyVisiblePages(loadedDoc.numPages);
+          const preMeasured = new Map<number, PageViewport>();
+          preMeasured.set(1, firstViewport);
+          for (const p of preservedVisible) {
+            if (p === 1 || p < 1 || p > loadedDoc.numPages) continue;
+            try {
+              const vp = await getPdfPageViewport(loadedDoc, p);
+              if (unmounted || myLoadSeq !== loadSeq) {
+                return;
+              }
+              if (vp.width > 0 && vp.height > 0) {
+                preMeasured.set(p, vp);
+              }
+            } catch {
+              // Fall back to preserved or default viewport when pre-measurement fails
+            }
+          }
+
           disconnectPageObserver();
           cancelAllInFlightRenders();
           nearPages.clear();
@@ -475,7 +606,9 @@
           renderedScaleByPage.clear();
           failedPages.clear();
           measuredViewportPages.clear();
-          measuredViewportPages.add(1);
+          for (const p of preMeasured.keys()) {
+            measuredViewportPages.add(p);
+          }
           renderedPageScales = {};
           failedBucketKey = '';
           hasFailedPages = false;
@@ -489,11 +622,24 @@
           basePageWidth = w;
           basePageHeight = h;
           pageCount = loadedDoc.numPages;
-          pageBaseSizes = Array.from({ length: loadedDoc.numPages }, () => ({
-            width: w,
-            height: h,
-          }));
-          pageBaseViewports = Array.from({ length: loadedDoc.numPages }, () => firstViewport);
+
+          const nextSizes: Array<{ width: number; height: number }> = [];
+          const nextViewports: Array<PageViewport | undefined> = [];
+          for (let p = 1; p <= loadedDoc.numPages; p++) {
+            const measuredVp = preMeasured.get(p);
+            if (measuredVp && measuredVp.width > 0 && measuredVp.height > 0) {
+              nextSizes.push({ width: measuredVp.width, height: measuredVp.height });
+              nextViewports.push(measuredVp);
+            } else if (p - 1 < prevSizes.length) {
+              nextSizes.push({ ...prevSizes[p - 1] });
+              nextViewports.push(prevViewports[p - 1] ?? firstViewport);
+            } else {
+              nextSizes.push({ width: w, height: h });
+              nextViewports.push(firstViewport);
+            }
+          }
+          pageBaseSizes = nextSizes;
+          pageBaseViewports = nextViewports;
           pdfRenderError = null;
           docVersion = myLoadSeq;
           loadedPdfId = targetPdfId;
@@ -502,9 +648,32 @@
           if (pendingSyncTarget && pendingSyncTarget.pdfId === targetPdfId) {
             const queued = pendingSyncTarget;
             pendingSyncTarget = null;
-            void scrollToSyncTarget(queued.page, queued.rects, queued.pdfId, {
-              gentle: queued.gentle,
-            });
+            if (
+              !queued.gentle ||
+              (livePreview && liveFollowCursor && queued.gentleSeq === gentleFollowSeq)
+            ) {
+              void scrollToSyncTarget(queued.page, queued.rects, queued.pdfId, {
+                gentle: queued.gentle,
+              });
+            }
+          } else if (anchor && !activeSyncAnchor && visible) {
+            const storedAnchor = {
+              loadSeq: myLoadSeq,
+              ...anchor,
+              expiresAt: Date.now() + 2500,
+            };
+            reloadScrollAnchor = storedAnchor;
+            await tick();
+            if (
+              !unmounted &&
+              myLoadSeq === loadSeq &&
+              docVersion === myLoadSeq &&
+              reloadScrollAnchor === storedAnchor &&
+              !activeSyncAnchor &&
+              visible
+            ) {
+              restoreScrollAnchor(storedAnchor);
+            }
           }
 
           await destroyDoc(oldDoc);
@@ -515,6 +684,7 @@
           if (!unmounted && myLoadSeq === loadSeq) {
             loadedPdfId = 0;
             pendingSyncTarget = null;
+            reloadScrollAnchor = null;
             pdfRenderError = err instanceof Error ? err.message : String(err);
             onpdfLoaded?.(0);
           }
@@ -536,6 +706,12 @@
       jumpSeq += 1;
       activeSyncAnchor = null;
       pendingSyncTarget = null;
+    }
+  });
+
+  $effect(() => {
+    if (!livePreview || !liveFollowCursor) {
+      cancelPendingFollow();
     }
   });
 
@@ -589,8 +765,29 @@
       }, 80);
     });
 
+    const onViewportInteract = () => {
+      reloadScrollAnchor = null;
+    };
+
+    const onViewportKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === ' '
+      ) {
+        reloadScrollAnchor = null;
+      }
+    };
+
     if (viewportEl) {
       resizeObserver.observe(viewportEl);
+      viewportEl.addEventListener('wheel', onViewportInteract, { passive: true });
+      viewportEl.addEventListener('pointerdown', onViewportInteract);
+      viewportEl.addEventListener('keydown', onViewportKeyDown);
     }
 
     return () => {
@@ -598,6 +795,9 @@
       if (resizeTimer !== undefined) {
         clearTimeout(resizeTimer);
       }
+      viewportEl?.removeEventListener('wheel', onViewportInteract);
+      viewportEl?.removeEventListener('pointerdown', onViewportInteract);
+      viewportEl?.removeEventListener('keydown', onViewportKeyDown);
       resizeObserver.disconnect();
       disconnectPageObserver();
       cancelAllInFlightRenders();
@@ -801,25 +1001,34 @@
     const frameRect = frame.getBoundingClientRect();
     const targetBox = rects.length > 0 ? transformRectForPage(rects[0], page) : null;
 
-    if (gentle && vpRect.height > 0 && vpRect.width > 0) {
-      const topInVp =
+    if (gentle && vp.clientHeight > 0 && vp.clientWidth > 0) {
+      const boxTopInVp =
         frameRect.top - vpRect.top + (targetBox ? targetBox.top : frameRect.height * 0.35);
-      const heightInVp = targetBox ? Math.max(8, targetBox.height) : 14;
-      const padY = Math.min(80, vpRect.height * 0.14);
-      const inVertBand = topInVp >= padY && topInVp + heightInVp <= vpRect.height - padY;
+      const boxHeight = targetBox ? Math.max(8, targetBox.height) : 14;
+      const boxLeftInVp =
+        frameRect.left - vpRect.left + (targetBox ? targetBox.left : frameRect.width * 0.5);
+      const boxWidth = targetBox ? Math.max(8, targetBox.width) : 8;
 
-      let inHorizBand = true;
-      if (vp.scrollWidth > vp.clientWidth + 2) {
-        const leftInVp =
-          frameRect.left - vpRect.left + (targetBox ? targetBox.left : frameRect.width * 0.5);
-        const widthInVp = targetBox ? Math.max(8, targetBox.width) : 0;
-        const padX = Math.min(60, vpRect.width * 0.1);
-        inHorizBand = leftInVp >= padX && leftInVp + widthInVp <= vpRect.width - padX;
-      }
+      const gentleTarget = computeGentleScrollTarget({
+        scrollTop: vp.scrollTop,
+        scrollLeft: vp.scrollLeft,
+        clientHeight: vp.clientHeight,
+        clientWidth: vp.clientWidth,
+        scrollWidth: vp.scrollWidth,
+        boxTopInVp,
+        boxHeight,
+        boxLeftInVp,
+        boxWidth,
+      });
 
-      if (inVertBand && inHorizBand) {
-        return;
+      if (gentleTarget.changed) {
+        vp.scrollTo({
+          top: gentleTarget.top,
+          left: gentleTarget.left,
+          behavior,
+        });
       }
+      return;
     }
 
     const targetCenterYInFrame = targetBox
@@ -858,8 +1067,14 @@
       return;
     }
     const gentle = Boolean(scrollOpts?.gentle);
+    if (gentle && (!livePreview || !liveFollowCursor)) {
+      return;
+    }
+    const myGentleSeq = ++gentleFollowSeq;
+    reloadScrollAnchor = null;
+
     if (targetPdfId !== undefined && loadedPdfId !== targetPdfId) {
-      pendingSyncTarget = { pdfId: targetPdfId, page, rects, gentle };
+      pendingSyncTarget = { pdfId: targetPdfId, page, rects, gentle, gentleSeq: myGentleSeq };
       return;
     }
 
@@ -870,6 +1085,8 @@
     }
 
     const myJumpSeq = ++jumpSeq;
+    const isFollowStillValid = () =>
+      !gentle || (livePreview && liveFollowCursor && myGentleSeq === gentleFollowSeq);
 
     for (let p = Math.max(1, page - 1); p <= Math.min(pageCount, page + 1); p++) {
       nearPages.add(p);
@@ -892,6 +1109,7 @@
           currentDoc !== doc ||
           loadedPdfId !== activeLoadedPdfId ||
           myJumpSeq !== jumpSeq ||
+          !isFollowStillValid() ||
           isStale ||
           !visible
         ) {
@@ -926,6 +1144,7 @@
         currentDoc !== doc ||
         loadedPdfId !== activeLoadedPdfId ||
         myJumpSeq !== jumpSeq ||
+        !isFollowStillValid() ||
         isStale ||
         !visible
       ) {
@@ -939,6 +1158,7 @@
       page,
       rects,
       gentle,
+      gentleSeq: gentle ? myGentleSeq : undefined,
       expiresAt: Date.now() + 2500,
     };
     scrollFrameRectIntoView(page, rects, 'smooth', gentle);
@@ -997,12 +1217,28 @@
           type="button"
           class="pill err live-err-pill"
           data-testid="pdf-live-error-pill"
-          title={`Live compile error (showing last valid PDF): ${compileError}`}
+          title={isDraftPdf
+            ? `Showing single-pass draft PDF (final build failed): ${compileError}`
+            : `Live compile error (showing last valid PDF): ${compileError}`}
           onclick={onopenDiagnostics}
         >
-          ⚠ Syntax error
+          {liveErrorLabel}
         </button>
+        {#if onretryCompile && !isCompiling}
+          <button
+            type="button"
+            class="ctrl-btn compact"
+            data-testid="pdf-live-retry-btn"
+            title="Retry full PDF compilation"
+            onclick={onretryCompile}
+          >
+            Retry
+          </button>
+        {/if}
       {/if}
+      <span class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="pdf-live-error-status">
+        {isTransientLiveError && compileError && pageCount > 0 ? `${liveErrorLabel}: ${compileError}` : ''}
+      </span>
 
       {#if isStale && pageCount > 0}
         <span
@@ -1076,13 +1312,20 @@
   {#if !isTransientLiveError && compileError && pageCount > 0}
     <div class="non-destructive-error" role="alert" data-testid="pdf-compile-error-banner">
       <div class="err-summary">
-        <strong>Compile failed</strong> (showing previous PDF): {compileError}
+        <strong>Compile failed</strong> ({isDraftPdf ? 'showing previous draft PDF' : 'showing previous PDF'}): {compileError}
       </div>
-      {#if onopenDiagnostics}
-        <button type="button" class="ctrl-btn compact" onclick={onopenDiagnostics}>
-          View Diagnostics
-        </button>
-      {/if}
+      <div class="status-actions">
+        {#if onretryCompile && !isCompiling}
+          <button type="button" class="ctrl-btn compact" onclick={onretryCompile}>
+            Retry
+          </button>
+        {/if}
+        {#if onopenDiagnostics}
+          <button type="button" class="ctrl-btn compact" onclick={onopenDiagnostics}>
+            View Diagnostics
+          </button>
+        {/if}
+      </div>
     </div>
   {/if}
 
@@ -1259,6 +1502,18 @@
     font-weight: 600;
   }
 
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .live-err-pill:hover {
     filter: brightness(0.95);
   }
@@ -1291,6 +1546,11 @@
     border-bottom: 1px solid var(--rule);
     color: var(--slower);
     font-size: 12.5px;
+    flex-shrink: 0;
+  }
+
+  .non-destructive-error .status-actions {
+    margin-top: 0;
     flex-shrink: 0;
   }
 

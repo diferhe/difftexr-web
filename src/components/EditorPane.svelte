@@ -449,13 +449,15 @@
   function activateTextFileInView(filePath: string, expectedText: string): void {
     if (!view) return;
 
-    if (editorLoadedPath && editorLoadedPath !== filePath) {
+    const switchedFile = editorLoadedPath !== filePath;
+    if (editorLoadedPath && switchedFile) {
       const stillValidPrev = project.files.some(
         (f) => f.path === editorLoadedPath && f.kind === 'text',
       );
       if (stillValidPrev) {
         fileStates.set(editorLoadedPath, view.state);
       }
+      lastReportedCursorKey = '';
     }
 
     // Update editorLoadedPath before setState/dispatch so updateListener never writes B's state under A's path
