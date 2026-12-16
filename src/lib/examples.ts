@@ -2,7 +2,7 @@ import {
   SETUP_UNCHANGED_PNG,
   SPECTRUM_NEW_PNG,
   SPECTRUM_OLD_PNG,
-} from './demo-images';
+} from './demo-images.ts';
 import type { DemoPreset, ProjectFile, ProjectTree } from './types';
 
 function textFile(path: string, text: string): ProjectFile {
@@ -34,14 +34,6 @@ const SHARED_REFS_BIB_OLD = String.raw`@book{knuth1984,
   publisher = {Addison-Wesley},
   year      = {1994}
 }
-
-@book{mittelbach2023,
-  author    = {Frank Mittelbach and Ulrike Fischer},
-  title     = {The {\LaTeX} Companion},
-  edition   = {3rd},
-  publisher = {Addison-Wesley},
-  year      = {2023}
-}
 `;
 
 const SHARED_REFS_BIB_NEW = String.raw`@book{knuth1984,
@@ -49,14 +41,6 @@ const SHARED_REFS_BIB_NEW = String.raw`@book{knuth1984,
   title     = {The {\TeX}book},
   publisher = {Addison-Wesley},
   year      = {1984}
-}
-
-@book{lamport1994,
-  author    = {Leslie Lamport},
-  title     = {{\LaTeX}: A Document Preparation System},
-  edition   = {2nd},
-  publisher = {Addison-Wesley},
-  year      = {1994}
 }
 
 @book{mittelbach2023,

@@ -1,0 +1,1065 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { gzipSync, zipSync } from 'fflate';
+import {
+  MAX_ARCHIVE_FILES,
+  MAX_COMPRESSED_BYTES,
+  MAX_EXPANDED_BYTES,
+  PROJECT_LIMITS,
+  createProjectFileFromBytes,
+  normalizeProjectPath,
+  parsePaxHeaders,
+  parseTar,
+  unpackArchiveBytes,
+  validateProjectLimits,
+} from '../src/lib/archive.ts';
+import {
+  extractCitedKeys,
+  filterAdditionalBibFiles,
+  parseBibEntries,
+  resolveActiveBibPathsForTree,
+  supplementBibFiles,
+} from '../src/lib/bib-merge.ts';
+import {
+  collectReachableTexSources,
+  detectBibBackend,
+  formatBiberBasenameCollisionError,
+  parseTeXDiagnostics,
+  stripTexComments,
+} from '../src/lib/busytex.ts';
+import { DEMO_PRESETS } from '../src/lib/examples.ts';
+
+const encoder = new TextEncoder();
+
+function writeAscii(buf, offset, str, maxLen) {
+  const bytes = encoder.encode(str);
+  const len = Math.min(bytes.length, maxLen);
+  buf.set(bytes.subarray(0, len), offset);
+}
+
+function finalizeTarHeader(header, { signedChecksum = false } = {}) {
+  header.fill(0x20, 148, 156);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) {
+    const b = header[i];
+    sum += signedChecksum && b >= 128 ? b - 256 : b;
+  }
+  const oct = sum.toString(8).padStart(6, '0') + '\0 ';
+  writeAscii(header, 148, oct, 8);
+  return header;
+}
+
+function makeTarHeader({
+  name = '',
+  sizeOctal,
+  size = 0,
+  typeFlag = '0',
+  magic = 'ustar\0',
+  version = '00',
+  prefix = '',
+  rawPrefixBytes = null,
+  rawSizeBytes = null,
+  signedChecksum = false,
+  corruptChecksum = false,
+}) {
+  const header = new Uint8Array(512);
+  writeAscii(header, 0, name, 100);
+  writeAscii(header, 100, '0000644\0', 8);
+  writeAscii(header, 108, '0000000\0', 8);
+  writeAscii(header, 116, '0000000\0', 8);
+  if (rawSizeBytes) {
+    header.set(rawSizeBytes, 124);
+  } else {
+    const sizeStr = sizeOctal ?? size.toString(8).padStart(11, '0') + '\0';
+    writeAscii(header, 124, sizeStr, 12);
+  }
+  writeAscii(header, 136, '00000000000\0', 12);
+  header[156] = typeFlag.charCodeAt(0);
+  writeAscii(header, 257, magic, 6);
+  writeAscii(header, 263, version, 2);
+  if (rawPrefixBytes) {
+    header.set(rawPrefixBytes, 345);
+  } else if (prefix) {
+    writeAscii(header, 345, prefix, 155);
+  }
+
+  finalizeTarHeader(header, { signedChecksum });
+  if (corruptChecksum) {
+    header[150] = header[150] === 0x30 ? 0x31 : 0x30;
+  }
+  return header;
+}
+
+function makePaxRecord(key, value) {
+  const body = encoder.encode(` ${key}=${value}\n`);
+  let len = body.length + 1;
+  while (true) {
+    const prefix = encoder.encode(String(len));
+    const total = prefix.length + body.length;
+    if (total === len) {
+      const out = new Uint8Array(total);
+      out.set(prefix, 0);
+      out.set(body, prefix.length);
+      return out;
+    }
+    len = total;
+  }
+}
+
+function concatBytes(chunks) {
+  const total = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+function padBlock(bytes) {
+  const rem = bytes.byteLength % 512;
+  if (rem === 0) return bytes;
+  const padded = new Uint8Array(bytes.byteLength + (512 - rem));
+  padded.set(bytes, 0);
+  return padded;
+}
+
+function makeTarArchive(blocks, { trailingZeros = 1024 } = {}) {
+  const parts = [...blocks];
+  if (trailingZeros > 0) {
+    parts.push(new Uint8Array(trailingZeros));
+  }
+  return concatBytes(parts);
+}
+
+test('H1: TAR rejects invalid checksums and accepts valid unsigned & signed checksums', () => {
+  const body = encoder.encode('\\documentclass{article}\\begin{document}ok\\end{document}\n');
+
+  // Bad checksum -> rejected
+  const badHeader = makeTarHeader({ name: 'main.tex', size: body.length, corruptChecksum: true });
+  const badTar = makeTarArchive([badHeader, padBlock(body)]);
+  assert.throws(() => parseTar(badTar), /checksum/i);
+
+  // Valid signed checksum with high bytes in filename -> accepted
+  const signedHeader = makeTarHeader({
+    name: 'résumé.tex',
+    size: body.length,
+    signedChecksum: true,
+  });
+  const signedTar = makeTarArchive([signedHeader, padBlock(body)]);
+  const entries = parseTar(signedTar);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].path, 'résumé.tex');
+});
+
+test('H1/M2: TAR rejects negative sizes, non-octal sizes, and partial trailing blocks', () => {
+  // Negative ASCII octal size (-512 = -1000 octal) with valid checksum -> must throw immediately
+  const negAsciiHeader = makeTarHeader({ name: 'main.tex', sizeOctal: '-0000001000\0' });
+  const negAsciiTar = makeTarArchive([negAsciiHeader]);
+  assert.throws(() => parseTar(negAsciiTar), /octal|negative|invalid/i);
+
+  // Negative GNU base-256 size (0xff...) with valid checksum -> must throw immediately
+  const negBase256 = new Uint8Array(12).fill(0xff);
+  const negBinHeader = makeTarHeader({ name: 'main.tex', rawSizeBytes: negBase256 });
+  const negBinTar = makeTarArchive([negBinHeader]);
+  assert.throws(() => parseTar(negBinTar), /negative/i);
+
+  // Invalid octal digits ('8' / '9') -> must NOT silently become 0
+  const badOctalHeader = makeTarHeader({ name: 'main.tex', sizeOctal: '00000000089\0' });
+  const badOctalTar = makeTarArchive([badOctalHeader]);
+  assert.throws(() => parseTar(badOctalTar), /octal/i);
+
+  // Partial trailing non-zero block (< 512 bytes) -> must throw
+  const body = encoder.encode('hello');
+  const okHeader = makeTarHeader({ name: 'main.tex', size: body.length });
+  const partialTail = new Uint8Array(100);
+  partialTail[0] = 0x41;
+  const truncatedTar = concatBytes([okHeader, padBlock(body), partialTail]);
+  assert.throws(() => parseTar(truncatedTar), /partial trailing/i);
+});
+
+test('M1/M2: TAR PAX parses Unicode filenames with trailing mtime, PAX size override, global PAX, and GNU vs POSIX prefix', () => {
+  const texBody = encoder.encode(
+    '\\documentclass{article}\\begin{document}Bonjour\\end{document}\n',
+  );
+  const paxPayload = concatBytes([
+    makePaxRecord('path', 'résumé.tex'),
+    makePaxRecord('mtime', '1700000000.123456'),
+    makePaxRecord('size', String(texBody.length)),
+  ]);
+
+  const parsedPax = parsePaxHeaders(paxPayload);
+  assert.equal(parsedPax.path, 'résumé.tex');
+  assert.equal(parsedPax.mtime, '1700000000.123456');
+  assert.equal(parsedPax.size, String(texBody.length));
+
+  // Build PAX .tar.gz where the regular header size is 0 (overridden by PAX size)
+  const paxHeader = makeTarHeader({ name: 'PaxHeader/resume', size: paxPayload.length, typeFlag: 'x' });
+  const fileHeader = makeTarHeader({ name: 'fallback.tex', size: 0, typeFlag: '0' });
+  const tarBytes = makeTarArchive([paxHeader, padBlock(paxPayload), fileHeader, padBlock(texBody)]);
+  const tgzBytes = gzipSync(tarBytes);
+
+  const report = unpackArchiveBytes(tgzBytes, 'unicode-pax.tar.gz');
+  assert.equal(report.tree.mainFile, 'résumé.tex');
+  assert.equal(report.tree.files.length, 1);
+  assert.equal(report.tree.files[0].path, 'résumé.tex');
+  assert.match(report.tree.files[0].text ?? '', /Bonjour/);
+
+  // GNU tar header ("ustar ") must NOT treat offset 345 as POSIX prefix
+  const gnuHeader = makeTarHeader({
+    name: 'main.tex',
+    size: texBody.length,
+    magic: 'ustar ',
+    version: ' \0',
+    prefix: 'garbage-atime',
+  });
+  const gnuEntries = parseTar(makeTarArchive([gnuHeader, padBlock(texBody)]));
+  assert.equal(gnuEntries[0].path, 'main.tex');
+
+  // POSIX ustar header ("ustar\0") MUST combine prefix + name
+  const ustarHeader = makeTarHeader({
+    name: 'main.tex',
+    size: texBody.length,
+    magic: 'ustar\0',
+    version: '00',
+    prefix: 'paper',
+  });
+  const ustarEntries = parseTar(makeTarArchive([ustarHeader, padBlock(texBody)]));
+  assert.equal(ustarEntries[0].path, 'paper/main.tex');
+
+  // Global PAX header ('g') path is reachable when no per-entry 'x' overrides it
+  const gPaxPayload = makePaxRecord('path', 'global-doc.tex');
+  const gPaxHeader = makeTarHeader({ name: 'pax_global_header', size: gPaxPayload.length, typeFlag: 'g' });
+  const gFileHeader = makeTarHeader({ name: 'ignored.tex', size: texBody.length, typeFlag: '0' });
+  const gEntries = parseTar(makeTarArchive([gPaxHeader, padBlock(gPaxPayload), gFileHeader, padBlock(texBody)]));
+  assert.equal(gEntries[0].path, 'global-doc.tex');
+});
+
+test('M3: Canonical path validation rejects absolute paths, drive prefixes, control chars, duplicates, and file/dir collisions', () => {
+  assert.equal(normalizeProjectPath('./sections/intro.tex'), 'sections/intro.tex');
+  assert.throws(() => normalizeProjectPath('/main.tex'), /Absolute path/i);
+  assert.throws(() => normalizeProjectPath('\\main.tex'), /Absolute path/i);
+  assert.throws(() => normalizeProjectPath('C:\\paper\\main.tex'), /Drive-qualified/i);
+  assert.throws(() => normalizeProjectPath('C:/paper/main.tex'), /Drive-qualified/i);
+  assert.throws(() => normalizeProjectPath('../escape.tex'), /parent traversal/i);
+  assert.throws(() => normalizeProjectPath('bad\nname.tex'), /control characters/i);
+  assert.throws(() => normalizeProjectPath('bad\x00name.tex'), /control characters/i);
+
+  // ZIP containing main.tex and /main.tex -> throws instead of silently overwriting
+  const absZip = zipSync({
+    'main.tex': encoder.encode('\\begin{document}a\\end{document}'),
+    '/main.tex': encoder.encode('\\begin{document}b\\end{document}'),
+  });
+  assert.throws(() => unpackArchiveBytes(absZip, 'abs.zip'), /Absolute path/i);
+
+  // ZIP containing main.tex and ./main.tex -> throws duplicate path error
+  const dupZip = zipSync({
+    'main.tex': encoder.encode('\\begin{document}a\\end{document}'),
+    './main.tex': encoder.encode('\\begin{document}b\\end{document}'),
+  });
+  assert.throws(() => unpackArchiveBytes(dupZip, 'dup.zip'), /Duplicate file path/i);
+
+  // ZIP containing file/dir prefix collision (foo vs foo/bar.tex)
+  const collideZip = zipSync({
+    'main.tex': encoder.encode('\\begin{document}ok\\end{document}'),
+    foo: encoder.encode('conflict'),
+    'foo/bar.tex': encoder.encode('sub'),
+  });
+  assert.throws(() => unpackArchiveBytes(collideZip, 'collide.zip'), /Conflicting file and directory/i);
+
+  // Ignored junk reported in skippedFiles
+  const junkZip = zipSync({
+    'main.tex': encoder.encode('\\begin{document}ok\\end{document}'),
+    '__MACOSX/._main.tex': encoder.encode('junk'),
+    'main.aux': encoder.encode('aux'),
+  });
+  const junkReport = unpackArchiveBytes(junkZip, 'junk.zip');
+  assert.equal(junkReport.tree.files.length, 1);
+  assert.deepEqual(junkReport.skippedFiles.sort(), ['__MACOSX/._main.tex', 'main.aux']);
+});
+
+test('M4: Strict UTF-8 & NUL byte validation rejects invalid .tex/.bib files', () => {
+  // Invalid UTF-8 (Latin-1 é = 0xe9) in .tex -> throws naming the file
+  const latin1Tex = new Uint8Array([0x72, 0xe9, 0x73, 0x75, 0x6d, 0xe9]);
+  assert.throws(
+    () => createProjectFileFromBytes('main.tex', latin1Tex),
+    /main\.tex.*not valid UTF-8/i,
+  );
+
+  // Embedded NUL byte in .bib -> throws naming the file
+  const nulBib = new Uint8Array([0x40, 0x62, 0x6f, 0x6f, 0x6b, 0x00, 0x7b, 0x7d]);
+  assert.throws(
+    () => createProjectFileFromBytes('refs.bib', nulBib),
+    /refs\.bib.*NUL/i,
+  );
+
+  // Binary PNG with NUL bytes -> accepted as binary
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+  const pngFile = createProjectFileFromBytes('fig.png', pngBytes);
+  assert.equal(pngFile.kind, 'binary');
+});
+
+test('M5: Preserves .bbl, sections/diff.tex, root diff.tex, and figures/diff.pdf', () => {
+  const zip = zipSync({
+    'main.tex': encoder.encode('\\documentclass{article}\\begin{document}\\input{sections/diff}\\end{document}'),
+    'main.bbl': encoder.encode('\\begin{thebibliography}{1}\\bibitem{k}Ref\\end{thebibliography}'),
+    'sections/diff.tex': encoder.encode('Included section named diff.'),
+    'diff.tex': encoder.encode('Existing root diff.tex'),
+    'figures/diff.pdf': new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]),
+  });
+
+  const report = unpackArchiveBytes(zip, 'preserve.zip');
+  const paths = report.tree.files.map((f) => f.path).sort();
+  assert.deepEqual(paths, ['diff.tex', 'figures/diff.pdf', 'main.bbl', 'main.tex', 'sections/diff.tex']);
+  const bbl = report.tree.files.find((f) => f.path === 'main.bbl');
+  assert.equal(bbl?.kind, 'text');
+  assert.equal(report.skippedFiles.length, 0);
+});
+
+test('H2: Archive resource budgets enforce file count and compressed/expanded limits', () => {
+  // Exceed MAX_ARCHIVE_FILES
+  const manyFiles = {};
+  for (let i = 0; i <= MAX_ARCHIVE_FILES; i++) {
+    manyFiles[`f${i}.tex`] = encoder.encode('x');
+  }
+  const bigCountZip = zipSync(manyFiles);
+  assert.throws(() => unpackArchiveBytes(bigCountZip, 'many.zip'), /maximum file count/i);
+
+  // Exceed MAX_COMPRESSED_BYTES
+  const oversizedRaw = new Uint8Array(MAX_COMPRESSED_BYTES + 1);
+  assert.throws(() => unpackArchiveBytes(oversizedRaw, 'huge.tar'), /maximum compressed size/i);
+
+  // Streaming gunzip bomb exceeding MAX_EXPANDED_BYTES (102 MiB of zeros compresses to ~100 KiB!)
+  const bombPlain = new Uint8Array(MAX_EXPANDED_BYTES + 2 * 1024 * 1024);
+  const bombGz = gzipSync(bombPlain, { level: 1 });
+  assert.ok(bombGz.byteLength < 1024 * 1024, 'compressed bomb should be tiny');
+  assert.throws(() => unpackArchiveBytes(bombGz, 'bomb.tar.gz'), /maximum expanded size/i);
+});
+
+test('M6: supplementBibFiles merges removed keys ephemerally while keeping new entries authoritative', () => {
+  const oldBib = `
+@comment{ignored comment with {nested} braces}
+@preamble{"ignored preamble"}
+@string{AW = "Addison-Wesley"}
+
+@book{knuth1984,
+  author = {Donald E. Knuth},
+  title = {The {\\TeX}book (Old Edition)},
+  publisher = AW,
+  year = {1984}
+}
+
+@book(lamport1994,
+  author = "Leslie Lamport",
+  title = {{\\LaTeX}: A Document Preparation System},
+  year = {1994}
+)
+`;
+  const newBib = `
+@book{KNUTH1984,
+  author = {Donald E. Knuth},
+  title = {The {\\TeX}book (New Edition)},
+  year = {1984}
+}
+
+@book{mittelbach2023,
+  author = {Frank Mittelbach},
+  title = {The {\\LaTeX} Companion},
+  year = {2023}
+}
+`;
+
+  const parsedOld = parseBibEntries(oldBib);
+  assert.deepEqual(
+    parsedOld.map((e) => e.key),
+    ['knuth1984', 'lamport1994'],
+  );
+
+  const oldProject = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'refs.bib', kind: 'text', text: oldBib },
+    ],
+  };
+  const newProject = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'refs.bib', kind: 'text', text: newBib },
+    ],
+  };
+
+  const overrides = supplementBibFiles(oldProject, newProject);
+  assert.equal(overrides.length, 1);
+  assert.equal(overrides[0].path, 'refs.bib');
+  assert.match(overrides[0].content, /lamport1994/);
+  assert.match(overrides[0].content, /New Edition/);
+  assert.doesNotMatch(overrides[0].content, /Old Edition/);
+  // Must not mutate newProject
+  assert.equal(newProject.files[1].text, newBib);
+
+  // Built-in citations-refs preset genuinely removes lamport1994 in newProject
+  const citPreset = DEMO_PRESETS.find((p) => p.id === 'citations-refs');
+  assert.ok(citPreset);
+  const oldPresetBib = citPreset.oldProject.files.find((f) => f.path === 'refs.bib')?.text ?? '';
+  const newPresetBib = citPreset.newProject.files.find((f) => f.path === 'refs.bib')?.text ?? '';
+  assert.match(oldPresetBib, /lamport1994/);
+  assert.doesNotMatch(newPresetBib, /lamport1994/);
+  const presetOverrides = supplementBibFiles(citPreset.oldProject, citPreset.newProject);
+  assert.equal(presetOverrides.length, 1);
+  assert.match(presetOverrides[0].content, /lamport1994/);
+});
+
+test('M7/M13: detectBibBackend strips comments & checks active citations; parseTeXDiagnostics resolves spaces and mainDir', () => {
+  assert.equal(stripTexComments('100\\% real % comment\n% full comment\nok'), '100\\% real \n\nok');
+
+  // Commented-out \bibliography -> neither bibtex nor biber
+  assert.deepEqual(
+    detectBibBackend('% \\bibliography{refs}\n\\cite{a}', 'auto'),
+    { bibtex: false, biber: false },
+  );
+
+  // Active \bibliography but zero citations (e.g. citation-markup off) -> neither
+  assert.deepEqual(
+    detectBibBackend('\\bibliography{refs}\nNo citations here.', 'auto'),
+    { bibtex: false, biber: false },
+  );
+
+  // Active \bibliography + \citet -> bibtex8
+  assert.deepEqual(
+    detectBibBackend('\\citet{knuth1984}\n\\bibliography{refs}', 'auto'),
+    { bibtex: true, biber: false },
+  );
+
+  // BibLaTeX default -> biber
+  assert.deepEqual(
+    detectBibBackend('\\usepackage{biblatex}\n\\printbibliography', 'auto'),
+    { bibtex: true, biber: true },
+  );
+
+  // BibLaTeX explicit bibtex8 -> bibtex8
+  assert.deepEqual(
+    detectBibBackend('\\usepackage[style=authoryear,backend=bibtex8]{biblatex}\n\\printbibliography', 'auto'),
+    { bibtex: true, biber: false },
+  );
+
+  // Explicit overrides
+  assert.deepEqual(detectBibBackend('\\bibliography{refs}\\cite{a}', 'none'), { bibtex: false, biber: false });
+  assert.deepEqual(detectBibBackend('plain text', 'biber'), { bibtex: true, biber: true });
+
+  // Diagnostics with spaces and mainDir (prefers mainDir over root; keeps unknown files null)
+  const log = `("./my chapter.tex"\n! Undefined control sequence.\nl.14 \\foo\n)\n"/work/paper/sub dir/sec.tex":22: Missing $ inserted.\n"/texlive/texmf-dist/tex/latex/pkg/foo.sty":9: Package error.\n"./ghost.tex":7: Unknown file error.`;
+  const diags = parseTeXDiagnostics(log, {
+    mainDir: 'paper',
+    knownFiles: new Set(['my chapter.tex', 'paper/my chapter.tex', 'paper/sub dir/sec.tex']),
+  });
+  assert.equal(diags.length, 4);
+  assert.equal(diags[0].file, 'paper/my chapter.tex');
+  assert.equal(diags[0].line, 14);
+  assert.equal(diags[1].file, 'paper/sub dir/sec.tex');
+  assert.equal(diags[1].line, 22);
+  assert.equal(diags[2].file, null);
+  assert.equal(diags[3].file, null);
+});
+
+test('Round 2 H2/M3: PROJECT_LIMITS and validateProjectLimits enforce 50 MiB, 500 files, 512 path len, and 32 depth', () => {
+  assert.equal(PROJECT_LIMITS.MAX_PROJECT_BYTES, 50 * 1024 * 1024);
+  assert.equal(PROJECT_LIMITS.MAX_PROJECT_FILES, 500);
+  assert.equal(PROJECT_LIMITS.MAX_PATH_LEN, 512);
+  assert.equal(PROJECT_LIMITS.MAX_PATH_DEPTH, 32);
+
+  // Path depth > 32 rejected
+  const deepPath = Array.from({ length: 33 }, (_, i) => `d${i}`).join('/') + '/main.tex';
+  assert.throws(() => normalizeProjectPath(deepPath), /nesting depth/i);
+
+  // Path length > 512 rejected
+  const longPath = 'a'.repeat(509) + '.tex';
+  assert.throws(() => normalizeProjectPath(longPath), /maximum length/i);
+
+  // validateProjectLimits rejects > 50 MiB aggregate project
+  const bigBin = new Uint8Array(20 * 1024 * 1024);
+  assert.throws(
+    () =>
+      validateProjectLimits([
+        { path: 'a.png', kind: 'binary', bytes: bigBin },
+        { path: 'b.png', kind: 'binary', bytes: bigBin },
+        { path: 'c.png', kind: 'binary', bytes: bigBin },
+      ]),
+    /maximum total size/i,
+  );
+
+  // validateProjectLimits rejects duplicate paths and file/dir conflicts
+  assert.throws(
+    () =>
+      validateProjectLimits([
+        { path: 'main.tex', kind: 'text', text: 'a' },
+        { path: './main.tex', kind: 'text', text: 'b' },
+      ]),
+    /Duplicate file path/i,
+  );
+  assert.throws(
+    () =>
+      validateProjectLimits([
+        { path: 'sections', kind: 'text', text: 'a' },
+        { path: 'sections/intro.tex', kind: 'text', text: 'b' },
+      ]),
+    /Conflicting file and directory/i,
+  );
+});
+
+test('Round 2 M2: GNU LongLink with 99 ASCII bytes + é.tex (split UTF-8 at byte 100) unpacks cleanly', () => {
+  const fullName = 'a'.repeat(99) + 'é.tex';
+  const fullNameBytes = concatBytes([encoder.encode(fullName), new Uint8Array([0])]);
+  const texBody = encoder.encode('\\documentclass{article}\\begin{document}GNU UTF-8\\end{document}\n');
+
+  const longHeader = makeTarHeader({
+    name: '././@LongLink',
+    size: fullNameBytes.length,
+    typeFlag: 'L',
+    magic: 'ustar ',
+    version: ' \0',
+  });
+
+  // Fixed-width 100-byte name field truncates 'é' (0xc3 0xa9) right after 0xc3 at byte 99!
+  const fileHeader = makeTarHeader({
+    name: '',
+    size: texBody.length,
+    typeFlag: '0',
+    magic: 'ustar ',
+    version: ' \0',
+  });
+  fileHeader.set(encoder.encode(fullName).subarray(0, 100), 0);
+  finalizeTarHeader(fileHeader);
+
+  const tarBytes = makeTarArchive([longHeader, padBlock(fullNameBytes), fileHeader, padBlock(texBody)]);
+  const report = unpackArchiveBytes(tarBytes, 'gnu-split-utf8.tar');
+  assert.equal(report.tree.mainFile, fullName);
+  assert.equal(report.tree.files[0].path, fullName);
+});
+
+test('Round 2 M7: detectBibBackend follows reachable \\input/\\include when flatten is off and ignores unreachable files', () => {
+  const mainTex = String.raw`
+\documentclass{article}
+\begin{document}
+\input{sections/results}
+% \input{sections/commented}
+\bibliographystyle{plainnat}
+\bibliography{refs}
+\end{document}
+`;
+  const additionalFiles = [
+    { path: 'sections/results.tex', content: 'As shown in \\cite{knuth1984}.' },
+    { path: 'sections/commented.tex', content: '\\usepackage{biblatex}\\printbibliography' },
+    { path: 'unused/other.tex', content: '\\cite{unused}' },
+  ];
+
+  // Unflattened main.tex + reachable sections/results.tex -> detects bibtex8 (not biber!)
+  assert.deepEqual(
+    detectBibBackend(mainTex, 'auto', additionalFiles, 'diff.tex'),
+    { bibtex: true, biber: false },
+  );
+
+  // Without reachable citation (only unreachable unused/other.tex has \cite) -> false
+  const noCiteMain = String.raw`
+\documentclass{article}
+\begin{document}
+\input{sections/plain}
+\bibliography{refs}
+\end{document}
+`;
+  assert.deepEqual(
+    detectBibBackend(
+      noCiteMain,
+      'auto',
+      [
+        { path: 'sections/plain.tex', content: 'No citations here.' },
+        { path: 'unused/other.tex', content: '\\cite{unused}' },
+      ],
+      'diff.tex',
+    ),
+    { bibtex: false, biber: false },
+  );
+});
+
+test('Round 2 M6: supplementBibFiles scopes to cited keys, preserves @string deps, ignores \\nocite{*}, and checks per-database', () => {
+  assert.deepEqual(
+    [...extractCitedKeys('\\cite{knuth1984, lamport1994} \\nocite{*} % \\cite{ignored}')].sort(),
+    ['knuth1984', 'lamport1994'],
+  );
+
+  const oldBib = `
+@string{AW = "Addison-Wesley"}
+@string{UNUSED_STR = "Should Not Appear"}
+
+@book{lamport1994,
+  author = {Leslie Lamport},
+  title = {{\\LaTeX}},
+  publisher = AW,
+  year = {1994}
+}
+
+@book{uncitedOld,
+  author = {Nobody},
+  title = {Uncited},
+  year = {1990}
+}
+`;
+  const newBib = `
+@book{knuth1984,
+  author = {Donald E. Knuth},
+  title = {The {\\TeX}book},
+  year = {1984}
+}
+`;
+  const unrelatedBib = `
+@book{lamport1994,
+  author = {Unrelated DB},
+  title = {Other},
+  year = {1994}
+}
+`;
+
+  const oldProject = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'refs.bib', kind: 'text', text: oldBib },
+    ],
+  };
+  const newProject = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'refs.bib', kind: 'text', text: newBib },
+      { path: 'unrelated.bib', kind: 'text', text: unrelatedBib },
+    ],
+  };
+
+  // With texSources citing lamport1994 + \nocite{*} + \bibliography{refs}:
+  // - lamport1994 IS supplemented into refs.bib (NOT suppressed by unrelated.bib!)
+  // - @string{AW = ...} IS included BEFORE lamport1994
+  // - uncitedOld and UNUSED_STR are NOT included!
+  const overrides = supplementBibFiles(oldProject, newProject, [
+    '\\cite{lamport1994}\\nocite{*}\\bibliography{refs}',
+  ]);
+  assert.equal(overrides.length, 1);
+  assert.equal(overrides[0].path, 'refs.bib');
+  const content = overrides[0].content;
+  assert.match(content, /@string\{AW = "Addison-Wesley"\}/);
+  assert.match(content, /@book\{lamport1994/);
+  assert.ok(
+    content.indexOf('@string{AW') < content.indexOf('@book{lamport1994'),
+    '@string must appear before the entry referencing it',
+  );
+  assert.doesNotMatch(content, /uncitedOld/);
+  assert.doesNotMatch(content, /UNUSED_STR/);
+
+  // Only \nocite{*} with zero explicit cited keys -> supplements nothing
+  assert.deepEqual(supplementBibFiles(oldProject, newProject, ['\\nocite{*}']), []);
+});
+
+test('Round 3 H2: ZIP rejects spoofed stored entry (compression 0, size != originalSize) and cumulative allocation budget', () => {
+  // Build a stored (level 0) ZIP, then spoof originalSize in the Central Directory header
+  const storedZip = new Uint8Array(
+    zipSync({ 'main.tex': encoder.encode('\\begin{document}hello world\\end{document}') }, { level: 0 }),
+  );
+  let cdOffset = -1;
+  for (let i = 0; i <= storedZip.length - 4; i++) {
+    if (
+      storedZip[i] === 0x50 &&
+      storedZip[i + 1] === 0x4b &&
+      storedZip[i + 2] === 0x01 &&
+      storedZip[i + 3] === 0x02
+    ) {
+      cdOffset = i;
+      break;
+    }
+  }
+  assert.ok(cdOffset >= 0, 'central directory header must exist');
+  // Patch uncompressed size (+24..+28) to 1 while compressed size (+20..+24) remains 41
+  const view = new DataView(storedZip.buffer, storedZip.byteOffset, storedZip.byteLength);
+  view.setUint32(cdOffset + 24, 1, true);
+
+  assert.throws(
+    () => unpackArchiveBytes(storedZip, 'spoofed-stored.zip'),
+    /Invalid stored ZIP entry.*size.*does not match/i,
+  );
+
+  // Build a real deflated ZIP with 3 x 20 MiB entries (tiny compressed, 60 MiB > 50 MiB expanded):
+  // filter(info) must reject the 3rd entry BEFORE allocating it.
+  const twentyMiB = new Uint8Array(20 * 1024 * 1024);
+  const multiZip = zipSync(
+    {
+      'main.tex': encoder.encode('\\begin{document}ok\\end{document}'),
+      'a.bin': twentyMiB,
+      'b.bin': twentyMiB,
+      'c.bin': twentyMiB,
+    },
+    { level: 1 },
+  );
+  assert.ok(multiZip.byteLength < 1024 * 1024, 'compressed multiZip should be small');
+  assert.throws(
+    () => unpackArchiveBytes(multiZip, 'cumulative-budget.zip'),
+    /exceeds maximum expanded size/i,
+  );
+});
+
+test('Round 3 M3: normalizeProjectPath checks UTF-8 byte length (512 bytes) and mid-path drive prefixes', () => {
+  // 255 'é' chars = 259 UTF-16 code units (<= 512), but 514 UTF-8 bytes (> 512) -> must reject
+  const utf8Over512 = 'é'.repeat(255) + '.tex';
+  assert.ok(utf8Over512.length < 512);
+  assert.ok(encoder.encode(utf8Over512).byteLength > 512);
+  assert.throws(() => normalizeProjectPath(utf8Over512), /maximum length/i);
+
+  // Mid-path Windows drive prefix segment must be rejected just like Rust normalize_rel_path
+  assert.throws(() => normalizeProjectPath('a/C:b.tex'), /Drive-qualified/i);
+  assert.throws(() => normalizeProjectPath('sub/d:file.tex'), /Drive-qualified/i);
+});
+
+test('Round 3 M7: collectReachableTexSources avoids fallback on repeated \\input and traverses >200 includes up to 500', () => {
+  // Repeated \input{sec} inside paper/main.tex must NOT fall back to root sec.tex on 2nd occurrence
+  const repeatedMain = '\\input{sec}\n\\input{sec}\n\\input{main}\n\\bibliography{refs}';
+  const files = [
+    { path: 'paper/sec.tex', content: 'Inside paper/sec.tex.' },
+    { path: 'sec.tex', content: '\\cite{wrongRootFile}' },
+    { path: 'main.tex', content: '\\cite{wrongRootMain}' },
+  ];
+  const reachable = collectReachableTexSources(repeatedMain, files, 'paper/main.tex');
+  assert.equal(reachable.length, 2);
+  assert.doesNotMatch(reachable.join('\n'), /wrongRootFile|wrongRootMain/);
+  assert.deepEqual(
+    detectBibBackend(repeatedMain, 'auto', files, 'paper/main.tex'),
+    { bibtex: false, biber: false },
+  );
+
+  // >200 reachable includes (250 files): citation in #250 must still be reached and detected
+  const manyAdditional = [];
+  const mainLines = ['\\documentclass{article}\\begin{document}'];
+  for (let i = 1; i <= 250; i++) {
+    mainLines.push(`\\input{s/f${i}}`);
+    manyAdditional.push({
+      path: `s/f${i}.tex`,
+      content: i === 250 ? 'Final citation \\cite{deep250}.' : `Section ${i}.`,
+    });
+  }
+  mainLines.push('\\bibliography{refs}\\end{document}');
+  const bigMain = mainLines.join('\n');
+  const bigReachable = collectReachableTexSources(bigMain, manyAdditional, 'diff.tex');
+  assert.equal(bigReachable.length, 251);
+  assert.deepEqual(
+    detectBibBackend(bigMain, 'auto', manyAdditional, 'diff.tex'),
+    { bibtex: true, biber: false },
+  );
+});
+
+test('Round 3 M6: extractCitedKeys supports \\cite*{key}; a.bib -> b.bib move does not duplicate; removed .bib targets TeX-referenced db', () => {
+  assert.deepEqual(
+    [...extractCitedKeys('\\cite*{star1} \\citet*{star2,star3} \\parencites*{star4}{star5}')].sort(),
+    ['star1', 'star2', 'star3', 'star4', 'star5'],
+  );
+
+  // Moving key `movedKey` from a.bib to b.bib while both remain active in \bibliography{a,b}
+  // must NOT duplicate `movedKey` back into a.bib!
+  const moveOld = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      {
+        path: 'a.bib',
+        kind: 'text',
+        text: '@book{movedKey, author={A}, title={Moved}, year={2020}}\n',
+      },
+      {
+        path: 'b.bib',
+        kind: 'text',
+        text: '@book{stayKey, author={B}, title={Stay}, year={2021}}\n',
+      },
+    ],
+  };
+  const moveNew = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'a.bib', kind: 'text', text: '' },
+      {
+        path: 'b.bib',
+        kind: 'text',
+        text: '@book{stayKey, author={B}, title={Stay}, year={2021}}\n@book{movedKey, author={A}, title={Moved Updated}, year={2022}}\n',
+      },
+    ],
+  };
+  const moveOverrides = supplementBibFiles(moveOld, moveNew, [
+    '\\cite*{movedKey}\\cite{stayKey}\\bibliography{a,b}',
+  ]);
+  assert.deepEqual(moveOverrides, []);
+
+  // Removed old_only.bib with \bibliography{active}: must target active.bib, NOT unrelated.bib (even if first)
+  const removedOld = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      {
+        path: 'old_only.bib',
+        kind: 'text',
+        text: '@book{deletedRef, author={Old}, title={Deleted}, year={1998}}\n',
+      },
+    ],
+  };
+  const removedNew = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'unrelated.bib', kind: 'text', text: '@book{u, author={U}, title={U}, year={2000}}\n' },
+      { path: 'active.bib', kind: 'text', text: '@book{k, author={K}, title={K}, year={2023}}\n' },
+    ],
+  };
+  const removedOverrides = supplementBibFiles(removedOld, removedNew, [
+    '\\cite*{deletedRef}\\bibliography{active}',
+  ]);
+  assert.equal(removedOverrides.length, 1);
+  assert.equal(removedOverrides[0].path, 'active.bib');
+  assert.match(removedOverrides[0].content, /deletedRef/);
+});
+
+test('Round 4 M4/M6: case-insensitive file/dir prefix collision and unambiguous per-reference .bib resolution', () => {
+  // Case-insensitive file/directory prefix collision (Paper/main.tex + paper)
+  assert.throws(
+    () =>
+      validateProjectLimits([
+        { path: 'Paper/main.tex', kind: 'text', text: '\\begin{document}ok\\end{document}' },
+        { path: 'paper', kind: 'text', text: 'ancestor conflict' },
+      ]),
+    /Conflicting file and directory path/i,
+  );
+
+  // Duplicate .bib basenames in separate dirs: paper/main.tex cites \bibliography{refs}.
+  // archive/refs.bib comes first and contains oldkey, while paper/refs.bib is missing oldkey.
+  // Only paper/refs.bib must be active, so oldkey IS supplemented into paper/refs.bib and archive/refs.bib is ignored.
+  const oldProj = {
+    mainFile: 'paper/main.tex',
+    files: [
+      { path: 'paper/main.tex', kind: 'text', text: '' },
+      {
+        path: 'paper/refs.bib',
+        kind: 'text',
+        text: '@book{oldkey, author={Old}, title={Paper Old}, year={1999}}\n',
+      },
+    ],
+  };
+  const newProj = {
+    mainFile: 'paper/main.tex',
+    files: [
+      { path: 'paper/main.tex', kind: 'text', text: '' },
+      {
+        path: 'archive/refs.bib',
+        kind: 'text',
+        text: '@book{oldkey, author={Archive}, title={Archive Copy}, year={1999}}\n',
+      },
+      {
+        path: 'paper/refs.bib',
+        kind: 'text',
+        text: '@book{newkey, author={New}, title={Paper New}, year={2024}}\n',
+      },
+    ],
+  };
+  const overrides = supplementBibFiles(oldProj, newProj, [
+    '\\cite{oldkey}\\cite{newkey}\\bibliography{refs}',
+  ]);
+  assert.equal(overrides.length, 1);
+  assert.equal(overrides[0].path, 'paper/refs.bib');
+  assert.match(overrides[0].content, /Paper Old/);
+
+  // Pass 2 removed-.bib fallback must also target paper/refs.bib, NOT archive/refs.bib
+  const removedOldProj = {
+    mainFile: 'paper/main.tex',
+    files: [
+      { path: 'paper/main.tex', kind: 'text', text: '' },
+      {
+        path: 'paper/legacy.bib',
+        kind: 'text',
+        text: '@book{legacykey, author={Legacy}, title={Removed DB Entry}, year={1995}}\n',
+      },
+    ],
+  };
+  const pass2Overrides = supplementBibFiles(removedOldProj, newProj, [
+    '\\cite{legacykey}\\bibliography{refs}',
+  ]);
+  assert.equal(pass2Overrides.length, 1);
+  assert.equal(pass2Overrides[0].path, 'paper/refs.bib');
+  assert.match(pass2Overrides[0].content, /Removed DB Entry/);
+});
+
+test('Round 5 Biber: resolveActiveBibPathsForTree and filterAdditionalBibFiles isolate active .bib in both orders and warn on active basename collisions', () => {
+  const biberTex = '\\usepackage{biblatex}\\addbibresource{refs.bib}\\cite{k}\\printbibliography';
+  const tree = {
+    mainFile: 'paper/main.tex',
+    files: [
+      { path: 'paper/main.tex', kind: 'text', text: biberTex },
+      { path: 'archive/refs.bib', kind: 'text', text: '@book{k, title={Archive}}\n' },
+      { path: 'paper/refs.bib', kind: 'text', text: '@book{k, title={Paper}}\n' },
+    ],
+  };
+
+  const resolved = resolveActiveBibPathsForTree(tree, biberTex);
+  assert.equal(resolved.hasExplicitRefs, true);
+  assert.deepEqual([...resolved.activePaths], ['paper/refs.bib']);
+
+  // Both input orders must keep ONLY paper/refs.bib and drop archive/refs.bib
+  const paperFirst = [
+    { path: 'paper/fig.png', content: new Uint8Array([1, 2]) },
+    { path: 'paper/refs.bib', content: '@book{k, title={Paper}}\n' },
+    { path: 'archive/refs.bib', content: '@book{k, title={Archive}}\n' },
+  ];
+  const archiveFirst = [
+    { path: 'archive/refs.bib', content: '@book{k, title={Archive}}\n' },
+    { path: 'paper/refs.bib', content: '@book{k, title={Paper}}\n' },
+    { path: 'paper/fig.png', content: new Uint8Array([1, 2]) },
+  ];
+
+  const f1 = filterAdditionalBibFiles(paperFirst, biberTex, 'paper/diff.tex');
+  assert.deepEqual(
+    f1.additionalFiles.map((f) => f.path),
+    ['paper/fig.png', 'paper/refs.bib'],
+  );
+  assert.deepEqual(f1.basenameCollisions, []);
+
+  const f2 = filterAdditionalBibFiles(archiveFirst, biberTex, 'paper/diff.tex');
+  assert.deepEqual(
+    f2.additionalFiles.map((f) => f.path),
+    ['paper/refs.bib', 'paper/fig.png'],
+  );
+  assert.deepEqual(f2.basenameCollisions, []);
+
+  // Two genuinely active .bib files sharing a basename -> kept, with collision warning reported
+  const dualActiveTex =
+    '\\usepackage{biblatex}\\addbibresource{a/refs.bib}\\addbibresource{b/refs.bib}\\cite{k}\\printbibliography';
+  const dualFiles = [
+    { path: 'a/refs.bib', content: '@book{a, title={A}}\n' },
+    { path: 'b/refs.bib', content: '@book{b, title={B}}\n' },
+    { path: 'unused/refs.bib', content: '@book{u, title={Unused}}\n' },
+  ];
+  const fDual = filterAdditionalBibFiles(dualFiles, dualActiveTex, 'diff.tex');
+  assert.deepEqual(
+    fDual.additionalFiles.map((f) => f.path),
+    ['a/refs.bib', 'b/refs.bib'],
+  );
+  assert.equal(fDual.basenameCollisions.length, 1);
+  assert.match(fDual.basenameCollisions[0], /refs\.bib.*a\/refs\.bib.*b\/refs\.bib/);
+  assert.equal(formatBiberBasenameCollisionError([]), null);
+  const collisionErr = formatBiberBasenameCollisionError(fDual.basenameCollisions);
+  assert.ok(collisionErr !== null);
+  assert.match(collisionErr, /a\/refs\.bib/);
+  assert.match(collisionErr, /b\/refs\.bib/);
+  assert.match(collisionErr, /basename/i);
+});
+
+test('Round 6 Biber/BibTeX: dynamic or ambiguous bibliography refs fall back safely without dropping .bib files', () => {
+  const oldProj = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'a.bib', kind: 'text', text: '@book{k1, title={Old A}}\n' },
+      { path: 'b.bib', kind: 'text', text: '@book{k2, title={Old B}}\n' },
+    ],
+  };
+  const newProj = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'a.bib', kind: 'text', text: '@book{keep, title={Keep A}}\n' },
+      { path: 'b.bib', kind: 'text', text: '@book{keep2, title={Keep B}}\n' },
+    ],
+  };
+  const staged = [
+    { path: 'a.bib', content: '@book{keep, title={Keep A}}\n' },
+    { path: 'b.bib', content: '@book{keep2, title={Keep B}}\n' },
+  ];
+
+  for (const dynamicTex of [
+    '\\cite{k1}\\cite{k2}\\bibliography{\\mydatabase}',
+    '\\cite{k1}\\cite{k2}\\addbibresource{\\jobname.bib}',
+    '\\cite{k1}\\cite{k2}\\bibliography\\mybib',
+  ]) {
+    const resolved = resolveActiveBibPathsForTree(newProj, dynamicTex);
+    assert.equal(resolved.hasExplicitRefs, false);
+
+    const filtered = filterAdditionalBibFiles(staged, dynamicTex, 'diff.tex');
+    assert.deepEqual(
+      filtered.additionalFiles.map((f) => f.path),
+      ['a.bib', 'b.bib'],
+    );
+
+    const overrides = supplementBibFiles(oldProj, newProj, [dynamicTex]);
+    assert.deepEqual(
+      overrides.map((o) => o.path).sort(),
+      ['a.bib', 'b.bib'],
+    );
+  }
+
+  // Ambiguous basename-only match (root main.tex with \bibliography{refs}, only a/refs.bib and b/refs.bib exist)
+  const ambigTree = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'a/refs.bib', kind: 'text', text: '@book{k1, title={A}}\n' },
+      { path: 'b/refs.bib', kind: 'text', text: '@book{k2, title={B}}\n' },
+    ],
+  };
+  const ambigResolved = resolveActiveBibPathsForTree(ambigTree, '\\bibliography{refs}');
+  assert.equal(ambigResolved.hasExplicitRefs, false);
+});
+
+test('Round 7 Biber: case-only sibling .bib files (Refs.bib vs refs.bib) resolve exact matches and catch collisions', () => {
+  const siblingTree = {
+    mainFile: 'main.tex',
+    files: [
+      { path: 'main.tex', kind: 'text', text: '' },
+      { path: 'Refs.bib', kind: 'text', text: '@book{a, title={Upper}}\n' },
+      { path: 'refs.bib', kind: 'text', text: '@book{b, title={Lower}}\n' },
+    ],
+  };
+  const stagedSiblings = [
+    { path: 'Refs.bib', content: '@book{a, title={Upper}}\n' },
+    { path: 'refs.bib', content: '@book{b, title={Lower}}\n' },
+  ];
+
+  // 1. Both explicitly referenced -> both kept in activePaths and caught by basenameCollisions
+  const bothTex = '\\addbibresource{Refs.bib}\\addbibresource{refs.bib}\\cite{a,b}';
+  const bothRes = resolveActiveBibPathsForTree(siblingTree, bothTex);
+  assert.equal(bothRes.hasExplicitRefs, true);
+  assert.deepEqual([...bothRes.activePaths].sort(), ['Refs.bib', 'refs.bib']);
+  const bothFiltered = filterAdditionalBibFiles(stagedSiblings, bothTex, 'diff.tex');
+  assert.deepEqual(
+    bothFiltered.additionalFiles.map((f) => f.path),
+    ['Refs.bib', 'refs.bib'],
+  );
+  assert.deepEqual(bothFiltered.basenameCollisions, ['refs.bib (Refs.bib, refs.bib)']);
+  const bothErr = formatBiberBasenameCollisionError(bothFiltered.basenameCollisions);
+  assert.ok(bothErr !== null);
+  assert.match(bothErr, /Refs\.bib.*refs\.bib/);
+
+  // 2. Single exact-case reference -> resolves strictly to Refs.bib with zero collisions
+  const oneTex = '\\addbibresource{Refs.bib}\\cite{a}';
+  const oneRes = resolveActiveBibPathsForTree(siblingTree, oneTex);
+  assert.equal(oneRes.hasExplicitRefs, true);
+  assert.deepEqual([...oneRes.activePaths], ['Refs.bib']);
+  const oneFiltered = filterAdditionalBibFiles(stagedSiblings, oneTex, 'diff.tex');
+  assert.deepEqual(
+    oneFiltered.additionalFiles.map((f) => f.path),
+    ['Refs.bib'],
+  );
+  assert.deepEqual(oneFiltered.basenameCollisions, []);
+
+  // 3. Ambiguous case-insensitive reference REFS.bib -> falls back to hasExplicitRefs: false and catches collision
+  const ambigCaseTex = '\\addbibresource{REFS.bib}\\cite{a}';
+  const ambigCaseRes = resolveActiveBibPathsForTree(siblingTree, ambigCaseTex);
+  assert.equal(ambigCaseRes.hasExplicitRefs, false);
+  const ambigCaseFiltered = filterAdditionalBibFiles(stagedSiblings, ambigCaseTex, 'diff.tex');
+  assert.deepEqual(
+    ambigCaseFiltered.additionalFiles.map((f) => f.path),
+    ['Refs.bib', 'refs.bib'],
+  );
+  assert.deepEqual(ambigCaseFiltered.basenameCollisions, ['refs.bib (Refs.bib, refs.bib)']);
+});

@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use difftexr::graphics::{self, Graphics, Resolution};
@@ -12,6 +13,18 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 const OLD_IMAGES_DIR: &str = "difftexr-old-images";
+const DEFAULT_OUTPUT_NAME: &str = "diff.tex";
+
+/// Maximum total input bytes accepted for a single project (50 MiB).
+pub const MAX_PROJECT_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum flattened document bytes accepted for diffing (16 MiB).
+pub const MAX_FLATTENED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of files accepted in a single project.
+pub const MAX_PROJECT_FILES: usize = 500;
+/// Maximum byte length accepted for any project path or output filename.
+pub const MAX_PATH_LEN: usize = 512;
+/// Maximum number of path segments accepted for any project path.
+pub const MAX_PATH_DEPTH: usize = 32;
 
 fn default_style() -> String {
     "underline".to_owned()
@@ -66,6 +79,8 @@ pub struct DiffOptions {
     pub text_commands: Vec<String>,
     #[serde(default = "default_time_limit_ms")]
     pub time_limit_ms: Option<u64>,
+    #[serde(default)]
+    pub output_name: Option<String>,
 }
 
 impl Default for DiffOptions {
@@ -80,11 +95,19 @@ impl Default for DiffOptions {
             del_color: default_del_color(),
             text_commands: Vec::new(),
             time_limit_ms: default_time_limit_ms(),
+            output_name: None,
         }
     }
 }
 
 impl DiffOptions {
+    pub fn validated_output_name(&self) -> Result<&str, String> {
+        match self.output_name.as_deref() {
+            Some(name) => validate_output_name(name),
+            None => Ok(DEFAULT_OUTPUT_NAME),
+        }
+    }
+
     pub fn to_difftexr_options(&self) -> Result<difftexr::Options, String> {
         let style = match self.style.as_str() {
             "underline" => Style::Underline,
@@ -189,40 +212,125 @@ pub struct DiffResult {
     pub flatten_warnings: Vec<String>,
 }
 
-/// Normalizes a relative POSIX path, stripping `./` and resolving `..` safely
-/// within the project root. Returns `None` if the path is empty, absolute, or
-/// escapes above the root.
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_control())
+}
+
+fn validate_output_name(name: &str) -> Result<&str, String> {
+    if name.is_empty() {
+        return Err("invalid outputName: must not be empty".to_owned());
+    }
+    if name.len() > MAX_PATH_LEN {
+        return Err(format!(
+            "invalid outputName: exceeds maximum length of {MAX_PATH_LEN} bytes"
+        ));
+    }
+    if name != name.trim() {
+        return Err(format!(
+            "invalid outputName {name:?}: must not have leading or trailing whitespace"
+        ));
+    }
+    if has_ascii_control(name) {
+        return Err(format!(
+            "invalid outputName {name:?}: must not contain ASCII control characters"
+        ));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(format!(
+            "invalid outputName {name:?}: must be a plain filename without path separators"
+        ));
+    }
+    if has_windows_drive_prefix(name) {
+        return Err(format!(
+            "invalid outputName {name:?}: must not contain a Windows drive prefix"
+        ));
+    }
+    if name.contains([':', '*', '?', '"', '<', '>', '|']) {
+        return Err(format!(
+            "invalid outputName {name:?}: contains forbidden filename characters"
+        ));
+    }
+    if name == "." || name.contains("..") {
+        return Err(format!(
+            "invalid outputName {name:?}: must not be '.' or contain '..'"
+        ));
+    }
+    if name.eq_ignore_ascii_case(OLD_IMAGES_DIR) {
+        return Err(format!(
+            "invalid outputName {name:?}: collides with reserved directory {OLD_IMAGES_DIR:?}"
+        ));
+    }
+    Ok(name)
+}
+
+/// Normalizes a relative POSIX project path, stripping redundant `.` segments.
+/// Returns `None` if the path is empty, absolute, contains `..` traversal,
+/// exceeds [`MAX_PATH_LEN`] UTF-8 bytes or [`MAX_PATH_DEPTH`] segments,
+/// contains ASCII control characters or a Windows drive prefix in any segment,
+/// or ends with a path separator.
 fn normalize_rel_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.len() > MAX_PATH_LEN || has_ascii_control(path) {
+        return None;
+    }
+    if path.starts_with('/') || path.starts_with('\\') || has_windows_drive_prefix(path) {
+        return None;
+    }
     let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') {
+    if normalized.ends_with('/') {
         return None;
     }
     let mut parts: Vec<&str> = Vec::new();
     for segment in normalized.split('/') {
         match segment {
             "" | "." => {}
-            ".." => {
-                parts.pop()?;
+            ".." => return None,
+            other => {
+                if has_windows_drive_prefix(other) {
+                    return None;
+                }
+                parts.push(other);
+                if parts.len() > MAX_PATH_DEPTH {
+                    return None;
+                }
             }
-            other => parts.push(other),
         }
     }
     if parts.is_empty() {
         return None;
     }
-    Some(parts.join("/"))
+    let joined = parts.join("/");
+    if joined.len() > MAX_PATH_LEN {
+        return None;
+    }
+    Some(joined)
 }
 
 /// Resolves `rel` relative to `root` (a normalized project-relative directory,
 /// or `""` for the project root), returning a normalized project-relative path
-/// or `None` if `rel` is absolute or escapes above the project root.
+/// or `None` if `rel` is absolute, exceeds [`MAX_PATH_LEN`] or
+/// [`MAX_PATH_DEPTH`], contains control characters or a drive prefix, or
+/// escapes above the project root.
 fn resolve_from_root(root: &str, rel: &Path) -> Option<String> {
     if rel.is_absolute() {
         return None;
     }
     let rel_str = rel.to_str()?;
+    if rel_str.is_empty()
+        || rel_str.len() > MAX_PATH_LEN
+        || has_ascii_control(rel_str)
+        || rel_str.starts_with('/')
+        || rel_str.starts_with('\\')
+        || has_windows_drive_prefix(rel_str)
+    {
+        return None;
+    }
     let normalized = rel_str.replace('\\', "/");
-    if normalized.starts_with('/') {
+    if normalized.ends_with('/') {
         return None;
     }
     let mut parts: Vec<String> = if root.is_empty() {
@@ -230,28 +338,48 @@ fn resolve_from_root(root: &str, rel: &Path) -> Option<String> {
     } else {
         root.split('/').map(str::to_owned).collect()
     };
+    if parts.len() > MAX_PATH_DEPTH {
+        return None;
+    }
     for segment in normalized.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
                 parts.pop()?;
             }
-            other => parts.push(other.to_owned()),
+            other => {
+                if has_windows_drive_prefix(other) {
+                    return None;
+                }
+                parts.push(other.to_owned());
+                if parts.len() > MAX_PATH_DEPTH {
+                    return None;
+                }
+            }
         }
     }
     if parts.is_empty() {
         return None;
     }
-    Some(parts.join("/"))
+    let joined = parts.join("/");
+    if joined.len() > MAX_PATH_LEN {
+        return None;
+    }
+    Some(joined)
 }
 
-/// Splits a normalized project-relative `mainFile` into `(parent_dir, basename)`.
-fn split_main_file(raw: &str, label: &str) -> Result<(String, String), String> {
+/// Splits a normalized project-relative `mainFile` into
+/// `(canonical_path, parent_dir, basename)`.
+fn split_main_file(raw: &str, label: &str) -> Result<(String, String, String), String> {
     let norm = normalize_rel_path(raw)
         .ok_or_else(|| format!("invalid {label} mainFile {raw:?}: expected a relative path"))?;
     match norm.rsplit_once('/') {
-        Some((dir, base)) => Ok((dir.to_owned(), base.to_owned())),
-        None => Ok((String::new(), norm)),
+        Some((dir, base)) => {
+            let dir = dir.to_owned();
+            let base = base.to_owned();
+            Ok((norm, dir, base))
+        }
+        None => Ok((norm.clone(), String::new(), norm)),
     }
 }
 
@@ -260,34 +388,98 @@ fn split_main_file(raw: &str, label: &str) -> Result<(String, String), String> {
 struct MemoryFiles {
     root: String,
     files: HashMap<String, Vec<u8>>,
+    read_bytes: AtomicUsize,
+    budget_exceeded: AtomicBool,
 }
 
 impl MemoryFiles {
     fn from_project(project: &ProjectInput, label: &str) -> Result<(Self, String, String), String> {
-        let (main_dir, main_basename) = split_main_file(&project.main_file, label)?;
+        if project.files.len() > MAX_PROJECT_FILES {
+            return Err(format!(
+                "{label} project has {} files, exceeding maximum of {MAX_PROJECT_FILES}",
+                project.files.len()
+            ));
+        }
+        let (main_norm, main_dir, main_basename) = split_main_file(&project.main_file, label)?;
+        let mut total_bytes: usize = 0;
         let mut files = HashMap::with_capacity(project.files.len());
+        let mut files_lower: HashSet<String> = HashSet::with_capacity(project.files.len());
+        let mut dirs_lower: HashSet<String> = HashSet::new();
+
         for entry in &project.files {
+            total_bytes = total_bytes
+                .checked_add(entry.bytes.len())
+                .filter(|&sum| sum <= MAX_PROJECT_BYTES)
+                .ok_or_else(|| {
+                    format!(
+                        "{label} project exceeds maximum total size of {MAX_PROJECT_BYTES} bytes"
+                    )
+                })?;
+
             let norm = normalize_rel_path(&entry.path).ok_or_else(|| {
                 format!(
                     "invalid file path {:?} in {label} project: expected a relative path inside project root",
                     entry.path
                 )
             })?;
+
+            if files.contains_key(&norm) {
+                return Err(format!(
+                    "duplicate canonical path {norm:?} in {label} project"
+                ));
+            }
+            let norm_lower = norm.to_ascii_lowercase();
+            if dirs_lower.contains(&norm_lower) {
+                return Err(format!(
+                    "path conflict in {label} project: {norm:?} is both a file and a directory"
+                ));
+            }
+            for (idx, _) in norm_lower.match_indices('/') {
+                let prefix_lower = &norm_lower[..idx];
+                if files_lower.contains(prefix_lower) {
+                    return Err(format!(
+                        "path conflict in {label} project: {:?} is both a file and a directory prefix of {norm:?}",
+                        &norm[..idx]
+                    ));
+                }
+                dirs_lower.insert(prefix_lower.to_owned());
+            }
+
+            files_lower.insert(norm_lower);
             files.insert(norm, entry.bytes.clone());
         }
+
+        if !files.contains_key(&main_norm) {
+            return Err(format!(
+                "{label} mainFile {:?} (resolved to {main_norm:?}) was not found in project files",
+                project.main_file
+            ));
+        }
+
         Ok((
             Self {
                 root: main_dir.clone(),
                 files,
+                read_bytes: AtomicUsize::new(0),
+                budget_exceeded: AtomicBool::new(false),
             },
             main_dir,
             main_basename,
         ))
     }
+
+    fn budget_exceeded(&self) -> bool {
+        self.budget_exceeded.load(Ordering::Relaxed)
+    }
 }
 
 impl Files for MemoryFiles {
     fn read(&self, path: &Path) -> io::Result<String> {
+        if self.budget_exceeded.load(Ordering::Relaxed) {
+            return Err(io::Error::other(format!(
+                "flattened document exceeds maximum size of {MAX_FLATTENED_BYTES} bytes"
+            )));
+        }
         let key = resolve_from_root(&self.root, path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -300,6 +492,17 @@ impl Files for MemoryFiles {
                 format!("{} not found", path.display()),
             )
         })?;
+        let next_bytes = self
+            .read_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes.len());
+        if next_bytes > MAX_FLATTENED_BYTES {
+            self.budget_exceeded.store(true, Ordering::Relaxed);
+            return Err(io::Error::other(format!(
+                "flattened document exceeds maximum size of {MAX_FLATTENED_BYTES} bytes"
+            )));
+        }
+        self.read_bytes.store(next_bytes, Ordering::Relaxed);
         String::from_utf8(bytes.clone()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -359,7 +562,8 @@ fn compute_line_map(diff: &difftexr::Diff, new_text: &str) -> Vec<u32> {
 
 fn wrap_compilable(result: &difftexr::Diff, opts: &difftexr::Options) -> (String, usize) {
     if result.is_fragment {
-        let mut header = String::from("\\documentclass{article}\n");
+        let mut header =
+            String::from("\\documentclass{article}\n\\usepackage{amsmath,amssymb,graphicx}\n");
         header.push_str(&difftexr::preamble_extension(opts, result.uses_graphics));
         header.push_str("\\begin{document}\n");
         let header_lines = header.bytes().filter(|&b| b == b'\n').count();
@@ -378,6 +582,18 @@ pub fn run_diff_inner(
     options: &DiffOptions,
 ) -> Result<DiffResult, String> {
     let opts = options.to_difftexr_options()?;
+    let output_name = options.validated_output_name()?;
+    if old.len() > MAX_FLATTENED_BYTES {
+        return Err(format!(
+            "old document exceeds maximum size of {MAX_FLATTENED_BYTES} bytes"
+        ));
+    }
+    if new_text.len() > MAX_FLATTENED_BYTES {
+        return Err(format!(
+            "new document exceeds maximum size of {MAX_FLATTENED_BYTES} bytes"
+        ));
+    }
+
     let result = difftexr::diff(old, new_text, &opts);
     let line_map = compute_line_map(&result, new_text);
     let line_map_file_indices = vec![0; line_map.len()];
@@ -390,7 +606,7 @@ pub fn run_diff_inner(
     map_lines.extend(line_map.iter().map(|&line| (0, line as usize)));
 
     let line_map_text = LineMap {
-        output: PathBuf::from("/work/diff.tex"),
+        output: PathBuf::from("/work").join(output_name),
         files: vec![PathBuf::from("/work/new.tex")],
         lines: map_lines,
     }
@@ -411,12 +627,62 @@ pub fn run_diff_inner(
     })
 }
 
+/// Chooses a TeX-safe directory name (relative to `new_main_dir`) for copied
+/// old images that does not collide case-insensitively with any existing file
+/// path, directory prefix, or ancestor file under `new_main_dir` in `new_files`,
+/// nor with `output_name`. Uses only ASCII alphanumerics and hyphens so
+/// `difftexr::graphics::usable_directory` always accepts it (no `_`).
+fn choose_old_images_dir(
+    new_files: &MemoryFiles,
+    new_main_dir: &str,
+    output_name: &str,
+) -> Result<String, String> {
+    let existing_lower: Vec<String> = new_files
+        .files
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    let main_dir_lower = new_main_dir.to_ascii_lowercase();
+    let collides = |candidate: &str| -> bool {
+        if candidate.eq_ignore_ascii_case(output_name) {
+            return true;
+        }
+        let cand_lower = candidate.to_ascii_lowercase();
+        let full = if main_dir_lower.is_empty() {
+            cand_lower
+        } else {
+            format!("{main_dir_lower}/{cand_lower}")
+        };
+        let prefix = format!("{full}/");
+        existing_lower.iter().any(|p| {
+            p == &full
+                || p.starts_with(&prefix)
+                || (full.starts_with(p.as_str()) && full.as_bytes().get(p.len()) == Some(&b'/'))
+        })
+    };
+
+    if !collides(OLD_IMAGES_DIR) {
+        return Ok(OLD_IMAGES_DIR.to_owned());
+    }
+    let max_candidates = MAX_PROJECT_FILES + 64;
+    for n in 2..=max_candidates {
+        let candidate = format!("{OLD_IMAGES_DIR}-{n}");
+        if !collides(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "unable to choose a collision-free old images directory under {new_main_dir:?}"
+    ))
+}
+
 pub fn run_project_diff_inner(
     old_project: &ProjectInput,
     new_project: &ProjectInput,
     options: &DiffOptions,
 ) -> Result<DiffResult, String> {
     let opts = options.to_difftexr_options()?;
+    let output_name = options.validated_output_name()?;
     let (old_files, _old_main_dir, old_main_basename) =
         MemoryFiles::from_project(old_project, "old")?;
     let (new_files, new_main_dir, new_main_basename) =
@@ -429,6 +695,11 @@ pub fn run_project_diff_inner(
                 old_project.main_file
             )
         })?;
+    if old_files.budget_exceeded() || old_doc.text.len() > MAX_FLATTENED_BYTES {
+        return Err(format!(
+            "old project flattened document exceeds maximum size of {MAX_FLATTENED_BYTES} bytes"
+        ));
+    }
     let new_doc = project::read(&new_files, Path::new(&new_main_basename), options.flatten)
         .map_err(|e| {
             format!(
@@ -436,6 +707,21 @@ pub fn run_project_diff_inner(
                 new_project.main_file
             )
         })?;
+    if new_files.budget_exceeded() || new_doc.text.len() > MAX_FLATTENED_BYTES {
+        return Err(format!(
+            "new project flattened document exceeds maximum size of {MAX_FLATTENED_BYTES} bytes"
+        ));
+    }
+
+    let old_images_dir = if opts.graphics_markup == GraphicsMarkup::Both {
+        Some(choose_old_images_dir(
+            &new_files,
+            &new_main_dir,
+            output_name,
+        )?)
+    } else {
+        None
+    };
 
     let result = if opts.graphics_markup == GraphicsMarkup::None {
         difftexr::diff(&old_doc.text, &new_doc.text, &opts)
@@ -452,14 +738,13 @@ pub fn run_project_diff_inner(
         let graphics = Graphics {
             old: old_resolved.resolutions,
             new: new_resolved.resolutions,
-            old_images_dir: (opts.graphics_markup == GraphicsMarkup::Both)
-                .then(|| OLD_IMAGES_DIR.to_owned()),
+            old_images_dir: old_images_dir.clone(),
         };
         difftexr::diff_with_graphics(&old_doc.text, &new_doc.text, &opts, &graphics)
     };
 
     let mut old_images = Vec::with_capacity(result.old_images.len());
-    if opts.graphics_markup == GraphicsMarkup::Both {
+    if let Some(ref dir) = old_images_dir {
         for img in &result.old_images {
             let mut reader = old_files
                 .open_binary(&img.source)
@@ -469,7 +754,7 @@ pub fn run_project_diff_inner(
                 .read_to_end(&mut bytes)
                 .map_err(|e| format!("failed to read old image {}: {e}", img.source.display()))?;
             old_images.push(OldImageAsset {
-                path: format!("{OLD_IMAGES_DIR}/{}", img.name),
+                path: format!("{dir}/{}", img.name),
                 bytes,
             });
         }
@@ -487,7 +772,7 @@ pub fn run_project_diff_inner(
         })
         .collect();
 
-    let output_path = PathBuf::from("/work").join(&new_main_dir).join("diff.tex");
+    let output_path = PathBuf::from("/work").join(&new_main_dir).join(output_name);
     let map_files: Vec<PathBuf> = source_files
         .iter()
         .map(|p| PathBuf::from("/work").join(p))
@@ -793,29 +1078,37 @@ mod tests {
             &[
                 (
                     "paper/main.tex",
-                    b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n",
+                    b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\input{../shared/note}\n\\end{document}\n",
                 ),
                 ("paper/sections/intro.tex", b"Alpha.\n"),
+                ("shared/note.tex", b"Shared old.\n"),
             ],
         );
         let new = project(
-            "paper/./sub/../main.tex",
+            "paper/./main.tex",
             &[
                 (
                     "paper/main.tex",
-                    b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n",
+                    b"\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\input{../shared/note}\n\\end{document}\n",
                 ),
                 ("paper/sections/intro.tex", b"Beta.\n"),
+                ("shared/note.tex", b"Shared new.\n"),
             ],
         );
         let res = run_project_diff_inner(&old, &new, &DiffOptions::default()).unwrap();
 
         assert_eq!(
             res.source_files,
-            vec!["paper/main.tex", "paper/sections/intro.tex"]
+            vec![
+                "paper/main.tex",
+                "paper/sections/intro.tex",
+                "shared/note.tex",
+            ]
         );
         assert!(res.text.contains("\\DIFdel{Alpha}"), "{}", res.text);
         assert!(res.text.contains("\\DIFadd{Beta}"), "{}", res.text);
+        assert!(res.text.contains("\\DIFdel{old}"), "{}", res.text);
+        assert!(res.text.contains("\\DIFadd{new}"), "{}", res.text);
 
         let parsed = LineMap::parse(&res.line_map_text).unwrap();
         assert_eq!(parsed.output, PathBuf::from("/work/paper/diff.tex"));
@@ -824,6 +1117,7 @@ mod tests {
             vec![
                 PathBuf::from("/work/paper/main.tex"),
                 PathBuf::from("/work/paper/sections/intro.tex"),
+                PathBuf::from("/work/shared/note.tex"),
             ]
         );
     }
@@ -1120,13 +1414,575 @@ mod tests {
             Some("main.tex")
         );
         assert_eq!(
-            normalize_rel_path("paper/./sub/../main.tex").as_deref(),
+            normalize_rel_path("paper/./main.tex").as_deref(),
             Some("paper/main.tex")
         );
+        assert_eq!(
+            normalize_rel_path("paper\\sections\\intro.tex").as_deref(),
+            Some("paper/sections/intro.tex")
+        );
+        // Any ".." segment is rejected for uploaded project paths (JS/Rust parity),
+        // while resolve_from_root still resolves safe LaTeX relative includes inside root.
+        assert_eq!(normalize_rel_path("paper/./sub/../main.tex"), None);
         assert_eq!(normalize_rel_path("../outside.tex"), None);
+        assert_eq!(
+            resolve_from_root("paper/sub", Path::new("../main.tex")).as_deref(),
+            Some("paper/main.tex")
+        );
+        assert_eq!(
+            resolve_from_root("paper", Path::new("../../outside.tex")),
+            None
+        );
         assert_eq!(normalize_rel_path("/abs/main.tex"), None);
+        assert_eq!(normalize_rel_path("\\abs\\main.tex"), None);
+        assert_eq!(normalize_rel_path("C:main.tex"), None);
+        assert_eq!(normalize_rel_path("C:/main.tex"), None);
+        assert_eq!(normalize_rel_path("d:\\paper\\main.tex"), None);
+        assert_eq!(normalize_rel_path("./C:/main.tex"), None);
+        assert_eq!(normalize_rel_path("a/C:b.tex"), None);
+        assert_eq!(normalize_rel_path("bad\nname.tex"), None);
+        assert_eq!(normalize_rel_path("bad\0name.tex"), None);
+        assert_eq!(normalize_rel_path("bad\tname.tex"), None);
+        assert_eq!(normalize_rel_path("bad\x1fname.tex"), None);
+        assert_eq!(normalize_rel_path("bad\x7fname.tex"), None);
+        assert_eq!(normalize_rel_path("dir/"), None);
         assert_eq!(normalize_rel_path(""), None);
         assert_eq!(normalize_rel_path("."), None);
+    }
+
+    #[test]
+    fn project_validation_rejects_duplicates_prefix_conflicts_bad_paths_and_missing_main() {
+        let valid = project("main.tex", &[("main.tex", b"Hello.\n")]);
+
+        // Duplicate canonical paths
+        let dup = project(
+            "main.tex",
+            &[("main.tex", b"First.\n"), ("./main.tex", b"Second.\n")],
+        );
+        let err = run_project_diff_inner(&dup, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("duplicate canonical path"), "{err}");
+
+        // File/directory prefix conflict: file first, then nested path
+        let conflict_fwd = project(
+            "main.tex",
+            &[
+                ("main.tex", b"Hello.\n"),
+                ("foo", b"file"),
+                ("foo/bar.tex", b"nested"),
+            ],
+        );
+        let err =
+            run_project_diff_inner(&conflict_fwd, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("path conflict"), "{err}");
+
+        // File/directory prefix conflict: nested path first, then file
+        let conflict_rev = project(
+            "main.tex",
+            &[
+                ("main.tex", b"Hello.\n"),
+                ("foo/bar.tex", b"nested"),
+                ("foo", b"file"),
+            ],
+        );
+        let err =
+            run_project_diff_inner(&valid, &conflict_rev, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("path conflict"), "{err}");
+
+        // Case-insensitive file/directory prefix conflicts (both orderings)
+        let ci_conflict_1 = project(
+            "Paper/main.tex",
+            &[("Paper/main.tex", b"Hello.\n"), ("paper", b"file")],
+        );
+        let err =
+            run_project_diff_inner(&ci_conflict_1, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("path conflict"), "{err}");
+
+        let ci_conflict_2 = project(
+            "Paper/main.tex",
+            &[("paper", b"file"), ("Paper/main.tex", b"Hello.\n")],
+        );
+        let err =
+            run_project_diff_inner(&valid, &ci_conflict_2, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("path conflict"), "{err}");
+
+        // Control character in file path
+        let ctrl_file = project(
+            "main.tex",
+            &[("main.tex", b"Hello.\n"), ("sec\ntion.tex", b"x")],
+        );
+        let err = run_project_diff_inner(&ctrl_file, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("invalid file path"), "{err}");
+
+        // Windows drive prefix in file path and mainFile
+        let drive_file = project(
+            "main.tex",
+            &[("main.tex", b"Hello.\n"), ("C:/secret.tex", b"x")],
+        );
+        let err = run_project_diff_inner(&drive_file, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("invalid file path"), "{err}");
+
+        let drive_main = project("C:\\main.tex", &[("main.tex", b"Hello.\n")]);
+        let err = run_project_diff_inner(&drive_main, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("invalid old mainFile"), "{err}");
+
+        // Control character in mainFile
+        let ctrl_main = project("main\x7f.tex", &[("main.tex", b"Hello.\n")]);
+        let err = run_project_diff_inner(&valid, &ctrl_main, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("invalid new mainFile"), "{err}");
+
+        // Missing mainFile in project files
+        let missing_main = project("missing.tex", &[("main.tex", b"Hello.\n")]);
+        let err =
+            run_project_diff_inner(&valid, &missing_main, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("was not found in project files"), "{err}");
+    }
+
+    #[test]
+    fn resource_budgets_reject_oversized_projects_files_and_flattened_expansion() {
+        let small = project("main.tex", &[("main.tex", b"Hello.\n")]);
+
+        // 1. Project total byte budget (> 50 MiB)
+        let big_project = ProjectInput {
+            main_file: "main.tex".to_owned(),
+            files: vec![
+                ProjectFileInput {
+                    path: "main.tex".to_owned(),
+                    bytes: b"Hello.\n".to_vec(),
+                },
+                ProjectFileInput {
+                    path: "huge.bin".to_owned(),
+                    bytes: vec![0u8; MAX_PROJECT_BYTES],
+                },
+            ],
+        };
+        let err =
+            run_project_diff_inner(&big_project, &small, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("exceeds maximum total size"), "{err}");
+
+        // 2. Project file count budget (> 2000 files)
+        let many_files = ProjectInput {
+            main_file: "f0.tex".to_owned(),
+            files: (0..=MAX_PROJECT_FILES)
+                .map(|i| ProjectFileInput {
+                    path: format!("f{i}.tex"),
+                    bytes: b"x".to_vec(),
+                })
+                .collect(),
+        };
+        let err = run_project_diff_inner(&many_files, &small, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("exceeding maximum"), "{err}");
+
+        // 3. Flattened expansion budget (> 16 MiB) via exponential \input DAG
+        // Each level includes the next level twice; 20 levels * 1 KiB leaf = 1 GiB
+        // if unbounded, while total project bytes is under 3 KiB.
+        let mut bomb_files = Vec::new();
+        for level in 0..20 {
+            let next = level + 1;
+            let content = format!("\\input{{l{next}}}\n\\input{{l{next}}}\n");
+            bomb_files.push(ProjectFileInput {
+                path: format!("l{level}.tex"),
+                bytes: content.into_bytes(),
+            });
+        }
+        bomb_files.push(ProjectFileInput {
+            path: "l20.tex".to_owned(),
+            bytes: vec![b'a'; 1024],
+        });
+        let bomb_project = ProjectInput {
+            main_file: "l0.tex".to_owned(),
+            files: bomb_files,
+        };
+        let err =
+            run_project_diff_inner(&small, &bomb_project, &DiffOptions::default()).unwrap_err();
+        assert!(
+            err.contains("flattened document exceeds maximum size"),
+            "{err}"
+        );
+
+        // 4. Single-file run_diff_inner budget (> 16 MiB)
+        let oversized_str = "a".repeat(MAX_FLATTENED_BYTES + 1);
+        let err = run_diff_inner(&oversized_str, "b", &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+    }
+
+    #[test]
+    fn output_name_option_sets_line_map_output_and_validates() {
+        let opts: DiffOptions =
+            serde_json::from_str(r#"{"outputName": "__difftexr_diff.tex"}"#).unwrap();
+        assert_eq!(opts.validated_output_name().unwrap(), "__difftexr_diff.tex");
+
+        // Null / omitted outputName falls back to "diff.tex"
+        let default_opts: DiffOptions = serde_json::from_str(r#"{"outputName": null}"#).unwrap();
+        assert_eq!(default_opts.validated_output_name().unwrap(), "diff.tex");
+
+        // run_diff_inner uses custom outputName in LineMap.output
+        let res = run_diff_inner(
+            "\\documentclass{article}\n\\begin{document}\nOld.\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\nNew \\badcmd.\n\\end{document}\n",
+            &opts,
+        )
+        .unwrap();
+        let parsed = LineMap::parse(&res.line_map_text).unwrap();
+        assert_eq!(parsed.output, PathBuf::from("/work/__difftexr_diff.tex"));
+
+        // run_project_diff_inner combines new_main_dir + outputName in LineMap.output
+        let old = project(
+            "paper/main.tex",
+            &[
+                (
+                    "paper/main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\n\\input{diff}\n\\end{document}\n",
+                ),
+                ("paper/diff.tex", b"Old section.\n"),
+            ],
+        );
+        let new = project(
+            "paper/main.tex",
+            &[
+                (
+                    "paper/main.tex",
+                    b"\\documentclass{article}\n\\begin{document}\n\\input{diff}\n\\end{document}\n",
+                ),
+                ("paper/diff.tex", b"New \\badcmd section.\n"),
+            ],
+        );
+        let proj_res = run_project_diff_inner(&old, &new, &opts).unwrap();
+        let proj_parsed = LineMap::parse(&proj_res.line_map_text).unwrap();
+        assert_eq!(
+            proj_parsed.output,
+            PathBuf::from("/work/paper/__difftexr_diff.tex")
+        );
+
+        let err_line = proj_res
+            .text
+            .lines()
+            .position(|l| l.contains("\\badcmd"))
+            .unwrap()
+            + 1;
+        let raw_log = format!(
+            "This is pdfTeX\n\
+             (./paper/__difftexr_diff.tex\n\
+             ! Undefined control sequence.\n\
+             l.{err_line} New \\badcmd section.\n\
+             )\n"
+        );
+        let rewritten = rewrite_log_inner(&raw_log, &proj_res.line_map_text);
+        assert!(rewritten.contains("/work/paper/diff.tex"), "{rewritten}");
+        assert!(
+            rewritten.contains("l.1 New \\badcmd section."),
+            "{rewritten}"
+        );
+
+        // Invalid outputName values are rejected
+        let too_long = format!("{}.tex", "a".repeat(MAX_PATH_LEN));
+        let bad_names: Vec<&str> = vec![
+            "",
+            " ",
+            " diff.tex",
+            "diff.tex ",
+            ".",
+            "..",
+            "a..b.tex",
+            "sub/diff.tex",
+            "sub\\diff.tex",
+            "C:diff.tex",
+            "foo:bar.tex",
+            "diff*.tex",
+            "diff?.tex",
+            "diff\"a.tex",
+            "diff<a>.tex",
+            "diff|b.tex",
+            "diff\n.tex",
+            "diff\0.tex",
+            "diff\x7f.tex",
+            OLD_IMAGES_DIR,
+            &too_long,
+        ];
+        for bad in bad_names {
+            let bad_opts = DiffOptions {
+                output_name: Some(bad.to_owned()),
+                ..DiffOptions::default()
+            };
+            let err = run_diff_inner("a", "b", &bad_opts).unwrap_err();
+            assert!(
+                err.contains("outputName"),
+                "expected outputName error for {bad:?}, got: {err}"
+            );
+            let err = run_project_diff_inner(&old, &new, &bad_opts).unwrap_err();
+            assert!(
+                err.contains("outputName"),
+                "expected outputName error for {bad:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_length_and_depth_bounds_are_enforced() {
+        assert_eq!(MAX_PATH_LEN, 512);
+        assert_eq!(MAX_PATH_DEPTH, 32);
+        assert_eq!(MAX_PROJECT_FILES, 500);
+        assert_eq!(MAX_PROJECT_BYTES, 50 * 1024 * 1024);
+        assert_eq!(MAX_FLATTENED_BYTES, 16 * 1024 * 1024);
+
+        let exact_len = format!("{}.tex", "a".repeat(MAX_PATH_LEN - 4));
+        assert_eq!(exact_len.len(), MAX_PATH_LEN);
+        assert_eq!(
+            normalize_rel_path(&exact_len).as_deref(),
+            Some(exact_len.as_str())
+        );
+
+        let over_len = format!("{}.tex", "a".repeat(MAX_PATH_LEN - 3));
+        assert_eq!(over_len.len(), MAX_PATH_LEN + 1);
+        assert_eq!(normalize_rel_path(&over_len), None);
+        assert_eq!(resolve_from_root("", Path::new(&over_len)), None);
+
+        // UTF-8 multi-byte path length is bounded by MAX_PATH_LEN UTF-8 bytes
+        let utf8_exact = "é".repeat(MAX_PATH_LEN / 2);
+        assert_eq!(utf8_exact.len(), MAX_PATH_LEN);
+        assert_eq!(
+            normalize_rel_path(&utf8_exact).as_deref(),
+            Some(utf8_exact.as_str())
+        );
+        let utf8_over = "é".repeat(MAX_PATH_LEN / 2 + 1);
+        assert_eq!(utf8_over.len(), MAX_PATH_LEN + 2);
+        assert_eq!(normalize_rel_path(&utf8_over), None);
+
+        let exact_depth = format!("{}f.tex", "d/".repeat(MAX_PATH_DEPTH - 1));
+        assert_eq!(exact_depth.split('/').count(), MAX_PATH_DEPTH);
+        assert_eq!(
+            normalize_rel_path(&exact_depth).as_deref(),
+            Some(exact_depth.as_str())
+        );
+        assert_eq!(
+            resolve_from_root("", Path::new(&exact_depth)).as_deref(),
+            Some(exact_depth.as_str())
+        );
+
+        let over_depth = format!("{}f.tex", "d/".repeat(MAX_PATH_DEPTH));
+        assert_eq!(over_depth.split('/').count(), MAX_PATH_DEPTH + 1);
+        assert_eq!(normalize_rel_path(&over_depth), None);
+        assert_eq!(resolve_from_root("", Path::new(&over_depth)), None);
+
+        // Resolving a relative path from a nested root must also enforce combined depth & length
+        let deep_root = vec!["d"; MAX_PATH_DEPTH - 1].join("/");
+        assert_eq!(
+            resolve_from_root(&deep_root, Path::new("f.tex")).as_deref(),
+            Some(exact_depth.as_str())
+        );
+        assert_eq!(resolve_from_root(&deep_root, Path::new("sub/f.tex")), None);
+
+        // Project ingestion rejects paths exceeding MAX_PATH_LEN or MAX_PATH_DEPTH
+        let valid = project("main.tex", &[("main.tex", b"Hello.\n")]);
+        let too_long_proj = project("main.tex", &[("main.tex", b"Hello.\n"), (&over_len, b"x")]);
+        let err =
+            run_project_diff_inner(&too_long_proj, &valid, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("invalid file path"), "{err}");
+
+        let too_deep_proj = project(
+            "main.tex",
+            &[("main.tex", b"Hello.\n"), (&over_depth, b"x")],
+        );
+        let err =
+            run_project_diff_inner(&valid, &too_deep_proj, &DiffOptions::default()).unwrap_err();
+        assert!(err.contains("invalid file path"), "{err}");
+    }
+
+    #[test]
+    fn old_images_dir_avoids_root_and_nested_collisions() {
+        let doc = b"\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\
+            \\includegraphics{fig}\n\\end{document}\n";
+        let old_img = b"\x89PNG\r\n\x1a\nOLD-BYTES";
+        let new_img = b"\x89PNG\r\n\x1a\nNEW-BYTES";
+        let both_opts = DiffOptions {
+            graphics_markup: "both".to_owned(),
+            ..DiffOptions::default()
+        };
+
+        // 1. Root collision (case-insensitive directory prefix in new project)
+        let old_root = project("main.tex", &[("main.tex", doc), ("fig.png", old_img)]);
+        let new_root = project(
+            "main.tex",
+            &[
+                ("main.tex", doc),
+                ("fig.png", new_img),
+                ("Difftexr-Old-Images/keep.png", b"USER-ASSET"),
+            ],
+        );
+        let res_root = run_project_diff_inner(&old_root, &new_root, &both_opts).unwrap();
+        assert_eq!(res_root.old_images.len(), 1);
+        assert!(
+            res_root.old_images[0]
+                .path
+                .starts_with("difftexr-old-images-2/"),
+            "{}",
+            res_root.old_images[0].path
+        );
+        assert!(
+            res_root.text.contains(&res_root.old_images[0].path),
+            "{}",
+            res_root.text
+        );
+        assert_eq!(res_root.old_images[0].bytes, old_img);
+
+        // 2. Root collision with both difftexr-old-images and custom outputName
+        let opts_with_output_collision = DiffOptions {
+            graphics_markup: "both".to_owned(),
+            output_name: Some("difftexr-old-images-2".to_owned()),
+            ..DiffOptions::default()
+        };
+        let res_out_col =
+            run_project_diff_inner(&old_root, &new_root, &opts_with_output_collision).unwrap();
+        assert_eq!(res_out_col.old_images.len(), 1);
+        assert!(
+            res_out_col.old_images[0]
+                .path
+                .starts_with("difftexr-old-images-3/"),
+            "{}",
+            res_out_col.old_images[0].path
+        );
+        assert!(
+            res_out_col.text.contains(&res_out_col.old_images[0].path),
+            "{}",
+            res_out_col.text
+        );
+
+        // 3. Nested mainFile: file and directory collisions under paper/
+        let old_nested = project(
+            "paper/main.tex",
+            &[("paper/main.tex", doc), ("paper/fig.png", old_img)],
+        );
+        let new_nested = project(
+            "paper/main.tex",
+            &[
+                ("paper/main.tex", doc),
+                ("paper/fig.png", new_img),
+                ("paper/difftexr-old-images", b"USER-FILE"),
+                ("paper/difftexr-old-images-2/keep.png", b"USER-FILE-2"),
+            ],
+        );
+        let res_nested = run_project_diff_inner(&old_nested, &new_nested, &both_opts).unwrap();
+        assert_eq!(res_nested.old_images.len(), 1);
+        assert!(
+            res_nested.old_images[0]
+                .path
+                .starts_with("difftexr-old-images-3/"),
+            "{}",
+            res_nested.old_images[0].path
+        );
+        assert!(
+            res_nested.text.contains(&res_nested.old_images[0].path),
+            "{}",
+            res_nested.text
+        );
+
+        // 4. Nested mainFile with unrelated root difftexr-old-images/ does not collide
+        let new_nested_no_col = project(
+            "paper/main.tex",
+            &[
+                ("paper/main.tex", doc),
+                ("paper/fig.png", new_img),
+                ("difftexr-old-images/unrelated.png", b"ROOT-ONLY"),
+            ],
+        );
+        let res_no_col =
+            run_project_diff_inner(&old_nested, &new_nested_no_col, &both_opts).unwrap();
+        assert_eq!(res_no_col.old_images.len(), 1);
+        assert!(
+            res_no_col.old_images[0]
+                .path
+                .starts_with("difftexr-old-images/"),
+            "{}",
+            res_no_col.old_images[0].path
+        );
+
+        // 5. Defensive loop bound: if new_main_dir itself conflicts with a file
+        // in a synthetic MemoryFiles, choose_old_images_dir returns Err cleanly.
+        let mut synthetic_files = HashMap::new();
+        synthetic_files.insert("paper".to_owned(), b"file".to_vec());
+        let synthetic = MemoryFiles {
+            root: "Paper".to_owned(),
+            files: synthetic_files,
+            read_bytes: AtomicUsize::new(0),
+            budget_exceeded: AtomicBool::new(false),
+        };
+        let err = choose_old_images_dir(&synthetic, "Paper", "diff.tex").unwrap_err();
+        assert!(
+            err.contains("unable to choose a collision-free old images directory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn fragment_wrapper_includes_math_and_graphics_packages_with_exact_line_map() {
+        let old = project(
+            "fragment.tex",
+            &[
+                (
+                    "fragment.tex",
+                    b"\\begin{align*}\na &= b\n\\end{align*}\n\\includegraphics{fig.png}\n",
+                ),
+                ("fig.png", b"\x89PNG\r\n\x1a\nSAME"),
+            ],
+        );
+        let new = project(
+            "fragment.tex",
+            &[
+                (
+                    "fragment.tex",
+                    b"\\begin{align*}\na &= c \\unknownmath\n\\end{align*}\n\\includegraphics{fig.png}\n",
+                ),
+                ("fig.png", b"\x89PNG\r\n\x1a\nSAME"),
+            ],
+        );
+        let res = run_project_diff_inner(&old, &new, &DiffOptions::default()).unwrap();
+
+        assert!(res.is_fragment);
+        // Image is unchanged so uses_graphics is false, yet graphicx must still
+        // be loaded in the fragment wrapper.
+        assert!(!res.uses_graphics);
+        assert!(
+            res.compilable_text
+                .starts_with("\\documentclass{article}\n\\usepackage{amsmath,amssymb,graphicx}\n"),
+            "fragment wrapper must load amsmath, amssymb, and graphicx:\n{}",
+            res.compilable_text
+        );
+        assert!(res.compilable_text.ends_with("\n\\end{document}\n"));
+
+        let prefix = res
+            .compilable_text
+            .strip_suffix(&format!("{}\n\\end{{document}}\n", res.text))
+            .expect("compilableText should wrap result.text");
+        let actual_header_lines = prefix.bytes().filter(|&b| b == b'\n').count();
+        assert_eq!(actual_header_lines, res.wrapper_header_lines as usize);
+
+        let parsed = LineMap::parse(&res.line_map_text).unwrap();
+        assert_eq!(
+            parsed.lines.len(),
+            res.wrapper_header_lines as usize + res.line_map.len()
+        );
+        for entry in &parsed.lines[..res.wrapper_header_lines as usize] {
+            assert_eq!(*entry, (0, 1));
+        }
+
+        let err_line_in_compilable = res
+            .compilable_text
+            .lines()
+            .position(|l| l.contains("\\unknownmath"))
+            .expect("wrapped fragment should contain \\unknownmath")
+            + 1;
+        let raw_log = format!(
+            "This is pdfTeX\n\
+             (./diff.tex\n\
+             ! Undefined control sequence.\n\
+             l.{err_line_in_compilable} a &= c \\unknownmath\n\
+             )\n"
+        );
+        let rewritten = rewrite_log_inner(&raw_log, &res.line_map_text);
+        assert!(rewritten.contains("/work/fragment.tex"), "{rewritten}");
+        assert!(
+            rewritten.contains("l.2 a &= c \\unknownmath"),
+            "rewritten log should map to line 2 of fragment.tex:\n{rewritten}"
+        );
     }
 
     #[test]

@@ -4,13 +4,21 @@
   import EditorPane from './components/EditorPane.svelte';
   import PdfPreview from './components/PdfPreview.svelte';
   import DiffSourcePane from './components/DiffSourcePane.svelte';
-  import DiagnosticsPanel from './components/DiagnosticsPanel.svelte';
-  import { importUploadedFiles } from './lib/archive';
+  import DiagnosticsPanel, { type DiagnosticJumpInfo } from './components/DiagnosticsPanel.svelte';
+  import {
+    createZipArchive,
+    importDroppedDataTransfer,
+    importUploadedFiles,
+    validateProjectLimits,
+    type ImportUploadResult,
+  } from './lib/archive';
+  import { resolveActiveBibPathsForTree, supplementBibFiles } from './lib/bib-merge';
   import { DiffClient } from './lib/difftexr-client';
-  import { TexCompiler } from './lib/busytex';
+  import { TexCompiler, collectReachableTexSources } from './lib/busytex';
   import { DEMO_PRESETS } from './lib/examples';
   import {
     DEFAULT_DIFF_OPTIONS,
+    type BibBackend,
     type BusyTexStage,
     type Diagnostic,
     type DiffOptions,
@@ -21,9 +29,50 @@
   } from './lib/types';
 
   const THEME_STORAGE_KEY = 'difftexr-theme';
+  const CUSTOM_PRESET_ID = 'custom';
   const DIFF_DEBOUNCE_MS = 150;
   const COMPILE_DEBOUNCE_MS = 800;
   const COLOR_COMPILE_DEBOUNCE_MS = 450;
+
+  interface DiffProjectSnapshot {
+    revision: number;
+    result: DiffResult;
+    oldSnap: ProjectTree;
+    newSnap: ProjectTree;
+    mainDir: string;
+    outputName: string;
+  }
+
+  type ResolvedDiagnosticTarget =
+    | { kind: 'project-file'; path: string; line: number; label: string }
+    | { kind: 'diff-source'; line: number; label: string };
+
+  const RESERVED_JOB_EXTS = [
+    'tex',
+    'ltx',
+    'pdf',
+    'bbl',
+    'aux',
+    'log',
+    'blg',
+    'bcf',
+    'run.xml',
+    'out',
+    'toc',
+    'lof',
+    'lot',
+    'fls',
+    'fdb_latexmk',
+    'idx',
+    'ind',
+    'ilg',
+    'nav',
+    'snm',
+    'vrb',
+    'xdv',
+    'dvi',
+    'synctex.gz',
+  ] as const;
 
   function cloneProjectTree(tree: ProjectTree): ProjectTree {
     return {
@@ -33,9 +82,205 @@
         path: f.path,
         kind: f.kind,
         text: f.text,
-        bytes: f.bytes ? new Uint8Array(f.bytes) : undefined,
+        // ProjectFile.bytes are treated as immutable (replaced on upload, cloned only at worker dispatch),
+        // avoiding megabytes of redundant buffer copies on every keystroke or option change.
+        bytes: f.bytes,
       })),
     };
+  }
+
+  function getMainDir(mainFile: string): string {
+    const lastSlash = mainFile.lastIndexOf('/');
+    return lastSlash >= 0 ? mainFile.slice(0, lastSlash) : '';
+  }
+
+  function hasPathOrPrefixCollision(
+    existingPaths: Iterable<string>,
+    candidatePath: string,
+  ): boolean {
+    const candLower = candidatePath.toLowerCase();
+    for (const p of existingPaths) {
+      const fLower = p.toLowerCase();
+      if (
+        fLower === candLower ||
+        fLower.startsWith(`${candLower}/`) ||
+        candLower.startsWith(`${fLower}/`)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function chooseOutputName(tree: ProjectTree): {
+    mainDir: string;
+    outputName: string;
+    mainTexPath: string;
+  } {
+    const mainDir = getMainDir(tree.mainFile);
+    const joinMain = (name: string) => (mainDir ? `${mainDir}/${name}` : name);
+    const existingPaths = tree.files.map((f) => f.path);
+
+    if (mainDir) {
+      const mainDirLower = mainDir.toLowerCase();
+      for (const p of existingPaths) {
+        const fLower = p.toLowerCase();
+        if (fLower === mainDirLower || mainDirLower.startsWith(`${fLower}/`)) {
+          throw new Error(
+            `Conflicting file and directory path in project: "${p}" conflicts with "${mainDir}"`,
+          );
+        }
+      }
+    }
+
+    const stemCollides = (stem: string): boolean => {
+      const lowerStem = stem.toLowerCase();
+      if (
+        lowerStem.startsWith('difftexr-old-images') ||
+        lowerStem.startsWith('__difftexr_old_images')
+      ) {
+        return true;
+      }
+
+      if (hasPathOrPrefixCollision(existingPaths, joinMain(stem))) {
+        return true;
+      }
+      for (const ext of RESERVED_JOB_EXTS) {
+        if (hasPathOrPrefixCollision(existingPaths, joinMain(`${stem}.${ext}`))) {
+          return true;
+        }
+      }
+
+      const reservedSegmentNames = new Set<string>([
+        lowerStem,
+        ...RESERVED_JOB_EXTS.map((ext) => `${lowerStem}.${ext}`),
+      ]);
+
+      for (const p of existingPaths) {
+        for (const seg of p.split('/')) {
+          if (reservedSegmentNames.has(seg.toLowerCase())) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    let stem = 'diff';
+    if (stemCollides(stem)) {
+      stem = '__difftexr_diff';
+      let suffix = 2;
+      let attempts = 0;
+      const maxAttempts = tree.files.length + 128;
+      while (stemCollides(stem)) {
+        attempts += 1;
+        if (attempts > maxAttempts) {
+          throw new Error(
+            `Unable to select a collision-free diff output filename in "${mainDir || '/'}"`,
+          );
+        }
+        stem = `__difftexr_diff_${suffix}`;
+        suffix += 1;
+      }
+    }
+
+    const outputName = `${stem}.tex`;
+    return {
+      mainDir,
+      outputName,
+      mainTexPath: joinMain(outputName),
+    };
+  }
+
+  function collectTexSourcesForBib(snap: DiffProjectSnapshot): string[] {
+    const mappedTextFiles = snap.newSnap.files
+      .filter((f) => f.kind === 'text')
+      .map((f) => ({
+        path: f.path,
+        content: f.text ?? '',
+      }));
+    const mainEntry = snap.newSnap.files.find((f) => f.path === snap.newSnap.mainFile);
+    const newMainText = mainEntry?.kind === 'text' ? (mainEntry.text ?? '') : '';
+    const mainTexPath = snap.mainDir ? `${snap.mainDir}/${snap.outputName}` : snap.outputName;
+
+    return [
+      ...collectReachableTexSources(snap.result.compilableText, mappedTextFiles, mainTexPath),
+      ...collectReachableTexSources(newMainText, mappedTextFiles, snap.newSnap.mainFile),
+    ];
+  }
+
+  function resolvePregeneratedMainBbl(
+    snap: DiffProjectSnapshot,
+    requestedBibBackend: BibBackend,
+  ): {
+    outputBblPath: string;
+    content: string;
+    effectiveBibBackend: BibBackend;
+  } | null {
+    const mainBase = snap.newSnap.mainFile.slice(snap.newSnap.mainFile.lastIndexOf('/') + 1);
+    const mainStem = mainBase.replace(/\.(tex|ltx)$/i, '');
+    if (!mainStem) return null;
+
+    const mainBblPath = snap.mainDir ? `${snap.mainDir}/${mainStem}.bbl` : `${mainStem}.bbl`;
+    const preBbl = snap.newSnap.files.find((f) => f.path === mainBblPath && f.kind === 'text');
+    if (!preBbl) return null;
+
+    const hasBibDatabase = snap.newSnap.files.some(
+      (f) => f.kind === 'text' && f.path.toLowerCase().endsWith('.bib'),
+    );
+    if (hasBibDatabase && requestedBibBackend !== 'none') {
+      return null;
+    }
+
+    const outputStem = snap.outputName.replace(/\.(tex|ltx)$/i, '');
+    const outputBblPath = snap.mainDir ? `${snap.mainDir}/${outputStem}.bbl` : `${outputStem}.bbl`;
+    return {
+      outputBblPath,
+      content: preBbl.text ?? '',
+      effectiveBibBackend:
+        !hasBibDatabase && requestedBibBackend === 'auto' ? 'none' : requestedBibBackend,
+    };
+  }
+
+  function collapseRelativePath(baseDir: string, rawRel: string): string | null {
+    let cleaned = rawRel.trim().replace(/^"+|"+$/g, '').replace(/\\/g, '/');
+    if (!cleaned) return null;
+
+    let effectiveBase = baseDir;
+    if (cleaned.startsWith('/home/web_user/project_dir/')) {
+      cleaned = cleaned.slice('/home/web_user/project_dir/'.length);
+      effectiveBase = '';
+    } else if (cleaned.startsWith('/work/')) {
+      cleaned = cleaned.slice('/work/'.length);
+      effectiveBase = '';
+    } else if (cleaned.startsWith('/')) {
+      return null;
+    }
+
+    const combined = effectiveBase ? `${effectiveBase}/${cleaned}` : cleaned;
+    const segments = combined.split('/');
+    const stack: string[] = [];
+
+    for (const seg of segments) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (stack.length === 0) return null;
+        stack.pop();
+        continue;
+      }
+      stack.push(seg);
+    }
+
+    return stack.length > 0 ? stack.join('/') : null;
+  }
+
+  function formatSkippedFilesNotice(skippedFiles: string[]): string | null {
+    if (!skippedFiles || skippedFiles.length === 0) return null;
+    const preview = skippedFiles.slice(0, 3).join(', ');
+    const extra = skippedFiles.length > 3 ? ` (+${skippedFiles.length - 3} more)` : '';
+    return `Skipped ${skippedFiles.length} ignored ${
+      skippedFiles.length === 1 ? 'file' : 'files'
+    }: ${preview}${extra}`;
   }
 
   const initialPreset = DEMO_PRESETS[0];
@@ -51,19 +296,30 @@
     manualTheme ?? (systemDark ? 'dark' : 'light'),
   );
 
-  // Project trees & diff options state
-  let selectedPresetId = $state(initialPreset.id);
+  // Project trees, editor identity keys, & diff options state
+  let selectedPresetId = $state<string>(initialPreset.id);
   let oldProject = $state<ProjectTree>(cloneProjectTree(initialPreset.oldProject));
   let newProject = $state<ProjectTree>(cloneProjectTree(initialPreset.newProject));
+  let oldProjectKey = $state(1);
+  let newProjectKey = $state(1);
   let oldActiveFile = $state(initialPreset.oldProject.mainFile);
   let newActiveFile = $state(initialPreset.newProject.mainFile);
   let oldImportError = $state<string | null>(null);
   let newImportError = $state<string | null>(null);
+  let oldImportNotice = $state<string | null>(null);
+  let newImportNotice = $state<string | null>(null);
 
   let options = $state<DiffOptions>({
     ...DEFAULT_DIFF_OPTIONS,
     ...initialPreset.defaultOptions,
   });
+
+  // Monotonic revision tracking across source/options, WASM diff, and BusyTeX PDF
+  let sourceRevision = $state(1);
+  let diffRevision = $state(0);
+  let pdfRevision = $state(0);
+  let pdfEngine = $state<EngineKind>('pdflatex');
+  let pdfBibBackend = $state<BibBackend>('auto');
 
   // Layout state
   let editorLayout = $state<'stacked' | 'side-by-side'>('stacked');
@@ -74,8 +330,10 @@
   let wasmVersion = $state<string | null>(null);
   let isDiffing = $state(false);
   let diffResult = $state<DiffResult | null>(null);
+  let diffProjectSnapshot = $state<DiffProjectSnapshot | null>(null);
   let diffMs = $state<number | null>(null);
   let diffError = $state<string | null>(null);
+  let diffErrorRevision = $state(0);
 
   // BusyTeX compilation state
   let busyTexStage = $state<BusyTexStage>('idle');
@@ -84,6 +342,7 @@
   let isCompiling = $state(false);
   let engine = $state<EngineKind>('pdflatex');
   let supportedEngines = $state<EngineKind[]>(['pdflatex']);
+  let bibBackend = $state<BibBackend>('auto');
   let autoCompile = $state(true);
 
   let latestPdfBytes = $state<Uint8Array | null>(null);
@@ -93,15 +352,45 @@
   let rewrittenLog = $state('');
   let diagnostics = $state<Diagnostic[]>([]);
 
+  let isPdfStale = $derived(
+    Boolean(
+      latestPdfBytes &&
+        (pdfRevision !== sourceRevision ||
+          pdfEngine !== engine ||
+          pdfBibBackend !== bibBackend),
+    ),
+  );
+  let hasFreshDiff = $derived(
+    Boolean(diffResult && diffProjectSnapshot && !diffError && diffRevision === sourceRevision),
+  );
+  let activeOutputName = $derived.by(() => {
+    if (diffProjectSnapshot?.outputName) {
+      return diffProjectSnapshot.outputName;
+    }
+    try {
+      return chooseOutputName(newProject).outputName;
+    } catch {
+      return 'diff.tex';
+    }
+  });
+
   let newEditorRef = $state<ReturnType<typeof EditorPane> | undefined>(undefined);
+  let diffSourceRef = $state<ReturnType<typeof DiffSourcePane> | undefined>(undefined);
 
   const diffClient = new DiffClient();
   const texCompiler = new TexCompiler();
 
   let diffSeq = 0;
   let compileSeq = 0;
+  let oldImportGen = 0;
+  let newImportGen = 0;
+  let oldEditGen = 0;
+  let newEditGen = 0;
+  let initInFlight = false;
   let unmounted = false;
-  let compilePendingAfterInit = false;
+  let pendingCompileAfterInit: 'manual' | 'auto' | null = null;
+  let inFlightCompileKey: string | null = null;
+  let activeDiffEntry: { seq: number; revision: number; promise: Promise<boolean> } | null = null;
 
   let diffTimer: ReturnType<typeof setTimeout> | undefined;
   let compileTimer: ReturnType<typeof setTimeout> | undefined;
@@ -145,45 +434,92 @@
     }
   }
 
+  function clearCompilationOutputs(): void {
+    clearCompileTimer();
+    if (pendingCompileAfterInit === 'auto') {
+      pendingCompileAfterInit = null;
+    }
+    compileSeq += 1;
+    inFlightCompileKey = null;
+    isCompiling = false;
+    latestPdfBytes = null;
+    pdfRevision = 0;
+    compileMs = null;
+    compileError = null;
+    diagnostics = [];
+    rawLog = '';
+    rewrittenLog = '';
+  }
+
   type PostDiffCompilePolicy =
     | { kind: 'none' }
-    | { kind: 'immediate' }
-    | { kind: 'debounced'; delayMs: number };
+    | { kind: 'auto-immediate' }
+    | { kind: 'auto-debounced'; delayMs: number };
 
-  async function runDiffNow(compilePolicy: PostDiffCompilePolicy): Promise<boolean> {
+  function runDiffNow(compilePolicy: PostDiffCompilePolicy): Promise<boolean> {
     clearDiffTimer();
+    const targetRevision = sourceRevision;
     const mySeq = ++diffSeq;
     isDiffing = true;
 
     const oldSnap = cloneProjectTree(oldProject);
     const newSnap = cloneProjectTree(newProject);
-    const optsSnap: DiffOptions = {
-      ...options,
-      textCommands: [...options.textCommands],
-    };
 
-    try {
-      const res = await diffClient.diffProject(oldSnap, newSnap, optsSnap);
-      if (unmounted || mySeq !== diffSeq) return false;
+    const promise = (async (): Promise<boolean> => {
+      try {
+        const { mainDir, outputName } = chooseOutputName(newSnap);
+        const optsSnap: DiffOptions = {
+          ...options,
+          textCommands: [...options.textCommands],
+          outputName,
+        };
 
-      diffResult = res;
-      diffMs = res.diffMs;
-      diffError = null;
-      isDiffing = false;
+        const res = await diffClient.diffProject(oldSnap, newSnap, optsSnap);
+        if (unmounted || mySeq !== diffSeq || targetRevision !== sourceRevision) {
+          return false;
+        }
 
-      if (compilePolicy.kind === 'immediate') {
-        scheduleCompile(0);
-      } else if (compilePolicy.kind === 'debounced' && autoCompile) {
-        scheduleCompile(compilePolicy.delayMs);
+        diffResult = res;
+        diffRevision = targetRevision;
+        diffProjectSnapshot = {
+          revision: targetRevision,
+          result: res,
+          oldSnap,
+          newSnap,
+          mainDir,
+          outputName,
+        };
+        diffMs = res.diffMs;
+        diffError = null;
+        diffErrorRevision = 0;
+        isDiffing = false;
+
+        if (compilePolicy.kind === 'auto-immediate' && autoCompile) {
+          scheduleAutoCompile(0);
+        } else if (compilePolicy.kind === 'auto-debounced' && autoCompile) {
+          scheduleAutoCompile(compilePolicy.delayMs);
+        }
+        return true;
+      } catch (err) {
+        if (unmounted || mySeq !== diffSeq || targetRevision !== sourceRevision) {
+          return false;
+        }
+        diffError = err instanceof Error ? err.message : String(err);
+        diffErrorRevision = targetRevision;
+        diffResult = null;
+        diffProjectSnapshot = null;
+        isDiffing = false;
+        clearCompileTimer();
+        return false;
+      } finally {
+        if (activeDiffEntry?.seq === mySeq) {
+          activeDiffEntry = null;
+        }
       }
-      return true;
-    } catch (err) {
-      if (unmounted || mySeq !== diffSeq) return false;
-      diffError = err instanceof Error ? err.message : String(err);
-      isDiffing = false;
-      clearCompileTimer();
-      return false;
-    }
+    })();
+
+    activeDiffEntry = { seq: mySeq, revision: targetRevision, promise };
+    return promise;
   }
 
   function scheduleDiff(delayMs: number, compilePolicy: PostDiffCompilePolicy): void {
@@ -198,76 +534,177 @@
     }, delayMs);
   }
 
-  function scheduleCompile(delayMs: number): void {
+  function scheduleAutoCompile(delayMs: number): void {
     clearCompileTimer();
+    if (!autoCompile) return;
     if (delayMs <= 0) {
-      void runCompileNow();
+      void runCompileNow('auto');
       return;
     }
     compileTimer = setTimeout(() => {
       compileTimer = undefined;
-      void runCompileNow();
+      if (autoCompile) {
+        void runCompileNow('auto');
+      }
     }, delayMs);
   }
 
-  async function runCompileNow(): Promise<void> {
-    clearCompileTimer();
+  function buildCompilationAdditionalFiles(
+    snap: DiffProjectSnapshot,
+    requestedBibBackend: BibBackend,
+  ): {
+    additionalFiles: Array<{ path: string; content: string | Uint8Array }>;
+    effectiveBibBackend: BibBackend;
+  } {
+    const texSources = collectTexSourcesForBib(snap);
+    const { hasExplicitRefs, activePaths } = resolveActiveBibPathsForTree(
+      snap.newSnap,
+      texSources,
+    );
+    const isInactiveBibPath = (filePath: string): boolean => {
+      if (!hasExplicitRefs || !/\.bib$/i.test(filePath)) {
+        return false;
+      }
+      const norm = collapseRelativePath('', filePath) ?? filePath;
+      return !activePaths.has(norm);
+    };
 
-    // Flush any pending edit diff first so PDF never compiles stale LaTeX
-    if (diffTimer !== undefined) {
-      const ok = await runDiffNow({ kind: 'none' });
-      if (!ok) return;
+    const bibOverrides = new Map<string, string>();
+    for (const item of supplementBibFiles(snap.oldSnap, snap.newSnap, texSources)) {
+      if (isInactiveBibPath(item.path)) continue;
+      bibOverrides.set(item.path, item.content);
     }
 
-    if (!diffResult || diffError) {
+    const additionalFiles: Array<{ path: string; content: string | Uint8Array }> = [];
+    const seenPaths = new Set<string>();
+
+    for (const f of snap.newSnap.files) {
+      if (isInactiveBibPath(f.path)) {
+        continue;
+      }
+      seenPaths.add(f.path);
+      if (f.kind === 'text') {
+        additionalFiles.push({
+          path: f.path,
+          content: bibOverrides.get(f.path) ?? f.text ?? '',
+        });
+      } else {
+        additionalFiles.push({
+          path: f.path,
+          content: f.bytes ?? new Uint8Array(),
+        });
+      }
+    }
+
+    for (const [bibPath, bibContent] of bibOverrides.entries()) {
+      if (isInactiveBibPath(bibPath)) continue;
+      if (!seenPaths.has(bibPath)) {
+        seenPaths.add(bibPath);
+        additionalFiles.push({
+          path: bibPath,
+          content: bibContent,
+        });
+      }
+    }
+
+    const preBbl = resolvePregeneratedMainBbl(snap, requestedBibBackend);
+    if (preBbl && !hasPathOrPrefixCollision(seenPaths, preBbl.outputBblPath)) {
+      seenPaths.add(preBbl.outputBblPath);
+      additionalFiles.push({
+        path: preBbl.outputBblPath,
+        content: preBbl.content,
+      });
+    }
+
+    for (const img of snap.result.oldImages) {
+      const imgPath = snap.mainDir ? `${snap.mainDir}/${img.path}` : img.path;
+      if (hasPathOrPrefixCollision(seenPaths, imgPath)) {
+        continue;
+      }
+      seenPaths.add(imgPath);
+      additionalFiles.push({
+        path: imgPath,
+        content: img.bytes,
+      });
+    }
+
+    return {
+      additionalFiles,
+      effectiveBibBackend: preBbl ? preBbl.effectiveBibBackend : requestedBibBackend,
+    };
+  }
+
+  async function runCompileNow(origin: 'manual' | 'auto' = 'manual'): Promise<void> {
+    clearCompileTimer();
+    if (origin === 'auto' && !autoCompile) {
+      return;
+    }
+
+    // Ensure a completed diff exists for the current sourceRevision before compiling
+    let syncAttempts = 0;
+    while ((diffRevision !== sourceRevision || !diffProjectSnapshot) && syncAttempts < 8) {
+      syncAttempts += 1;
+      if (unmounted) return;
+      if (origin === 'auto' && !autoCompile) return;
+      if (diffError && diffErrorRevision === sourceRevision) return;
+
+      if (diffTimer !== undefined) {
+        const ok = await runDiffNow({ kind: 'none' });
+        if (!ok && diffError && diffErrorRevision === sourceRevision) return;
+      } else if (activeDiffEntry && activeDiffEntry.revision === sourceRevision) {
+        const ok = await activeDiffEntry.promise;
+        if (!ok && diffError && diffErrorRevision === sourceRevision) return;
+      } else {
+        const ok = await runDiffNow({ kind: 'none' });
+        if (!ok && diffError && diffErrorRevision === sourceRevision) return;
+      }
+    }
+
+    if (unmounted) return;
+    if (origin === 'auto' && !autoCompile) return;
+    if (
+      !diffProjectSnapshot ||
+      (diffError && diffErrorRevision === sourceRevision) ||
+      diffProjectSnapshot.revision !== sourceRevision
+    ) {
       return;
     }
 
     if (!texReady) {
-      compilePendingAfterInit = true;
-      if (busyTexStage === 'error') {
+      pendingCompileAfterInit =
+        origin === 'manual' ? 'manual' : (pendingCompileAfterInit ?? 'auto');
+      if (!initInFlight) {
         void initBusyTex();
       }
       return;
     }
 
-    const myCompileSeq = ++compileSeq;
-    isCompiling = true;
-
-    const currentDiff = diffResult;
-    const currentNewProject = newProject;
-    const sourceToCompile = currentDiff.compilableText;
-    const lineMapText = currentDiff.lineMapText;
+    const snap = diffProjectSnapshot;
+    const targetRevision = snap.revision;
     const activeEngine = engine;
-
-    const lastSlash = currentNewProject.mainFile.lastIndexOf('/');
-    const mainDir = lastSlash >= 0 ? currentNewProject.mainFile.slice(0, lastSlash) : '';
-    const mainTexPath = mainDir ? `${mainDir}/diff.tex` : 'diff.tex';
-
-    const additionalFiles: Array<{ path: string; content: string | Uint8Array }> =
-      currentNewProject.files.map((f) => ({
-        path: f.path,
-        content:
-          f.kind === 'text'
-            ? (f.text ?? '')
-            : f.bytes
-              ? new Uint8Array(f.bytes)
-              : new Uint8Array(),
-      }));
-
-    for (const img of currentDiff.oldImages) {
-      additionalFiles.push({
-        path: mainDir ? `${mainDir}/${img.path}` : img.path,
-        content: new Uint8Array(img.bytes),
-      });
+    const activeBibBackend = bibBackend;
+    const compileKey = `${targetRevision}:${activeEngine}:${activeBibBackend}`;
+    if (origin === 'auto' && isCompiling && inFlightCompileKey === compileKey) {
+      return;
     }
 
+    const mainTexPath = snap.mainDir ? `${snap.mainDir}/${snap.outputName}` : snap.outputName;
+    const { additionalFiles, effectiveBibBackend } = buildCompilationAdditionalFiles(
+      snap,
+      activeBibBackend,
+    );
+
+    const myCompileSeq = ++compileSeq;
+    inFlightCompileKey = compileKey;
+    isCompiling = true;
+
     try {
-      const res = await texCompiler.compile(sourceToCompile, {
+      const res = await texCompiler.compile(snap.result.compilableText, {
         engine: activeEngine,
+        bibBackend: effectiveBibBackend,
         mainTexPath,
         additionalFiles,
-        lineMapText,
+        lineMapText: snap.result.lineMapText,
         rewriteLog: (raw, map) => diffClient.rewriteLog(raw, map),
       });
 
@@ -276,6 +713,13 @@
       }
 
       isCompiling = false;
+      inFlightCompileKey = null;
+
+      // Discard stale completion if source/options moved while BusyTeX was compiling
+      if (targetRevision !== sourceRevision) {
+        return;
+      }
+
       compileMs = res.compileMs;
       rawLog = res.log;
       rewrittenLog = res.rewrittenLog;
@@ -283,6 +727,9 @@
 
       if (res.success && res.pdf) {
         latestPdfBytes = res.pdf;
+        pdfRevision = targetRevision;
+        pdfEngine = activeEngine;
+        pdfBibBackend = activeBibBackend;
         compileError = null;
       } else {
         compileError = res.errorMessage ?? 'LaTeX compilation failed';
@@ -293,28 +740,61 @@
         return;
       }
       isCompiling = false;
+      inFlightCompileKey = null;
+      if (targetRevision !== sourceRevision) {
+        return;
+      }
       compileError = err instanceof Error ? err.message : String(err);
       diagnosticsOpen = true;
     }
   }
 
+  function cancelCompile(): void {
+    clearCompileTimer();
+    pendingCompileAfterInit = null;
+    compileSeq += 1;
+    inFlightCompileKey = null;
+    isCompiling = false;
+    texReady = false;
+    texCompiler.cancel();
+  }
+
   async function initBusyTex(): Promise<void> {
+    if (initInFlight) return;
+    initInFlight = true;
     try {
       await texCompiler.init((stage, detail) => {
         if (unmounted) return;
         busyTexStage = stage;
         busyTexDetail = detail;
+        if (stage === 'idle' || stage === 'error') {
+          texReady = false;
+        } else if (stage === 'ready') {
+          texReady = true;
+        }
       });
       if (unmounted) return;
       texReady = true;
-      if (compilePendingAfterInit || autoCompile) {
-        compilePendingAfterInit = false;
-        void runCompileNow();
+      initInFlight = false;
+
+      const pending = pendingCompileAfterInit;
+      pendingCompileAfterInit = null;
+      if (pending === 'manual') {
+        void runCompileNow('manual');
+      } else if (pending === 'auto' && autoCompile) {
+        void runCompileNow('auto');
       }
     } catch (err) {
+      initInFlight = false;
       if (unmounted) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(msg)) {
+        busyTexStage = 'idle';
+        busyTexDetail = msg;
+        return;
+      }
       busyTexStage = 'error';
-      busyTexDetail = err instanceof Error ? err.message : String(err);
+      busyTexDetail = msg;
     }
   }
 
@@ -343,7 +823,7 @@
       });
 
     // Run initial WASM diff immediately on mount and initialize BusyTeX in parallel
-    void runDiffNow({ kind: 'immediate' });
+    void runDiffNow({ kind: 'auto-immediate' });
     void initBusyTex();
 
     return () => {
@@ -370,6 +850,43 @@
     }
   }
 
+  function getProjectKey(side: Side): number {
+    return side === 'old' ? oldProjectKey : newProjectKey;
+  }
+
+  function bumpProjectKey(side: Side): void {
+    if (side === 'old') {
+      oldProjectKey += 1;
+    } else {
+      newProjectKey += 1;
+    }
+  }
+
+  function nextImportGen(side: Side): number {
+    if (side === 'old') {
+      oldImportGen += 1;
+      return oldImportGen;
+    }
+    newImportGen += 1;
+    return newImportGen;
+  }
+
+  function getImportGen(side: Side): number {
+    return side === 'old' ? oldImportGen : newImportGen;
+  }
+
+  function bumpEditGen(side: Side): void {
+    if (side === 'old') {
+      oldEditGen += 1;
+    } else {
+      newEditGen += 1;
+    }
+  }
+
+  function getEditGen(side: Side): number {
+    return side === 'old' ? oldEditGen : newEditGen;
+  }
+
   function getActiveFile(side: Side): string {
     return side === 'old' ? oldActiveFile : newActiveFile;
   }
@@ -390,37 +907,98 @@
     }
   }
 
-  function handleEditText(side: Side, path: string, nextText: string): void {
-    const proj = getProject(side);
-    setProject(side, {
-      ...proj,
-      files: proj.files.map((f) => (f.path === path ? { ...f, kind: 'text', text: nextText } : f)),
-    });
-    scheduleDiff(DIFF_DEBOUNCE_MS, {
-      kind: 'debounced',
-      delayMs: COMPILE_DEBOUNCE_MS,
-    });
+  function setImportNotice(side: Side, notice: string | null): void {
+    if (side === 'old') {
+      oldImportNotice = notice;
+    } else {
+      newImportNotice = notice;
+    }
   }
 
-  function handleAddFile(side: Side, newFile: ProjectFile): void {
-    const proj = getProject(side);
-    const exists = proj.files.some((f) => f.path === newFile.path);
-    const nextFiles = exists
-      ? proj.files.map((f) => (f.path === newFile.path ? newFile : f))
-      : [...proj.files, newFile];
+  function markCustomProjectMutation(): void {
+    selectedPresetId = CUSTOM_PRESET_ID;
+    sourceRevision += 1;
+  }
 
+  function handleEditText(side: Side, path: string, nextText: string): boolean {
+    const proj = getProject(side);
+    const nextFiles: ProjectFile[] = proj.files.map((f) =>
+      f.path === path ? { ...f, kind: 'text', text: nextText } : f,
+    );
+
+    try {
+      validateProjectLimits(nextFiles);
+    } catch (err) {
+      setImportError(side, err instanceof Error ? err.message : String(err));
+      return false;
+    }
+
+    bumpEditGen(side);
     setProject(side, {
       ...proj,
       files: nextFiles,
     });
-    setActiveFile(side, newFile.path);
-    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+    markCustomProjectMutation();
+    scheduleDiff(DIFF_DEBOUNCE_MS, {
+      kind: 'auto-debounced',
+      delayMs: COMPILE_DEBOUNCE_MS,
+    });
+    return true;
+  }
+
+  function handleAddFile(
+    side: Side,
+    newFile: ProjectFile,
+    expectedProjectKey?: number,
+    expectedExistingFile?: ProjectFile | null,
+  ): void {
+    if (expectedProjectKey !== undefined && expectedProjectKey !== getProjectKey(side)) {
+      return;
+    }
+    const proj = getProject(side);
+    const currentExisting = proj.files.find((f) => f.path === newFile.path) ?? null;
+    if (expectedExistingFile !== undefined && currentExisting !== expectedExistingFile) {
+      return;
+    }
+    const exists = currentExisting !== null;
+    const normalizedFile: ProjectFile =
+      newFile.kind === 'binary'
+        ? {
+            path: newFile.path,
+            kind: 'binary',
+            bytes: newFile.bytes ? new Uint8Array(newFile.bytes) : new Uint8Array(),
+          }
+        : {
+            path: newFile.path,
+            kind: 'text',
+            text: newFile.text ?? '',
+          };
+    const nextFiles = exists
+      ? proj.files.map((f) => (f.path === normalizedFile.path ? normalizedFile : f))
+      : [...proj.files, normalizedFile];
+
+    try {
+      validateProjectLimits(nextFiles);
+    } catch (err) {
+      setImportError(side, err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    bumpEditGen(side);
+    setProject(side, {
+      ...proj,
+      files: nextFiles,
+    });
+    setActiveFile(side, normalizedFile.path);
+    markCustomProjectMutation();
+    void runDiffNow({ kind: 'auto-immediate' });
   }
 
   function handleDeleteFile(side: Side, path: string): void {
     const proj = getProject(side);
     if (path === proj.mainFile || proj.files.length <= 1) return;
 
+    bumpEditGen(side);
     const nextFiles = proj.files.filter((f) => f.path !== path);
     setProject(side, {
       ...proj,
@@ -429,85 +1007,173 @@
     if (getActiveFile(side) === path) {
       setActiveFile(side, proj.mainFile);
     }
-    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+    markCustomProjectMutation();
+    void runDiffNow({ kind: 'auto-immediate' });
   }
 
   function handleSetMainFile(side: Side, path: string): void {
     const proj = getProject(side);
     if (!proj.files.some((f) => f.path === path)) return;
 
+    bumpEditGen(side);
     setProject(side, {
       ...proj,
       mainFile: path,
     });
     setActiveFile(side, path);
-    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+    markCustomProjectMutation();
+    void runDiffNow({ kind: 'auto-immediate' });
   }
 
-  function handleReplaceBinaryFile(side: Side, path: string, bytes: Uint8Array): void {
+  function handleReplaceBinaryFile(
+    side: Side,
+    path: string,
+    bytes: Uint8Array,
+    expectedProjectKey?: number,
+    expectedTargetFile?: ProjectFile,
+  ): void {
+    if (expectedProjectKey !== undefined && expectedProjectKey !== getProjectKey(side)) {
+      return;
+    }
     const proj = getProject(side);
+    const currentTarget = proj.files.find((f) => f.path === path && f.kind === 'binary');
+    if (!currentTarget || (expectedTargetFile && currentTarget !== expectedTargetFile)) {
+      return;
+    }
+    // Immutable buffer replacement: never mutate an existing ProjectFile.bytes in place
+    const immutableBytes = new Uint8Array(bytes);
+    const nextFiles: ProjectFile[] = proj.files.map((f) =>
+      f.path === path
+        ? {
+            path: f.path,
+            kind: 'binary',
+            bytes: immutableBytes,
+          }
+        : f,
+    );
+
+    try {
+      validateProjectLimits(nextFiles);
+    } catch (err) {
+      setImportError(side, err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    bumpEditGen(side);
     setProject(side, {
       ...proj,
-      files: proj.files.map((f) =>
-        f.path === path
-          ? {
-              path: f.path,
-              kind: 'binary',
-              bytes: new Uint8Array(bytes),
-            }
-          : f,
-      ),
+      files: nextFiles,
     });
-    void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+    markCustomProjectMutation();
+    void runDiffNow({ kind: 'auto-immediate' });
+  }
+
+  function applyImportedResult(side: Side, imported: ImportUploadResult): void {
+    let replacedWholeProject = false;
+    let changed = false;
+
+    if (imported.mode === 'archive' && imported.tree) {
+      validateProjectLimits(imported.tree.files);
+      setProject(side, imported.tree);
+      setActiveFile(side, imported.tree.mainFile);
+      bumpProjectKey(side);
+      replacedWholeProject = true;
+      changed = true;
+    } else if (imported.mode === 'files' && imported.addedFiles && imported.addedFiles.length > 0) {
+      const current = getProject(side);
+      const firstAdded = imported.addedFiles[0];
+      const isSingleTexUpload =
+        imported.addedFiles.length === 1 &&
+        firstAdded.kind === 'text' &&
+        /\.(tex|ltx)$/i.test(firstAdded.path);
+
+      if (current.files.length === 1 && isSingleTexUpload) {
+        validateProjectLimits([firstAdded]);
+        // Single .tex dropped onto a single-file project replaces it cleanly
+        setProject(side, {
+          mainFile: firstAdded.path,
+          files: [firstAdded],
+          sourceLabel: imported.label ?? firstAdded.path,
+        });
+        setActiveFile(side, firstAdded.path);
+        bumpProjectKey(side);
+        replacedWholeProject = true;
+        changed = true;
+      } else {
+        // Add or update uploaded files inside the existing project tree, enforcing aggregate project limits
+        const merged = [...current.files];
+        for (const added of imported.addedFiles) {
+          const idx = merged.findIndex((f) => f.path === added.path);
+          if (idx >= 0) {
+            merged[idx] = added;
+          } else {
+            merged.push(added);
+          }
+        }
+        validateProjectLimits(merged);
+        setProject(side, {
+          ...current,
+          files: merged,
+        });
+        setActiveFile(side, firstAdded.path);
+        changed = true;
+      }
+    }
+
+    setImportNotice(side, formatSkippedFilesNotice(imported.skippedFiles));
+
+    if (changed) {
+      bumpEditGen(side);
+      markCustomProjectMutation();
+      if (replacedWholeProject) {
+        clearCompilationOutputs();
+      }
+      void runDiffNow({ kind: 'auto-immediate' });
+    }
   }
 
   async function handleImportFiles(side: Side, files: FileList | File[]): Promise<void> {
+    const myGen = nextImportGen(side);
+    const startEditGen = getEditGen(side);
     setImportError(side, null);
+    setImportNotice(side, null);
     try {
       const imported = await importUploadedFiles(files);
-      if (unmounted) return;
-
-      if (imported.mode === 'archive' && imported.tree) {
-        setProject(side, imported.tree);
-        setActiveFile(side, imported.tree.mainFile);
-      } else if (imported.mode === 'files' && imported.addedFiles && imported.addedFiles.length > 0) {
-        const current = getProject(side);
-        const firstAdded = imported.addedFiles[0];
-        const isSingleTexUpload =
-          imported.addedFiles.length === 1 &&
-          firstAdded.kind === 'text' &&
-          /\.(tex|ltx)$/i.test(firstAdded.path);
-
-        if (current.files.length === 1 && isSingleTexUpload) {
-          // Single .tex dropped onto a single-file project replaces it cleanly
-          setProject(side, {
-            mainFile: firstAdded.path,
-            files: [firstAdded],
-            sourceLabel: imported.label ?? firstAdded.path,
-          });
-          setActiveFile(side, firstAdded.path);
-        } else {
-          // Add or update uploaded files inside the project tree
-          const merged = [...current.files];
-          for (const added of imported.addedFiles) {
-            const idx = merged.findIndex((f) => f.path === added.path);
-            if (idx >= 0) {
-              merged[idx] = added;
-            } else {
-              merged.push(added);
-            }
-          }
-          setProject(side, {
-            ...current,
-            files: merged,
-          });
-          setActiveFile(side, firstAdded.path);
-        }
+      if (unmounted || myGen !== getImportGen(side)) return;
+      if (startEditGen !== getEditGen(side)) {
+        setImportNotice(
+          side,
+          'Upload skipped because the project was edited while unpacking. Re-upload to apply it.',
+        );
+        return;
       }
-
-      void runDiffNow({ kind: autoCompile ? 'immediate' : 'none' });
+      applyImportedResult(side, imported);
     } catch (err) {
-      if (unmounted) return;
+      if (unmounted || myGen !== getImportGen(side)) return;
+      if (startEditGen !== getEditGen(side)) return;
+      setImportError(side, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleImportDataTransfer(side: Side, dt: DataTransfer): Promise<void> {
+    const myGen = nextImportGen(side);
+    const startEditGen = getEditGen(side);
+    setImportError(side, null);
+    setImportNotice(side, null);
+    try {
+      const imported = await importDroppedDataTransfer(dt);
+      if (unmounted || myGen !== getImportGen(side)) return;
+      if (startEditGen !== getEditGen(side)) {
+        setImportNotice(
+          side,
+          'Dropped upload skipped because the project was edited while unpacking. Drop again to apply it.',
+        );
+        return;
+      }
+      applyImportedResult(side, imported);
+    } catch (err) {
+      if (unmounted || myGen !== getImportGen(side)) return;
+      if (startEditGen !== getEditGen(side)) return;
       setImportError(side, err instanceof Error ? err.message : String(err));
     }
   }
@@ -516,6 +1182,14 @@
     const preset = DEMO_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
 
+    // Invalidate any in-flight imports and reset editor states for both sides
+    oldImportGen += 1;
+    newImportGen += 1;
+    oldEditGen += 1;
+    newEditGen += 1;
+    oldProjectKey += 1;
+    newProjectKey += 1;
+
     selectedPresetId = preset.id;
     oldProject = cloneProjectTree(preset.oldProject);
     newProject = cloneProjectTree(preset.newProject);
@@ -523,13 +1197,18 @@
     newActiveFile = preset.newProject.mainFile;
     oldImportError = null;
     newImportError = null;
+    oldImportNotice = null;
+    newImportNotice = null;
     options = {
       ...DEFAULT_DIFF_OPTIONS,
       ...preset.defaultOptions,
     };
 
-    // Immediate diff + immediate compile on preset switch
-    void runDiffNow({ kind: 'immediate' });
+    sourceRevision += 1;
+    clearCompilationOutputs();
+
+    // Immediate diff; auto-compile runs only when Auto PDF is enabled
+    void runDiffNow({ kind: 'auto-immediate' });
   }
 
   function handleUpdateOption<K extends keyof DiffOptions>(key: K, value: DiffOptions[K]): void {
@@ -537,17 +1216,17 @@
       ...options,
       [key]: value,
     };
+    sourceRevision += 1;
 
     const isTextColorInput = key === 'addColor' || key === 'delColor';
     if (isTextColorInput) {
-      // Immediate WASM validation/diff; short debounce before PDF compile while typing color names
       void runDiffNow({
-        kind: autoCompile ? 'debounced' : 'none',
+        kind: 'auto-debounced',
         delayMs: COLOR_COMPILE_DEBOUNCE_MS,
       });
     } else {
       void runDiffNow({
-        kind: autoCompile ? 'immediate' : 'none',
+        kind: 'auto-immediate',
       });
     }
   }
@@ -555,16 +1234,26 @@
   function handleSelectEngine(nextEngine: EngineKind): void {
     engine = nextEngine;
     if (autoCompile) {
-      scheduleCompile(0);
+      scheduleAutoCompile(0);
+    }
+  }
+
+  function handleSelectBibBackend(nextBackend: BibBackend): void {
+    bibBackend = nextBackend;
+    if (autoCompile) {
+      scheduleAutoCompile(0);
     }
   }
 
   function handleToggleAutoCompile(enabled: boolean): void {
     autoCompile = enabled;
     if (enabled) {
-      scheduleCompile(0);
+      scheduleAutoCompile(0);
     } else {
       clearCompileTimer();
+      if (pendingCompileAfterInit === 'auto') {
+        pendingCompileAfterInit = null;
+      }
     }
   }
 
@@ -580,11 +1269,84 @@
   }
 
   function downloadDiffTex(): void {
-    if (!diffResult) return;
-    const blob = new Blob([diffResult.text], {
+    if (!diffProjectSnapshot || diffError || diffRevision !== sourceRevision) return;
+    const blob = new Blob([diffProjectSnapshot.result.text], {
       type: 'application/x-tex;charset=utf-8',
     });
     triggerBlobDownload(blob, 'diff.tex');
+  }
+
+  function downloadProjectZip(): void {
+    const snap = diffProjectSnapshot;
+    if (!snap || diffError || diffRevision !== sourceRevision) return;
+
+    const texSources = collectTexSourcesForBib(snap);
+    const bibOverrides = new Map<string, string>();
+    for (const item of supplementBibFiles(snap.oldSnap, snap.newSnap, texSources)) {
+      bibOverrides.set(item.path, item.content);
+    }
+
+    const filesMap = new Map<string, ProjectFile>();
+    for (const f of snap.newSnap.files) {
+      if (f.kind === 'text') {
+        filesMap.set(f.path, {
+          path: f.path,
+          kind: 'text',
+          text: bibOverrides.get(f.path) ?? f.text ?? '',
+        });
+      } else {
+        filesMap.set(f.path, {
+          path: f.path,
+          kind: 'binary',
+          bytes: f.bytes ?? new Uint8Array(),
+        });
+      }
+    }
+
+    for (const [bibPath, bibContent] of bibOverrides.entries()) {
+      if (!filesMap.has(bibPath)) {
+        filesMap.set(bibPath, {
+          path: bibPath,
+          kind: 'text',
+          text: bibContent,
+        });
+      }
+    }
+
+    const preBbl = resolvePregeneratedMainBbl(snap, bibBackend);
+    if (preBbl && !hasPathOrPrefixCollision(filesMap.keys(), preBbl.outputBblPath)) {
+      filesMap.set(preBbl.outputBblPath, {
+        path: preBbl.outputBblPath,
+        kind: 'text',
+        text: preBbl.content,
+      });
+    }
+
+    for (const img of snap.result.oldImages) {
+      const imgPath = snap.mainDir ? `${snap.mainDir}/${img.path}` : img.path;
+      if (hasPathOrPrefixCollision(filesMap.keys(), imgPath)) {
+        continue;
+      }
+      filesMap.set(imgPath, {
+        path: imgPath,
+        kind: 'binary',
+        bytes: img.bytes,
+      });
+    }
+
+    const diffPath = snap.mainDir ? `${snap.mainDir}/${snap.outputName}` : snap.outputName;
+    filesMap.set(diffPath, {
+      path: diffPath,
+      kind: 'text',
+      text: snap.result.compilableText,
+    });
+
+    const zipBytes = createZipArchive({
+      mainFile: diffPath,
+      files: Array.from(filesMap.values()),
+    });
+    const blob = new Blob([new Uint8Array(zipBytes)], { type: 'application/zip' });
+    triggerBlobDownload(blob, 'difftexr-project.zip');
   }
 
   function downloadDiffPdf(): void {
@@ -594,20 +1356,77 @@
     triggerBlobDownload(blob, 'diff.pdf');
   }
 
-  async function jumpToLocation(file: string | null, line: number): Promise<void> {
-    if (file) {
-      const normalized = file.replace(/^\.\/+/, '');
-      const match = newProject.files.find(
-        (f) => f.path === file || f.path === normalized,
-      );
-      if (match) {
-        newActiveFile = match.path;
-      } else if (normalized === 'new.tex' && newProject.files.length === 1) {
-        newActiveFile = newProject.mainFile;
+  function resolveDiagnosticTarget(
+    rawFile: string | null,
+    line: number,
+  ): ResolvedDiagnosticTarget | null {
+    if (!Number.isFinite(line) || line < 1 || rawFile === null) {
+      return null;
+    }
+
+    const cleaned = rawFile.trim().replace(/^"+|"+$/g, '').replace(/\\/g, '/');
+    if (!cleaned) {
+      return null;
+    }
+
+    const canonical = collapseRelativePath('', cleaned);
+    if (!canonical) {
+      return null;
+    }
+
+    const mainDir = getMainDir(newProject.mainFile);
+    const outName = activeOutputName;
+    const generatedDiffPath = mainDir ? `${mainDir}/${outName}` : outName;
+    if (canonical === generatedDiffPath) {
+      return {
+        kind: 'diff-source',
+        line,
+        label: `${generatedDiffPath}:${line}`,
+      };
+    }
+
+    for (const f of newProject.files) {
+      if (f.kind === 'text' && f.path === canonical) {
+        return {
+          kind: 'project-file',
+          path: f.path,
+          line,
+          label: `${f.path}:${line}`,
+        };
       }
     }
+
+    // Unknown or non-editable location (e.g. TeX Live package, generated .aux, missing file): not clickable
+    return null;
+  }
+
+  function resolveJumpTargetInfo(file: string | null, line: number): DiagnosticJumpInfo | null {
+    const resolved = resolveDiagnosticTarget(file, line);
+    if (!resolved) return null;
+    return {
+      label: resolved.label,
+      hint: resolved.kind === 'diff-source' ? 'Diff →' : 'Jump →',
+    };
+  }
+
+  async function jumpToLocation(file: string | null, line: number): Promise<void> {
+    const resolved = resolveDiagnosticTarget(file, line);
+    if (!resolved) {
+      return;
+    }
+
+    if (resolved.kind === 'diff-source') {
+      if (outputTab === 'pdf') {
+        outputTab = 'source';
+      }
+      await tick();
+      await diffSourceRef?.scrollToLine(resolved.line, true);
+      return;
+    }
+
+    newActiveFile = resolved.path;
     await tick();
-    newEditorRef?.scrollToLine(line);
+    newEditorRef?.scrollToLine(resolved.line);
   }
 </script>
 
@@ -625,16 +1444,22 @@
     {isCompiling}
     {engine}
     {supportedEngines}
+    {bibBackend}
     {autoCompile}
-    canDownloadTex={Boolean(diffResult)}
+    canDownloadTex={hasFreshDiff}
+    canDownloadZip={hasFreshDiff}
     canDownloadPdf={Boolean(latestPdfBytes)}
+    {isPdfStale}
     theme={effectiveTheme}
     onselectPreset={handleSelectPreset}
     onupdateOption={handleUpdateOption}
     onselectEngine={handleSelectEngine}
+    onselectBibBackend={handleSelectBibBackend}
     ontoggleAutoCompile={handleToggleAutoCompile}
-    oncompile={() => void runCompileNow()}
+    oncompile={() => void runCompileNow('manual')}
+    oncancelCompile={cancelCompile}
     ondownloadTex={downloadDiffTex}
+    ondownloadZip={downloadProjectZip}
     ondownloadPdf={downloadDiffPdf}
     ontoggleTheme={toggleTheme}
   />
@@ -649,6 +1474,7 @@
             type="button"
             class="ctrl-btn compact"
             class:active={editorLayout === 'stacked'}
+            aria-pressed={editorLayout === 'stacked'}
             onclick={() => (editorLayout = 'stacked')}
           >
             Stacked
@@ -657,6 +1483,7 @@
             type="button"
             class="ctrl-btn compact"
             class:active={editorLayout === 'side-by-side'}
+            aria-pressed={editorLayout === 'side-by-side'}
             onclick={() => (editorLayout = 'side-by-side')}
           >
             Side-by-Side
@@ -669,36 +1496,48 @@
           title="Old .tex"
           subtitle="baseline"
           project={oldProject}
+          projectKey={oldProjectKey}
           activeFilePath={oldActiveFile}
           theme={effectiveTheme}
           testId="old-editor-pane"
           importError={oldImportError}
+          importNotice={oldImportNotice}
           onclearImportError={() => (oldImportError = null)}
+          onclearImportNotice={() => (oldImportNotice = null)}
           onselectFile={(path) => (oldActiveFile = path)}
           oneditText={(path, text) => handleEditText('old', path, text)}
-          onaddFile={(file) => handleAddFile('old', file)}
+          onaddFile={(file, expectedKey, expectedExisting) =>
+            handleAddFile('old', file, expectedKey, expectedExisting)}
           ondeleteFile={(path) => handleDeleteFile('old', path)}
           onsetMainFile={(path) => handleSetMainFile('old', path)}
-          onreplaceBinaryFile={(path, bytes) => handleReplaceBinaryFile('old', path, bytes)}
+          onreplaceBinaryFile={(path, bytes, expectedKey, expectedTarget) =>
+            handleReplaceBinaryFile('old', path, bytes, expectedKey, expectedTarget)}
           onimportFiles={(files) => void handleImportFiles('old', files)}
+          onimportDataTransfer={(dt) => void handleImportDataTransfer('old', dt)}
         />
         <EditorPane
           bind:this={newEditorRef}
           title="New .tex"
           subtitle="revised"
           project={newProject}
+          projectKey={newProjectKey}
           activeFilePath={newActiveFile}
           theme={effectiveTheme}
           testId="new-editor-pane"
           importError={newImportError}
+          importNotice={newImportNotice}
           onclearImportError={() => (newImportError = null)}
+          onclearImportNotice={() => (newImportNotice = null)}
           onselectFile={(path) => (newActiveFile = path)}
           oneditText={(path, text) => handleEditText('new', path, text)}
-          onaddFile={(file) => handleAddFile('new', file)}
+          onaddFile={(file, expectedKey, expectedExisting) =>
+            handleAddFile('new', file, expectedKey, expectedExisting)}
           ondeleteFile={(path) => handleDeleteFile('new', path)}
           onsetMainFile={(path) => handleSetMainFile('new', path)}
-          onreplaceBinaryFile={(path, bytes) => handleReplaceBinaryFile('new', path, bytes)}
+          onreplaceBinaryFile={(path, bytes, expectedKey, expectedTarget) =>
+            handleReplaceBinaryFile('new', path, bytes, expectedKey, expectedTarget)}
           onimportFiles={(files) => void handleImportFiles('new', files)}
+          onimportDataTransfer={(dt) => void handleImportDataTransfer('new', dt)}
         />
       </div>
     </section>
@@ -706,11 +1545,10 @@
     <!-- Right Column: Rendered PDF & Diff Source -->
     <section class="output-column" aria-label="Diff Output">
       <div class="column-bar">
-        <div class="output-tabs" role="tablist" aria-label="Output view">
+        <div class="output-tabs" role="group" aria-label="Output view">
           <button
             type="button"
-            role="tab"
-            aria-selected={outputTab === 'pdf'}
+            aria-pressed={outputTab === 'pdf'}
             class="ctrl-btn compact"
             class:active={outputTab === 'pdf'}
             data-testid="tab-pdf"
@@ -720,8 +1558,7 @@
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={outputTab === 'source'}
+            aria-pressed={outputTab === 'source'}
             class="ctrl-btn compact"
             class:active={outputTab === 'source'}
             data-testid="tab-diff-source"
@@ -731,8 +1568,7 @@
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={outputTab === 'split'}
+            aria-pressed={outputTab === 'split'}
             class="ctrl-btn compact hide-narrow"
             class:active={outputTab === 'split'}
             data-testid="tab-split-output"
@@ -742,39 +1578,52 @@
           </button>
         </div>
 
-        {#if diffResult?.isFragment}
-          <span class="pill info" data-testid="fragment-pill" title="Document fragment wrapped for PDF preview">
-            Fragment wrapped
-          </span>
-        {/if}
+        <div class="output-badges">
+          {#if isPdfStale}
+            <span
+              class="pill warn"
+              data-testid="pdf-out-of-date-badge"
+              title="Source or options changed since the last successful PDF compilation"
+            >
+              Out of date
+            </span>
+          {/if}
+          {#if diffResult?.isFragment}
+            <span
+              class="pill info"
+              data-testid="fragment-pill"
+              title="Document fragment wrapped for PDF preview"
+            >
+              Fragment wrapped
+            </span>
+          {/if}
+        </div>
       </div>
 
       <div class="output-panes" class:split-output={outputTab === 'split'}>
-        <div
-          class="output-card"
-          hidden={outputTab === 'source'}
-        >
+        <div class="output-card" hidden={outputTab === 'source'}>
           <PdfPreview
             pdfData={latestPdfBytes}
             {busyTexStage}
             {busyTexDetail}
             {isCompiling}
             {compileError}
+            isStale={isPdfStale}
             visible={outputTab === 'pdf' || outputTab === 'split'}
             onopenDiagnostics={() => (diagnosticsOpen = true)}
-            onretryCompile={() => void runCompileNow()}
+            onretryCompile={() => void runCompileNow('manual')}
           />
         </div>
 
-        <div
-          class="output-card"
-          hidden={outputTab === 'pdf'}
-        >
+        <div class="output-card" hidden={outputTab === 'pdf'}>
           <DiffSourcePane
+            bind:this={diffSourceRef}
             diffText={diffResult?.text ?? ''}
             compilableText={diffResult?.compilableText ?? ''}
             isFragment={diffResult?.isFragment ?? false}
             wrapperHeaderLines={diffResult?.wrapperHeaderLines ?? 0}
+            mainFileName={newProject.mainFile}
+            outputFileName={activeOutputName}
             theme={effectiveTheme}
             visible={outputTab === 'source' || outputTab === 'split'}
           />
@@ -789,8 +1638,10 @@
     flattenWarnings={diffResult?.flattenWarnings ?? []}
     {rewrittenLog}
     {rawLog}
+    outputFileName={activeOutputName}
     ontoggleOpen={() => (diagnosticsOpen = !diagnosticsOpen)}
     onjumpToLocation={(file, line) => void jumpToLocation(file, line)}
+    resolveJumpTarget={resolveJumpTargetInfo}
   />
 </div>
 
@@ -841,7 +1692,8 @@
   }
 
   .layout-switch,
-  .output-tabs {
+  .output-tabs,
+  .output-badges {
     display: flex;
     align-items: center;
     gap: 5px;

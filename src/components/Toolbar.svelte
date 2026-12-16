@@ -1,5 +1,6 @@
 <script lang="ts">
   import type {
+    BibBackend,
     BusyTexStage,
     CitationMarkup,
     DemoPreset,
@@ -23,16 +24,22 @@
     isCompiling: boolean;
     engine: EngineKind;
     supportedEngines: EngineKind[];
+    bibBackend: BibBackend;
     autoCompile: boolean;
     canDownloadTex: boolean;
+    canDownloadZip: boolean;
     canDownloadPdf: boolean;
+    isPdfStale: boolean;
     theme: 'light' | 'dark';
     onselectPreset: (presetId: string) => void;
     onupdateOption: <K extends keyof DiffOptions>(key: K, value: DiffOptions[K]) => void;
     onselectEngine: (engine: EngineKind) => void;
+    onselectBibBackend: (backend: BibBackend) => void;
     ontoggleAutoCompile: (enabled: boolean) => void;
     oncompile: () => void;
+    oncancelCompile: () => void;
     ondownloadTex: () => void;
+    ondownloadZip: () => void;
     ondownloadPdf: () => void;
     ontoggleTheme: () => void;
   }
@@ -50,16 +57,22 @@
     isCompiling,
     engine,
     supportedEngines,
+    bibBackend,
     autoCompile,
     canDownloadTex,
+    canDownloadZip,
     canDownloadPdf,
+    isPdfStale,
     theme,
     onselectPreset,
     onupdateOption,
     onselectEngine,
+    onselectBibBackend,
     ontoggleAutoCompile,
     oncompile,
+    oncancelCompile,
     ondownloadTex,
+    ondownloadZip,
     ondownloadPdf,
     ontoggleTheme,
   }: Props = $props();
@@ -140,10 +153,16 @@
           class="ctrl-select"
           aria-label="Preset"
           data-testid="preset-select"
-          title={selectedPreset?.description ?? 'Choose a built-in LaTeX example'}
+          title={selectedPreset?.description ??
+            (selectedPresetId === 'custom'
+              ? 'Custom edited or uploaded project'
+              : 'Choose a built-in LaTeX example')}
           value={selectedPresetId}
           onchange={(e) => onselectPreset((e.currentTarget as HTMLSelectElement).value)}
         >
+          {#if selectedPresetId === 'custom'}
+            <option value="custom" disabled>Custom project</option>
+          {/if}
           {#each presets as preset (preset.id)}
             <option value={preset.id}>{preset.name}</option>
           {/each}
@@ -182,6 +201,24 @@
         </label>
       {/if}
 
+      <label class="field-inline">
+        <span class="field-label">Bib</span>
+        <select
+          class="ctrl-select"
+          aria-label="Bibliography backend"
+          data-testid="bib-backend-select"
+          title="Bibliography processor for PDF compilation"
+          value={bibBackend}
+          onchange={(e) =>
+            onselectBibBackend((e.currentTarget as HTMLSelectElement).value as BibBackend)}
+        >
+          <option value="auto">auto</option>
+          <option value="bibtex8">bibtex8</option>
+          <option value="biber">biber</option>
+          <option value="none">none</option>
+        </select>
+      </label>
+
       <label class="auto-toggle" title="Automatically recompile PDF after edits">
         <input
           type="checkbox"
@@ -192,21 +229,35 @@
         <span>Auto PDF</span>
       </label>
 
-      <button
-        type="button"
-        class="ctrl-btn primary"
-        data-testid="compile-btn"
-        disabled={isCompiling || busyTexStage === 'loading'}
-        onclick={oncompile}
-      >
-        {#if busyTexStage === 'loading'}
-          Loading TeX…
-        {:else if isCompiling}
-          Compiling…
-        {:else}
-          Compile
+      <div class="compile-group">
+        <button
+          type="button"
+          class="ctrl-btn primary"
+          data-testid="compile-btn"
+          disabled={isCompiling || busyTexStage === 'loading'}
+          onclick={oncompile}
+        >
+          {#if busyTexStage === 'loading'}
+            Loading TeX…
+          {:else if isCompiling}
+            Compiling…
+          {:else}
+            Compile
+          {/if}
+        </button>
+
+        {#if isCompiling}
+          <button
+            type="button"
+            class="ctrl-btn cancel-btn"
+            data-testid="cancel-compile-btn"
+            title="Cancel active TeX compilation and reset worker"
+            onclick={oncancelCompile}
+          >
+            Cancel
+          </button>
         {/if}
-      </button>
+      </div>
 
       <div class="download-group">
         <button
@@ -222,12 +273,28 @@
         <button
           type="button"
           class="ctrl-btn"
+          data-testid="download-zip-btn"
+          disabled={!canDownloadZip}
+          title="Download compilable project .zip (diff source, revised files, and old graphics)"
+          onclick={ondownloadZip}
+        >
+          ↓ project .zip
+        </button>
+        <button
+          type="button"
+          class="ctrl-btn"
+          class:stale-pdf-btn={isPdfStale && canDownloadPdf}
           data-testid="download-pdf-btn"
           disabled={!canDownloadPdf}
-          title="Download compiled diff.pdf"
+          title={isPdfStale && canDownloadPdf
+            ? 'Download last compiled diff.pdf (out of date — click Compile to refresh)'
+            : 'Download compiled diff.pdf'}
           onclick={ondownloadPdf}
         >
-          ↓ diff.pdf
+          <span>↓ diff.pdf</span>
+          {#if isPdfStale && canDownloadPdf}
+            <span class="stale-tag" data-testid="download-pdf-stale-badge">stale</span>
+          {/if}
         </button>
       </div>
 
@@ -352,6 +419,7 @@
               type="button"
               class="swatch-btn"
               class:selected={options.addColor === p.value}
+              aria-pressed={options.addColor === p.value}
               style:background={p.hex}
               title={`Set --add-color to ${p.label}`}
               aria-label={`Add color preset ${p.label}`}
@@ -395,6 +463,7 @@
               type="button"
               class="swatch-btn"
               class:selected={options.delColor === p.value}
+              aria-pressed={options.delColor === p.value}
               style:background={p.hex}
               title={`Set --del-color to ${p.label}`}
               aria-label={`Delete color preset ${p.label}`}
@@ -447,6 +516,7 @@
   .actions-group,
   .options-controls,
   .timings-group,
+  .compile-group,
   .download-group {
     display: flex;
     align-items: center;
@@ -458,6 +528,7 @@
     gap: 6px 10px;
   }
 
+  .compile-group,
   .download-group {
     gap: 5px;
   }
@@ -511,6 +582,36 @@
   .flatten-toggle:hover {
     background: var(--surface-2);
     border-color: var(--bar-base);
+  }
+
+  .cancel-btn {
+    border-color: var(--slower);
+    color: var(--slower);
+    background: var(--slower-soft);
+  }
+
+  .cancel-btn:hover:not(:disabled) {
+    border-color: var(--slower);
+    background: var(--slower-soft);
+    filter: brightness(0.96);
+  }
+
+  .stale-pdf-btn {
+    border-color: var(--warn);
+  }
+
+  .stale-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-family: var(--font-data);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
   }
 
   .color-input-wrap {

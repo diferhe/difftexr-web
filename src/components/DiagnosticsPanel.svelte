@@ -1,14 +1,21 @@
 <script lang="ts">
   import type { Diagnostic } from '../lib/types';
 
+  export interface DiagnosticJumpInfo {
+    label: string;
+    hint: string;
+  }
+
   interface Props {
     open: boolean;
     diagnostics: Diagnostic[];
     flattenWarnings?: string[];
     rewrittenLog: string;
     rawLog: string;
+    outputFileName?: string;
     ontoggleOpen: () => void;
     onjumpToLocation: (file: string | null, line: number) => void;
+    resolveJumpTarget?: (file: string | null, line: number) => DiagnosticJumpInfo | null;
   }
 
   interface IssueItem extends Diagnostic {
@@ -21,8 +28,10 @@
     flattenWarnings = [],
     rewrittenLog,
     rawLog,
+    outputFileName = 'diff.tex',
     ontoggleOpen,
     onjumpToLocation,
+    resolveJumpTarget,
   }: Props = $props();
 
   let activeTab = $state<'diagnostics' | 'log'>('diagnostics');
@@ -45,6 +54,19 @@
   let errorCount = $derived(allIssues.filter((d) => d.severity === 'error').length);
   let warningCount = $derived(allIssues.filter((d) => d.severity === 'warning').length);
   let displayedLog = $derived(logMode === 'rewritten' ? rewrittenLog : rawLog);
+
+  function computeJumpInfo(diag: IssueItem): DiagnosticJumpInfo | null {
+    if (diag.line === null || diag.origin === 'flatten') {
+      return null;
+    }
+    if (resolveJumpTarget) {
+      return resolveJumpTarget(diag.file, diag.line);
+    }
+    return {
+      label: `${diag.file ?? outputFileName}:${diag.line}`,
+      hint: 'Jump →',
+    };
+  }
 </script>
 
 <section
@@ -81,11 +103,10 @@
 
     {#if open}
       <div class="diag-tabs">
-        <div class="seg-group" role="tablist" aria-label="Diagnostics view">
+        <div class="seg-group" role="group" aria-label="Diagnostics view">
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === 'diagnostics'}
+            aria-pressed={activeTab === 'diagnostics'}
             class="ctrl-btn compact"
             class:active={activeTab === 'diagnostics'}
             data-testid="diag-tab-issues"
@@ -95,8 +116,7 @@
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === 'log'}
+            aria-pressed={activeTab === 'log'}
             class="ctrl-btn compact"
             class:active={activeTab === 'log'}
             data-testid="diag-tab-log"
@@ -107,9 +127,10 @@
         </div>
 
         {#if activeTab === 'log'}
-          <div class="seg-group" aria-label="Log line-number mapping">
+          <div class="seg-group" role="group" aria-label="Log line-number mapping">
             <button
               type="button"
+              aria-pressed={logMode === 'rewritten'}
               class="ctrl-btn compact"
               class:active={logMode === 'rewritten'}
               data-testid="log-mode-rewritten"
@@ -120,10 +141,11 @@
             </button>
             <button
               type="button"
+              aria-pressed={logMode === 'raw'}
               class="ctrl-btn compact"
               class:active={logMode === 'raw'}
               data-testid="log-mode-raw"
-              title="Unmodified pdflatex/xelatex log pointing at diff.tex"
+              title={`Unmodified pdflatex/xelatex log pointing at ${outputFileName}`}
               onclick={() => (logMode = 'raw')}
             >
               Raw diff.log
@@ -144,16 +166,16 @@
         {:else}
           <ul class="diag-list" data-testid="diagnostics-list">
             {#each allIssues as diag, idx (idx)}
+              {@const jumpInfo = computeJumpInfo(diag)}
               <li class="diag-item">
-                {#if diag.line !== null}
-                  {@const locLabel = `${diag.file ?? 'diff.tex'}:${diag.line}`}
+                {#if diag.line !== null && jumpInfo !== null}
                   <button
                     type="button"
                     class="diag-row clickable"
                     data-testid="diagnostic-jump-btn"
                     data-file={diag.file ?? ''}
                     data-line={diag.line}
-                    title={`Jump to ${locLabel}`}
+                    title={`Jump to ${jumpInfo.label}`}
                     onclick={() => {
                       if (diag.line !== null) {
                         onjumpToLocation(diag.file, diag.line);
@@ -167,11 +189,17 @@
                     >
                       {diag.severity === 'error' ? 'ERROR' : 'WARN'}
                     </span>
-                    <span class="diag-loc mono">{locLabel}</span>
+                    <span class="diag-loc mono">{jumpInfo.label}</span>
                     <span class="diag-msg">{diag.message}</span>
-                    <span class="jump-hint mono">Jump →</span>
+                    <span class="jump-hint mono">{jumpInfo.hint}</span>
                   </button>
                 {:else}
+                  {@const fallbackLoc =
+                    diag.origin === 'flatten'
+                      ? 'flatten'
+                      : diag.line !== null
+                        ? `${diag.file ?? 'TeX'}:${diag.line}`
+                        : (diag.file ?? 'TeX')}
                   <div
                     class="diag-row"
                     data-testid={diag.origin === 'flatten' ? 'flatten-warning-row' : undefined}
@@ -183,9 +211,7 @@
                     >
                       {diag.severity === 'error' ? 'ERROR' : 'WARN'}
                     </span>
-                    <span class="diag-loc mono">
-                      {diag.origin === 'flatten' ? 'flatten' : (diag.file ?? 'diff.tex')}
-                    </span>
+                    <span class="diag-loc mono">{fallbackLoc}</span>
                     <span class="diag-msg">{diag.message}</span>
                   </div>
                 {/if}

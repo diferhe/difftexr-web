@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     getPdfPageBaseSize,
     loadPdfDocument,
     renderPdfPage,
     type PDFDocumentProxy,
+    type PdfLoadHandle,
     type PdfRenderHandle,
   } from '../lib/pdf';
   import type { BusyTexStage } from '../lib/types';
@@ -15,6 +16,7 @@
     busyTexDetail: string;
     isCompiling: boolean;
     compileError: string | null;
+    isStale?: boolean;
     visible?: boolean;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
@@ -26,39 +28,52 @@
     busyTexDetail,
     isCompiling,
     compileError,
+    isStale = false,
     visible = true,
     onopenDiagnostics,
     onretryCompile,
   }: Props = $props();
 
+  const MIN_SCALE = 0.2;
+  const MAX_SCALE = 3.0;
+  const ZOOM_STEP = 0.15;
+  const MAX_CONCURRENT_RENDERS = 2;
+
   let viewportEl: HTMLDivElement | undefined = $state();
-  let canvasEls: Record<number, HTMLCanvasElement | undefined> = {};
+  const frameEls: Record<number, HTMLDivElement | undefined> = {};
+  const canvasEls: Record<number, HTMLCanvasElement | undefined> = {};
 
   let pageCount = $state(0);
   let basePageWidth = $state(612);
+  let basePageHeight = $state(792);
+  let pageBaseSizes = $state<Array<{ width: number; height: number }>>([]);
   let containerWidth = $state(0);
   let zoomMode = $state<'fit' | 'manual'>('fit');
   let manualScale = $state(1.15);
   let pdfRenderError = $state<string | null>(null);
+  let hasFailedPages = $state(false);
   let docVersion = $state(0);
 
   let currentDoc: PDFDocumentProxy | null = null;
-  let activeHandles: PdfRenderHandle[] = [];
+  let activeLoadHandle: PdfLoadHandle | null = null;
+  let intersectionObserver: IntersectionObserver | null = null;
+
+  const nearPages = new Set<number>();
+  const renderedScaleByPage = new Map<number, number>();
+  const failedPages = new Set<number>();
+  const inFlightRenders = new Map<number, { scale: number; handle: PdfRenderHandle }>();
+
+  let failedBucketKey = '';
   let loadSeq = 0;
-  let renderSeq = 0;
   let unmounted = false;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const MIN_SCALE = 0.45;
-  const MAX_SCALE = 3.0;
-  const ZOOM_STEP = 0.15;
 
   let effectiveScale = $derived.by(() => {
     if (zoomMode === 'manual') {
       return manualScale;
     }
-    if (containerWidth > 80 && basePageWidth > 0) {
-      const available = Math.max(200, containerWidth - 40);
+    if (containerWidth > 60 && basePageWidth > 0) {
+      const available = Math.max(60, containerWidth - 36);
       const fitted = available / basePageWidth;
       return Math.max(MIN_SCALE, Math.min(2.0, Number(fitted.toFixed(3))));
     }
@@ -67,11 +82,34 @@
 
   let zoomPercent = $derived(Math.round(effectiveScale * 100));
 
-  function cancelActiveRenders(): void {
-    for (const h of activeHandles) {
-      h.cancel();
+  function cancelAllInFlightRenders(): void {
+    for (const entry of inFlightRenders.values()) {
+      entry.handle.cancel();
     }
-    activeHandles = [];
+    inFlightRenders.clear();
+  }
+
+  function releaseCanvasMemory(pageNum: number): void {
+    const inFlight = inFlightRenders.get(pageNum);
+    if (inFlight) {
+      inFlight.handle.cancel();
+      inFlightRenders.delete(pageNum);
+    }
+    renderedScaleByPage.delete(pageNum);
+    const canvas = canvasEls[pageNum];
+    if (canvas && (canvas.width > 0 || canvas.height > 0)) {
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas.style.width = '0px';
+      canvas.style.height = '0px';
+    }
+  }
+
+  function disconnectPageObserver(): void {
+    if (intersectionObserver) {
+      intersectionObserver.disconnect();
+      intersectionObserver = null;
+    }
   }
 
   async function destroyDoc(doc: PDFDocumentProxy | null): Promise<void> {
@@ -83,92 +121,304 @@
     }
   }
 
-  async function renderAllPages(scaleToRender: number): Promise<void> {
-    const doc = currentDoc;
-    if (!doc || pageCount === 0 || unmounted) return;
-
-    const myRenderSeq = ++renderSeq;
-    cancelActiveRenders();
-
-    await tick();
-    if (myRenderSeq !== renderSeq || currentDoc !== doc || unmounted) return;
-
-    const handles: PdfRenderHandle[] = [];
-    for (let p = 1; p <= doc.numPages; p++) {
-      const canvas = canvasEls[p];
-      if (!canvas) continue;
-      handles.push(renderPdfPage(doc, p, canvas, scaleToRender));
+  function evictDistantPages(): void {
+    if (nearPages.size === 0 || pageCount === 0) return;
+    let minNear = Infinity;
+    let maxNear = -Infinity;
+    for (const p of nearPages) {
+      if (p < minNear) minNear = p;
+      if (p > maxNear) maxNear = p;
     }
-    activeHandles = handles;
-
-    try {
-      await Promise.all(handles.map((h) => h.promise));
-      if (myRenderSeq === renderSeq) {
-        pdfRenderError = null;
-      }
-    } catch (err) {
-      if (myRenderSeq === renderSeq && !unmounted) {
-        pdfRenderError = err instanceof Error ? err.message : String(err);
+    // Keep a 1-page hysteresis margin around nearPages to avoid scroll-edge thrashing
+    const keepMin = minNear - 1;
+    const keepMax = maxNear + 1;
+    for (let p = 1; p <= pageCount; p++) {
+      if (p < keepMin || p > keepMax) {
+        releaseCanvasMemory(p);
       }
     }
   }
 
-  // Load new PDF bytes whenever pdfData updates
-  $effect(() => {
-    const bytes = pdfData;
-    if (!bytes || bytes.byteLength === 0) {
+  function pumpRenderQueue(): void {
+    if (unmounted || !visible || !currentDoc || pageCount === 0) {
       return;
     }
 
-    const myLoadSeq = ++loadSeq;
-    void (async () => {
-      try {
-        const nextDoc = await loadPdfDocument(bytes);
-        if (unmounted || myLoadSeq !== loadSeq) {
-          await destroyDoc(nextDoc);
-          return;
-        }
+    const doc = currentDoc;
+    const targetScale = effectiveScale;
+    const bucketKey = `${docVersion}:${targetScale}`;
+    if (failedBucketKey !== bucketKey) {
+      failedBucketKey = bucketKey;
+      failedPages.clear();
+      hasFailedPages = false;
+    }
 
-        const size = await getPdfPageBaseSize(nextDoc, 1);
-        if (unmounted || myLoadSeq !== loadSeq) {
-          await destroyDoc(nextDoc);
-          return;
-        }
+    // Cancel any in-flight renders from a previous zoom scale
+    for (const [pageNum, entry] of Array.from(inFlightRenders.entries())) {
+      if (entry.scale !== targetScale) {
+        entry.handle.cancel();
+        inFlightRenders.delete(pageNum);
+      }
+    }
 
-        cancelActiveRenders();
-        const oldDoc = currentDoc;
-        currentDoc = nextDoc;
-        basePageWidth = size.width > 0 ? size.width : 612;
-        pageCount = nextDoc.numPages;
-        pdfRenderError = null;
-        docVersion += 1;
+    evictDistantPages();
 
-        await destroyDoc(oldDoc);
-      } catch (err) {
-        if (!unmounted && myLoadSeq === loadSeq) {
+    const orderedCandidates = Array.from(nearPages)
+      .filter((p) => p >= 1 && p <= doc.numPages)
+      .sort((a, b) => a - b);
+
+    for (const pageNum of orderedCandidates) {
+      if (inFlightRenders.size >= MAX_CONCURRENT_RENDERS) {
+        break;
+      }
+      if (inFlightRenders.has(pageNum)) {
+        continue;
+      }
+      if (failedPages.has(pageNum)) {
+        continue;
+      }
+      if (renderedScaleByPage.get(pageNum) === targetScale) {
+        continue;
+      }
+      const canvas = canvasEls[pageNum];
+      if (!canvas) {
+        continue;
+      }
+
+      const handle = renderPdfPage(doc, pageNum, canvas, targetScale);
+      inFlightRenders.set(pageNum, { scale: targetScale, handle });
+
+      void handle.promise
+        .then((res) => {
+          const wasActive = inFlightRenders.get(pageNum)?.handle === handle;
+          if (wasActive) {
+            inFlightRenders.delete(pageNum);
+          }
+          if (!wasActive || unmounted || currentDoc !== doc || effectiveScale !== targetScale) {
+            if (!unmounted && currentDoc === doc && visible) {
+              pumpRenderQueue();
+            }
+            return;
+          }
+          if (!res.cancelled) {
+            renderedScaleByPage.set(pageNum, targetScale);
+            if (res.width > 0 && res.height > 0 && targetScale > 0) {
+              const unscaledW = res.width / targetScale;
+              const unscaledH = res.height / targetScale;
+              const prev = pageBaseSizes[pageNum - 1];
+              if (
+                !prev ||
+                Math.abs(prev.width - unscaledW) > 0.5 ||
+                Math.abs(prev.height - unscaledH) > 0.5
+              ) {
+                pageBaseSizes[pageNum - 1] = { width: unscaledW, height: unscaledH };
+              }
+            }
+            if (failedPages.size === 0) {
+              pdfRenderError = null;
+            }
+          }
+          pumpRenderQueue();
+        })
+        .catch((err) => {
+          const wasActive = inFlightRenders.get(pageNum)?.handle === handle;
+          if (wasActive) {
+            inFlightRenders.delete(pageNum);
+          }
+          if (!wasActive || unmounted || currentDoc !== doc || effectiveScale !== targetScale) {
+            if (!unmounted && currentDoc === doc && visible) {
+              pumpRenderQueue();
+            }
+            return;
+          }
+          failedPages.add(pageNum);
+          hasFailedPages = true;
           pdfRenderError = err instanceof Error ? err.message : String(err);
+          pumpRenderQueue();
+        });
+    }
+  }
+
+  async function setupPageObserver(): Promise<void> {
+    disconnectPageObserver();
+    if (unmounted || !visible || !currentDoc || pageCount === 0) {
+      return;
+    }
+
+    await tick();
+    if (unmounted || !visible || !currentDoc || pageCount === 0 || !viewportEl) {
+      return;
+    }
+
+    // Seed page 1 if no near pages exist yet so initial paint starts without delay
+    if (nearPages.size === 0) {
+      nearPages.add(1);
+    }
+
+    if (typeof IntersectionObserver !== 'undefined') {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          if (unmounted || !visible) return;
+          for (const entry of entries) {
+            const rawAttr = (entry.target as HTMLElement).dataset.page;
+            const pageNum = rawAttr ? Number.parseInt(rawAttr, 10) : NaN;
+            if (!Number.isFinite(pageNum) || pageNum < 1) continue;
+            if (entry.isIntersecting) {
+              nearPages.add(pageNum);
+            } else {
+              nearPages.delete(pageNum);
+            }
+          }
+          pumpRenderQueue();
+        },
+        {
+          root: viewportEl,
+          rootMargin: '400px 0px',
+          threshold: 0,
+        },
+      );
+
+      for (let p = 1; p <= pageCount; p++) {
+        const frame = frameEls[p];
+        if (frame) {
+          intersectionObserver.observe(frame);
         }
       }
-    })();
+    } else {
+      for (let p = 1; p <= Math.min(pageCount, 2); p++) {
+        nearPages.add(p);
+      }
+    }
+
+    pumpRenderQueue();
+  }
+
+  // Load new PDF bytes (or clear document when pdfData becomes null)
+  $effect(() => {
+    const bytes = pdfData;
+    const myLoadSeq = ++loadSeq;
+
+    untrack(() => {
+      if (activeLoadHandle) {
+        void activeLoadHandle.cancel();
+        activeLoadHandle = null;
+      }
+
+      if (!bytes || bytes.byteLength === 0) {
+        disconnectPageObserver();
+        cancelAllInFlightRenders();
+        nearPages.clear();
+        renderedScaleByPage.clear();
+        failedPages.clear();
+        failedBucketKey = '';
+        hasFailedPages = false;
+        pageCount = 0;
+        pageBaseSizes = [];
+        pdfRenderError = null;
+        docVersion = 0;
+        const oldDoc = currentDoc;
+        currentDoc = null;
+        void destroyDoc(oldDoc);
+        return;
+      }
+
+      const loadHandle = loadPdfDocument(bytes);
+      activeLoadHandle = loadHandle;
+
+      void (async () => {
+        let loadedDoc: PDFDocumentProxy | null = null;
+        let transferredOwnership = false;
+        try {
+          loadedDoc = await loadHandle.promise;
+          if (activeLoadHandle === loadHandle) {
+            activeLoadHandle = null;
+          }
+          if (unmounted || myLoadSeq !== loadSeq) {
+            return;
+          }
+
+          const firstSize = await getPdfPageBaseSize(loadedDoc, 1);
+          if (unmounted || myLoadSeq !== loadSeq) {
+            return;
+          }
+
+          disconnectPageObserver();
+          cancelAllInFlightRenders();
+          nearPages.clear();
+          renderedScaleByPage.clear();
+          failedPages.clear();
+          failedBucketKey = '';
+          hasFailedPages = false;
+
+          const oldDoc = currentDoc;
+          currentDoc = loadedDoc;
+          transferredOwnership = true;
+
+          const w = firstSize.width > 0 ? firstSize.width : 612;
+          const h = firstSize.height > 0 ? firstSize.height : 792;
+          basePageWidth = w;
+          basePageHeight = h;
+          pageCount = loadedDoc.numPages;
+          pageBaseSizes = Array.from({ length: loadedDoc.numPages }, () => ({
+            width: w,
+            height: h,
+          }));
+          pdfRenderError = null;
+          docVersion = myLoadSeq;
+
+          await destroyDoc(oldDoc);
+        } catch (err) {
+          if (activeLoadHandle === loadHandle) {
+            activeLoadHandle = null;
+          }
+          if (!unmounted && myLoadSeq === loadSeq) {
+            pdfRenderError = err instanceof Error ? err.message : String(err);
+          }
+        } finally {
+          if (!transferredOwnership) {
+            await loadHandle.cancel();
+            if (loadedDoc) {
+              await destroyDoc(loadedDoc);
+            }
+          }
+        }
+      })();
+    });
   });
 
-  // Re-render whenever document version or effective zoom scale changes
+  // Pause rendering when hidden; reconnect observer and resume rendering when visible or docVersion changes
   $effect(() => {
     const ver = docVersion;
-    const scale = effectiveScale;
-    if (ver > 0 && currentDoc) {
-      void renderAllPages(scale);
-    }
+    const isVis = visible;
+    const vp = viewportEl;
+    untrack(() => {
+      if (!isVis) {
+        disconnectPageObserver();
+        cancelAllInFlightRenders();
+        return;
+      }
+      if (vp) {
+        const w = vp.clientWidth;
+        if (w > 40) {
+          containerWidth = w;
+        }
+      }
+      if (ver > 0 && currentDoc && pageCount > 0) {
+        void setupPageObserver();
+      }
+    });
   });
 
-  // Re-measure container width when tab becomes visible
+  // Re-pump virtualized render queue whenever effective zoom scale changes
   $effect(() => {
-    if (visible && viewportEl) {
-      const w = viewportEl.clientWidth;
-      if (w > 40) {
-        containerWidth = w;
+    const scale = effectiveScale;
+    const isVis = visible;
+    const ver = docVersion;
+    untrack(() => {
+      if (scale > 0 && isVis && ver > 0 && currentDoc && pageCount > 0) {
+        pumpRenderQueue();
       }
-    }
+    });
   });
 
   onMount(() => {
@@ -176,7 +426,7 @@
       containerWidth = viewportEl.clientWidth;
     }
 
-    const observer = new ResizeObserver((entries) => {
+    const resizeObserver = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? 0;
       if (width <= 40) return;
       if (resizeTimer !== undefined) {
@@ -188,7 +438,7 @@
     });
 
     if (viewportEl) {
-      observer.observe(viewportEl);
+      resizeObserver.observe(viewportEl);
     }
 
     return () => {
@@ -196,8 +446,13 @@
       if (resizeTimer !== undefined) {
         clearTimeout(resizeTimer);
       }
-      observer.disconnect();
-      cancelActiveRenders();
+      resizeObserver.disconnect();
+      disconnectPageObserver();
+      cancelAllInFlightRenders();
+      if (activeLoadHandle) {
+        void activeLoadHandle.cancel();
+        activeLoadHandle = null;
+      }
       const docToDestroy = currentDoc;
       currentDoc = null;
       void destroyDoc(docToDestroy);
@@ -224,6 +479,13 @@
   function zoomFitWidth(): void {
     zoomMode = 'fit';
   }
+
+  function retryFailedPages(): void {
+    failedPages.clear();
+    hasFailedPages = false;
+    pdfRenderError = null;
+    pumpRenderQueue();
+  }
 </script>
 
 <div class="pdf-preview" data-testid="pdf-preview">
@@ -235,6 +497,16 @@
         </span>
       {:else}
         <span class="pill">No PDF yet</span>
+      {/if}
+
+      {#if isStale && pageCount > 0}
+        <span
+          class="pill warn"
+          data-testid="pdf-stale-pill"
+          title="Source or options changed since this PDF was compiled"
+        >
+          Stale preview
+        </span>
       {/if}
 
       {#if isCompiling || busyTexStage === 'compiling'}
@@ -265,6 +537,7 @@
         type="button"
         class="ctrl-btn compact mono"
         class:active={zoomMode === 'manual' && zoomPercent === 100}
+        aria-pressed={zoomMode === 'manual' && zoomPercent === 100}
         title="Reset zoom to 100%"
         disabled={pageCount === 0}
         onclick={zoom100}
@@ -285,6 +558,7 @@
         type="button"
         class="ctrl-btn compact"
         class:active={zoomMode === 'fit'}
+        aria-pressed={zoomMode === 'fit'}
         title="Fit page to panel width"
         disabled={pageCount === 0}
         onclick={zoomFitWidth}
@@ -312,6 +586,11 @@
       <div class="err-summary">
         <strong>PDF render error:</strong> {pdfRenderError}
       </div>
+      {#if hasFailedPages}
+        <button type="button" class="ctrl-btn compact" onclick={retryFailedPages}>
+          Retry
+        </button>
+      {/if}
     </div>
   {/if}
 
@@ -319,7 +598,19 @@
     {#if pageCount > 0}
       <div class="pages-stack" class:recompiling={isCompiling}>
         {#each Array.from({ length: pageCount }, (_, idx) => idx + 1) as pageNum (pageNum)}
-          <div class="pdf-page-frame" data-page={pageNum}>
+          {@const baseSize = pageBaseSizes[pageNum - 1] ?? {
+            width: basePageWidth,
+            height: basePageHeight,
+          }}
+          {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
+          {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
+          <div
+            bind:this={frameEls[pageNum]}
+            class="pdf-page-frame"
+            data-page={pageNum}
+            style:width={`${frameW}px`}
+            style:height={`${frameH}px`}
+          >
             <canvas bind:this={canvasEls[pageNum]} class="pdf-canvas"></canvas>
           </div>
         {/each}
@@ -398,6 +689,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .ctrl-btn.compact {
@@ -451,7 +743,6 @@
     padding: 16px;
     display: flex;
     flex-direction: column;
-    align-items: center;
   }
 
   .pages-stack {
@@ -459,6 +750,8 @@
     flex-direction: column;
     align-items: center;
     gap: 16px;
+    width: max-content;
+    margin: 0 auto;
     transition: opacity 0.15s ease;
   }
 
@@ -467,10 +760,13 @@
   }
 
   .pdf-page-frame {
+    position: relative;
+    flex-shrink: 0;
     background: #ffffff;
     box-shadow: var(--shadow-page);
     border-radius: 2px;
     line-height: 0;
+    overflow: hidden;
   }
 
   .pdf-canvas {

@@ -252,8 +252,10 @@ pre,
   font-size: 12.75px;
 }
 
-.cm-host .cm-editor.cm-focused {
-  outline: none;
+.cm-host .cm-editor.cm-focused,
+.cm-host .cm-editor:focus-within {
+  outline: 2px solid var(--bar);
+  outline-offset: -2px;
 }
 
 .cm-host .cm-scroller {

@@ -4,13 +4,35 @@ import type { DiffOptions, DiffResult, ProjectTree } from './types';
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type WorkerPayload = DistributiveOmit<WorkerRequest, 'id'>;
 
-interface PendingRequest {
+interface QueuedDiffJob {
+  kind: 'diff' | 'diffProject';
+  timeoutMs: number;
+  buildRequest: () => { payload: WorkerPayload; transferables: Transferable[] };
+  resolve: (value: DiffResult & { diffMs: number }) => void;
+  reject: (reason: Error) => void;
+}
+
+interface ActiveDiffJob {
+  id: number;
+  job: QueuedDiffJob;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface QueuedUtilJob {
+  request: WorkerPayload;
+  timeoutMs: number;
   resolve: (value: WorkerResponse) => void;
   reject: (reason: Error) => void;
+}
+
+interface ActiveUtilJob {
+  id: number;
+  job: QueuedUtilJob;
   timer: ReturnType<typeof setTimeout>;
 }
 
 const DEFAULT_WATCHDOG_MS = 15_000;
+const UTIL_WATCHDOG_MS = 10_000;
 const utf8Encoder = new TextEncoder();
 
 function encodeProjectForWorker(project: ProjectTree): {
@@ -23,7 +45,7 @@ function encodeProjectForWorker(project: ProjectTree): {
     if (file.kind === 'text') {
       bytes = utf8Encoder.encode(file.text ?? '');
     } else {
-      // Clone binary bytes so the UI's ProjectTree buffer is never neutered on transfer.
+      // Clone binary bytes only when actually dispatching so UI ProjectTree buffers are never neutered.
       bytes = file.bytes ? new Uint8Array(file.bytes) : new Uint8Array();
     }
     transferables.push(bytes.buffer);
@@ -43,78 +65,216 @@ function encodeProjectForWorker(project: ProjectTree): {
 }
 
 export class DiffClient {
-  private worker: Worker | null = null;
+  private diffWorker: Worker | null = null;
+  private utilWorker: Worker | null = null;
   private nextId = 1;
-  private pending = new Map<number, PendingRequest>();
   private disposed = false;
 
-  private ensureWorker(): Worker {
+  // Coalescing diff queue: at most 1 running diff + 1 replaceable pending diff.
+  private activeDiff: ActiveDiffJob | null = null;
+  private pendingDiff: QueuedDiffJob | null = null;
+
+  // Separate sequential queue for rewriteLog/version, isolated from diff timeouts/resets.
+  private activeUtil: ActiveUtilJob | null = null;
+  private utilQueue: QueuedUtilJob[] = [];
+
+  private ensureDiffWorker(): Worker {
     if (this.disposed) {
       throw new Error('DiffClient has been disposed');
     }
-    if (!this.worker) {
+    if (!this.diffWorker) {
       const worker = new Worker(new URL('./diff-worker.ts', import.meta.url), {
         type: 'module',
       });
       worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const msg = event.data;
-        const entry = this.pending.get(msg.id);
-        if (!entry) return;
-        this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (msg.ok) {
-          entry.resolve(msg);
+        const active = this.activeDiff;
+        if (!active || msg.id !== active.id) return;
+
+        this.activeDiff = null;
+        clearTimeout(active.timer);
+
+        if (msg.ok && (msg.type === 'diff' || msg.type === 'diffProject')) {
+          active.job.resolve({
+            ...msg.result,
+            diffMs: msg.diffMs,
+          });
+        } else if (!msg.ok) {
+          active.job.reject(new Error(msg.error));
         } else {
-          entry.reject(new Error(msg.error));
+          active.job.reject(new Error('Unexpected response from difftexr worker'));
         }
+
+        this.pumpDiffQueue();
       };
       worker.onerror = (event: ErrorEvent) => {
         const err = new Error(event.message || 'difftexr Web Worker error');
-        this.resetWorker(err);
+        this.resetDiffWorker(err, false);
+        this.pumpDiffQueue();
       };
-      this.worker = worker;
+      this.diffWorker = worker;
     }
-    return this.worker;
+    return this.diffWorker;
   }
 
-  private resetWorker(reason: Error): void {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
+  private resetDiffWorker(reason: Error, rejectPending: boolean): void {
+    if (this.diffWorker) {
+      this.diffWorker.terminate();
+      this.diffWorker = null;
     }
-    for (const [id, entry] of this.pending) {
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.reject(reason);
+    if (this.activeDiff) {
+      const active = this.activeDiff;
+      this.activeDiff = null;
+      clearTimeout(active.timer);
+      active.job.reject(reason);
+    }
+    if (rejectPending && this.pendingDiff) {
+      const pending = this.pendingDiff;
+      this.pendingDiff = null;
+      pending.reject(reason);
     }
   }
 
-  private send(
-    request: WorkerPayload,
-    timeoutMs: number,
-    transferables: Transferable[] = [],
-  ): Promise<WorkerResponse> {
-    const worker = this.ensureWorker();
+  private enqueueDiff(job: QueuedDiffJob): void {
+    if (this.disposed) {
+      job.reject(new Error('DiffClient has been disposed'));
+      return;
+    }
+
+    if (this.pendingDiff) {
+      this.pendingDiff.reject(new Error('Superseded by a newer diff request'));
+    }
+    this.pendingDiff = job;
+    this.pumpDiffQueue();
+  }
+
+  private pumpDiffQueue(): void {
+    if (this.disposed || this.activeDiff || !this.pendingDiff) {
+      return;
+    }
+
+    const job = this.pendingDiff;
+    this.pendingDiff = null;
+
+    let worker: Worker;
+    let built: { payload: WorkerPayload; transferables: Transferable[] };
+    try {
+      worker = this.ensureDiffWorker();
+      built = job.buildRequest();
+    } catch (err) {
+      job.reject(err instanceof Error ? err : new Error(String(err)));
+      this.pumpDiffQueue();
+      return;
+    }
+
     const id = this.nextId++;
+    // Execution-start deadline: timer starts when this job actually begins running.
+    const timer = setTimeout(() => {
+      if (this.activeDiff?.id !== id) return;
+      const err = new Error(`difftexr worker timed out after ${job.timeoutMs} ms`);
+      this.resetDiffWorker(err, false);
+      this.pumpDiffQueue();
+    }, job.timeoutMs);
 
-    return new Promise<WorkerResponse>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        const err = new Error(`difftexr worker timed out after ${timeoutMs} ms`);
-        this.resetWorker(err);
-        reject(err);
-      }, timeoutMs);
+    this.activeDiff = { id, job, timer };
 
-      this.pending.set(id, { resolve, reject, timer });
-      if (transferables.length > 0) {
-        worker.postMessage({ ...request, id } as WorkerRequest, transferables);
-      } else {
-        worker.postMessage({ ...request, id } as WorkerRequest);
+    if (built.transferables.length > 0) {
+      worker.postMessage({ ...built.payload, id } as WorkerRequest, built.transferables);
+    } else {
+      worker.postMessage({ ...built.payload, id } as WorkerRequest);
+    }
+  }
+
+  private ensureUtilWorker(): Worker {
+    if (this.disposed) {
+      throw new Error('DiffClient has been disposed');
+    }
+    if (!this.utilWorker) {
+      const worker = new Worker(new URL('./diff-worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        const msg = event.data;
+        const active = this.activeUtil;
+        if (!active || msg.id !== active.id) return;
+
+        this.activeUtil = null;
+        clearTimeout(active.timer);
+
+        if (msg.ok) {
+          active.job.resolve(msg);
+        } else {
+          active.job.reject(new Error(msg.error));
+        }
+
+        this.pumpUtilQueue();
+      };
+      worker.onerror = (event: ErrorEvent) => {
+        const err = new Error(event.message || 'difftexr utility worker error');
+        this.resetUtilWorker(err, false);
+        this.pumpUtilQueue();
+      };
+      this.utilWorker = worker;
+    }
+    return this.utilWorker;
+  }
+
+  private resetUtilWorker(reason: Error, rejectQueued: boolean): void {
+    if (this.utilWorker) {
+      this.utilWorker.terminate();
+      this.utilWorker = null;
+    }
+    if (this.activeUtil) {
+      const active = this.activeUtil;
+      this.activeUtil = null;
+      clearTimeout(active.timer);
+      active.job.reject(reason);
+    }
+    if (rejectQueued && this.utilQueue.length > 0) {
+      const queued = this.utilQueue.splice(0, this.utilQueue.length);
+      for (const item of queued) {
+        item.reject(reason);
       }
+    }
+  }
+
+  private sendUtil(request: WorkerPayload, timeoutMs = UTIL_WATCHDOG_MS): Promise<WorkerResponse> {
+    if (this.disposed) {
+      return Promise.reject(new Error('DiffClient has been disposed'));
+    }
+    return new Promise<WorkerResponse>((resolve, reject) => {
+      this.utilQueue.push({ request, timeoutMs, resolve, reject });
+      this.pumpUtilQueue();
     });
   }
 
-  async diff(
+  private pumpUtilQueue(): void {
+    if (this.disposed || this.activeUtil || this.utilQueue.length === 0) {
+      return;
+    }
+
+    const job = this.utilQueue.shift()!;
+    let worker: Worker;
+    try {
+      worker = this.ensureUtilWorker();
+    } catch (err) {
+      job.reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    const id = this.nextId++;
+    const timer = setTimeout(() => {
+      if (this.activeUtil?.id !== id) return;
+      const err = new Error(`difftexr utility worker timed out after ${job.timeoutMs} ms`);
+      this.resetUtilWorker(err, false);
+      this.pumpUtilQueue();
+    }, job.timeoutMs);
+
+    this.activeUtil = { id, job, timer };
+    worker.postMessage({ ...job.request, id } as WorkerRequest);
+  }
+
+  diff(
     oldTex: string,
     newTex: string,
     options: DiffOptions,
@@ -123,31 +283,31 @@ export class DiffClient {
       options.timeLimitMs != null
         ? Math.max(DEFAULT_WATCHDOG_MS, options.timeLimitMs + 5_000)
         : 30_000;
-
-    const response = await this.send(
-      {
-        type: 'diff',
-        oldTex,
-        newTex,
-        options: {
-          ...options,
-          textCommands: [...options.textCommands],
-        },
-      },
-      timeoutMs,
-    );
-
-    if (!response.ok || response.type !== 'diff') {
-      throw new Error('Unexpected response from difftexr worker');
-    }
-
-    return {
-      ...response.result,
-      diffMs: response.diffMs,
+    const optsCopy: DiffOptions = {
+      ...options,
+      textCommands: [...options.textCommands],
     };
+
+    return new Promise<DiffResult & { diffMs: number }>((resolve, reject) => {
+      this.enqueueDiff({
+        kind: 'diff',
+        timeoutMs,
+        buildRequest: () => ({
+          payload: {
+            type: 'diff',
+            oldTex,
+            newTex,
+            options: optsCopy,
+          },
+          transferables: [],
+        }),
+        resolve,
+        reject,
+      });
+    });
   }
 
-  async diffProject(
+  diffProject(
     oldProject: ProjectTree,
     newProject: ProjectTree,
     options: DiffOptions,
@@ -156,47 +316,43 @@ export class DiffClient {
       options.timeLimitMs != null
         ? Math.max(DEFAULT_WATCHDOG_MS, options.timeLimitMs + 5_000)
         : 30_000;
-
-    const encodedOld = encodeProjectForWorker(oldProject);
-    const encodedNew = encodeProjectForWorker(newProject);
-    const transferables = [...encodedOld.transferables, ...encodedNew.transferables];
-
-    const response = await this.send(
-      {
-        type: 'diffProject',
-        oldProject: encodedOld.payload,
-        newProject: encodedNew.payload,
-        options: {
-          ...options,
-          textCommands: [...options.textCommands],
-        },
-      },
-      timeoutMs,
-      transferables,
-    );
-
-    if (!response.ok || response.type !== 'diffProject') {
-      throw new Error('Unexpected project diff response from difftexr worker');
-    }
-
-    return {
-      ...response.result,
-      diffMs: response.diffMs,
+    const optsCopy: DiffOptions = {
+      ...options,
+      textCommands: [...options.textCommands],
     };
+
+    return new Promise<DiffResult & { diffMs: number }>((resolve, reject) => {
+      this.enqueueDiff({
+        kind: 'diffProject',
+        timeoutMs,
+        buildRequest: () => {
+          const encodedOld = encodeProjectForWorker(oldProject);
+          const encodedNew = encodeProjectForWorker(newProject);
+          return {
+            payload: {
+              type: 'diffProject',
+              oldProject: encodedOld.payload,
+              newProject: encodedNew.payload,
+              options: optsCopy,
+            },
+            transferables: [...encodedOld.transferables, ...encodedNew.transferables],
+          };
+        },
+        resolve,
+        reject,
+      });
+    });
   }
 
   async rewriteLog(rawLog: string, lineMapText: string): Promise<string> {
     if (!rawLog || !lineMapText) {
       return rawLog;
     }
-    const response = await this.send(
-      {
-        type: 'rewriteLog',
-        rawLog,
-        lineMapText,
-      },
-      10_000,
-    );
+    const response = await this.sendUtil({
+      type: 'rewriteLog',
+      rawLog,
+      lineMapText,
+    });
 
     if (!response.ok || response.type !== 'rewriteLog') {
       return rawLog;
@@ -206,7 +362,7 @@ export class DiffClient {
   }
 
   async version(): Promise<string> {
-    const response = await this.send({ type: 'version' }, 10_000);
+    const response = await this.sendUtil({ type: 'version' });
     if (!response.ok || response.type !== 'version') {
       throw new Error('Unexpected version response from difftexr worker');
     }
@@ -215,6 +371,8 @@ export class DiffClient {
 
   dispose(): void {
     this.disposed = true;
-    this.resetWorker(new Error('DiffClient disposed'));
+    const err = new Error('DiffClient disposed');
+    this.resetDiffWorker(err, true);
+    this.resetUtilWorker(err, true);
   }
 }

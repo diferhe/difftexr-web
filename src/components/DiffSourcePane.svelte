@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { Compartment, EditorState } from '@codemirror/state';
   import { EditorView, lineNumbers, highlightSpecialChars, drawSelection } from '@codemirror/view';
   import { defaultHighlightStyle, syntaxHighlighting, StreamLanguage } from '@codemirror/language';
@@ -11,6 +11,8 @@
     compilableText: string;
     isFragment: boolean;
     wrapperHeaderLines: number;
+    mainFileName?: string;
+    outputFileName?: string;
     theme: 'light' | 'dark';
     visible?: boolean;
   }
@@ -20,6 +22,8 @@
     compilableText,
     isFragment,
     wrapperHeaderLines,
+    mainFileName = 'new.tex',
+    outputFileName = 'diff.tex',
     theme,
     visible = true,
   }: Props = $props();
@@ -95,6 +99,10 @@
         EditorView.lineWrapping,
         EditorState.readOnly.of(true),
         EditorView.editable.of(false),
+        EditorView.contentAttributes.of({
+          'aria-label': 'Generated diff LaTeX source',
+          tabindex: '0',
+        }),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         StreamLanguage.define(stex),
         themeCompartment.of(buildThemeExtension(theme)),
@@ -143,6 +151,32 @@
     }
   });
 
+  export async function scrollToLine(line: number, useWrappedIfFragment = true): Promise<void> {
+    if (isFragment && useWrappedIfFragment && !showWrappedSource) {
+      showWrappedSource = true;
+      await tick();
+    }
+    if (!view) return;
+    const expected = isFragment && showWrappedSource ? compilableText : diffText;
+    if (expected !== view.state.doc.toString()) {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: expected,
+        },
+      });
+    }
+    const totalLines = view.state.doc.lines;
+    const clamped = Math.max(1, Math.min(Math.floor(line), totalLines));
+    const lineInfo = view.state.doc.line(clamped);
+    view.dispatch({
+      selection: { anchor: lineInfo.from, head: lineInfo.to },
+      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+    });
+    view.focus();
+  }
+
   async function copySource(): Promise<void> {
     try {
       await navigator.clipboard.writeText(displayedSource);
@@ -164,15 +198,16 @@
     <div class="fragment-notice" role="status" data-testid="fragment-notice">
       <div class="fragment-notice-text">
         <strong>Fragment mode:</strong>
-        <code>new.tex</code> has no <code>\begin&#123;document&#125;</code>, so <code>difftexr</code> emits
-        marked-up fragment text without preamble definitions. For the live PDF preview, it is automatically
-        wrapped in a minimal <code>article</code> preamble ({wrapperHeaderLines} header lines) defining the
-        <code>\DIF…</code> macros.
+        <code>{mainFileName}</code> has no <code>\begin&#123;document&#125;</code>, so
+        <code>difftexr</code> emits marked-up fragment text without preamble definitions. For the
+        live PDF preview, it is automatically wrapped in a minimal <code>article</code> preamble
+        ({wrapperHeaderLines} header lines) defining the <code>\DIF…</code> macros.
       </div>
       <button
         type="button"
         class="ctrl-btn compact"
         class:active={showWrappedSource}
+        aria-pressed={showWrappedSource}
         onclick={() => (showWrappedSource = !showWrappedSource)}
       >
         {showWrappedSource ? 'Showing wrapped PDF source' : 'Inspect wrapped PDF source'}
@@ -182,7 +217,7 @@
 
   <div class="source-toolbar">
     <span class="source-meta mono">
-      {isFragment && showWrappedSource ? 'wrapped diff.tex' : 'diff.tex'} · {lineCount}
+      {isFragment && showWrappedSource ? `wrapped ${outputFileName}` : outputFileName} · {lineCount}
       {lineCount === 1 ? 'line' : 'lines'} (read-only)
     </span>
 

@@ -2,6 +2,7 @@ export type DiffStyle = 'underline' | 'cfont';
 export type MathMarkup = 'whole' | 'fine';
 export type CitationMarkup = 'whole' | 'keys' | 'off';
 export type GraphicsMarkup = 'new-only' | 'both' | 'none';
+export type BibBackend = 'auto' | 'bibtex8' | 'biber' | 'none';
 
 export interface DiffOptions {
   style: DiffStyle;
@@ -13,6 +14,7 @@ export interface DiffOptions {
   delColor: string;
   textCommands: string[];
   timeLimitMs: number | null;
+  outputName?: string;
 }
 
 export const DEFAULT_DIFF_OPTIONS: DiffOptions = {
@@ -38,6 +40,14 @@ export interface ProjectTree {
   mainFile: string;
   files: ProjectFile[];
   sourceLabel?: string;
+}
+
+export interface ImportUploadResult {
+  mode: 'archive' | 'files';
+  tree?: ProjectTree;
+  addedFiles?: ProjectFile[];
+  label?: string;
+  skippedFiles: string[];
 }
 
 export interface OldImageAsset {

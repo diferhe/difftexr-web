@@ -53,7 +53,7 @@
     </span>
   {/if}
 
-  <div class="tabs-scroll" role="tablist" aria-label="Project files">
+  <div class="tabs-scroll" role="group" aria-label="Project files">
     {#each project.files as file (file.path)}
       {@const isActive = file.path === activeFilePath}
       {@const isMain = file.path === project.mainFile}
@@ -67,8 +67,7 @@
       >
         <button
           type="button"
-          role="tab"
-          aria-selected={isActive}
+          aria-pressed={isActive}
           class="tab-select-btn"
           title={file.path}
           onclick={() => onselectFile(file.path)}

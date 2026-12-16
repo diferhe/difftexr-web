@@ -1,42 +1,62 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { basicSetup } from 'codemirror';
-  import { Annotation, Compartment, EditorState } from '@codemirror/state';
+  import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
   import { EditorView } from '@codemirror/view';
   import { StreamLanguage } from '@codemirror/language';
   import { stex } from '@codemirror/legacy-modes/mode/stex';
   import { oneDark } from '@codemirror/theme-one-dark';
-  import { normalizeProjectPath } from '../lib/archive';
+  import {
+    PROJECT_LIMITS,
+    normalizeProjectPath,
+    validateProjectLimits,
+  } from '../lib/archive';
   import type { ProjectFile, ProjectTree } from '../lib/types';
   import ProjectFileBar from './ProjectFileBar.svelte';
 
   interface Props {
     project: ProjectTree;
+    projectKey: number;
     activeFilePath: string;
     title: string;
     subtitle?: string;
     theme: 'light' | 'dark';
     testId?: string;
     importError?: string | null;
+    importNotice?: string | null;
     onclearImportError?: () => void;
+    onclearImportNotice?: () => void;
     onselectFile: (path: string) => void;
-    oneditText: (path: string, nextText: string) => void;
-    onaddFile: (file: ProjectFile) => void;
+    oneditText: (path: string, nextText: string) => boolean;
+    onaddFile: (
+      file: ProjectFile,
+      expectedProjectKey?: number,
+      expectedExistingFile?: ProjectFile | null,
+    ) => void;
     ondeleteFile: (path: string) => void;
     onsetMainFile: (path: string) => void;
-    onreplaceBinaryFile: (path: string, bytes: Uint8Array) => void;
+    onreplaceBinaryFile: (
+      path: string,
+      bytes: Uint8Array,
+      expectedProjectKey?: number,
+      expectedTargetFile?: ProjectFile,
+    ) => void;
     onimportFiles: (files: FileList | File[]) => void;
+    onimportDataTransfer: (dt: DataTransfer) => void;
   }
 
   let {
     project,
+    projectKey,
     activeFilePath,
     title,
     subtitle = '',
     theme,
     testId = 'editor-pane',
     importError = null,
+    importNotice = null,
     onclearImportError,
+    onclearImportNotice,
     onselectFile,
     oneditText,
     onaddFile,
@@ -44,6 +64,7 @@
     onsetMainFile,
     onreplaceBinaryFile,
     onimportFiles,
+    onimportDataTransfer,
   }: Props = $props();
 
   interface BibTexState {
@@ -139,7 +160,9 @@
         return 'attribute';
       }
 
-      if (ch === '\\' && stream.match(/^\\(?:[a-zA-Z@]+|.)/)) {
+      if (ch === '\\') {
+        stream.next();
+        stream.match(/^(?:[a-zA-Z@]+|.)/);
         return 'tag';
       }
 
@@ -148,7 +171,9 @@
       }
 
       if (state.braceDepth >= 2) {
-        stream.match(/^[^\\{}"%]+/);
+        if (!stream.match(/^[^\\{}"%]+/)) {
+          stream.next();
+        }
         return 'string';
       }
 
@@ -164,20 +189,28 @@
   const externalSync = Annotation.define<boolean>();
   const themeCompartment = new Compartment();
   const languageCompartment = new Compartment();
+  const handledDropEvents = new WeakSet<Event>();
 
   let hostEl: HTMLDivElement | undefined = $state();
   let uploadInputEl: HTMLInputElement | undefined = $state();
+  let folderInputEl: HTMLInputElement | undefined = $state();
   let addImageInputEl: HTMLInputElement | undefined = $state();
   let replaceBinaryInputEl: HTMLInputElement | undefined = $state();
   let newFileInputEl: HTMLInputElement | undefined = $state();
 
   let view: EditorView | undefined;
   let editorLoadedPath = '';
+  let loadedProjectKey = -1;
+  let unmounted = false;
+  const fileStates = new Map<string, EditorState>();
+  const pathOpTokens = new Map<string, number>();
+  const utf8CheckEncoder = new TextEncoder();
 
   let isDragOver = $state(false);
   let addingFile = $state(false);
   let newFilePath = $state('');
   let addFileError = $state<string | null>(null);
+  let localBinaryError = $state<string | null>(null);
 
   let previewUrl = $state<string | null>(null);
   let imageDimensions = $state<{ width: number; height: number } | null>(null);
@@ -265,61 +298,205 @@
   let activeText = $derived(activeFile?.kind === 'text' ? (activeFile.text ?? '') : '');
   let lineCount = $derived(activeText.length === 0 ? 1 : activeText.split('\n').length);
   let showFileBar = $derived(project.files.length > 1 || Boolean(project.sourceLabel));
+  let displayedError = $derived(importError ?? localBinaryError);
+
+  function hasDraggedFiles(event: DragEvent): boolean {
+    const dt = event.dataTransfer;
+    if (!dt) return false;
+    if (dt.types && Array.from(dt.types).includes('Files')) {
+      return true;
+    }
+    return (dt.files?.length ?? 0) > 0;
+  }
+
+  function consumeFileDropEvent(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    isDragOver = false;
+    if (handledDropEvents.has(event)) return;
+    handledDropEvents.add(event);
+
+    const dt = event.dataTransfer;
+    if (!dt) return;
+    onimportDataTransfer(dt);
+  }
 
   function createEditorState(doc: string, filePath: string, mode: 'light' | 'dark'): EditorState {
     return EditorState.create({
       doc,
       extensions: [
+        EditorView.domEventHandlers({
+          dragover(event) {
+            if (!hasDraggedFiles(event)) return false;
+            event.preventDefault();
+            if (event.dataTransfer) {
+              event.dataTransfer.dropEffect = 'copy';
+            }
+            isDragOver = true;
+            return true;
+          },
+          drop(event) {
+            if (!hasDraggedFiles(event)) return false;
+            consumeFileDropEvent(event);
+            return true;
+          },
+        }),
         basicSetup,
         EditorView.lineWrapping,
+        EditorView.contentAttributes.of({
+          'aria-label': `${title} source editor`,
+        }),
         languageCompartment.of(buildLanguageExtension(filePath)),
         themeCompartment.of(buildThemeExtension(mode)),
         EditorView.updateListener.of((update) => {
+          if (editorLoadedPath) {
+            fileStates.set(editorLoadedPath, update.state);
+          }
           if (!update.docChanged) return;
           if (update.transactions.some((tr) => tr.annotation(externalSync))) return;
           const current = activeFile;
           if (!current || current.kind !== 'text') return;
           const docText = update.state.doc.toString();
-          if (docText !== (current.text ?? '')) {
-            oneditText(current.path, docText);
+          const fallbackText = current.text ?? '';
+          if (docText !== fallbackText) {
+            const accepted = oneditText(current.path, docText);
+            if (!accepted) {
+              const safeAnchor = Math.min(
+                update.startState.selection.main.anchor,
+                fallbackText.length,
+              );
+              update.view.dispatch({
+                changes: {
+                  from: 0,
+                  to: update.view.state.doc.length,
+                  insert: fallbackText,
+                },
+                selection: { anchor: safeAnchor },
+                annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+              });
+              if (editorLoadedPath === current.path) {
+                fileStates.set(current.path, update.view.state);
+              }
+            }
           }
         }),
       ],
     });
   }
 
+  function activateTextFileInView(filePath: string, expectedText: string): void {
+    if (!view) return;
+
+    if (editorLoadedPath && editorLoadedPath !== filePath) {
+      const stillValidPrev = project.files.some(
+        (f) => f.path === editorLoadedPath && f.kind === 'text',
+      );
+      if (stillValidPrev) {
+        fileStates.set(editorLoadedPath, view.state);
+      }
+    }
+
+    // Update editorLoadedPath before setState/dispatch so updateListener never writes B's state under A's path
+    editorLoadedPath = filePath;
+
+    const cached = fileStates.get(filePath);
+    if (cached) {
+      view.setState(cached);
+      const currentText = view.state.doc.toString();
+      view.dispatch({
+        effects: [
+          themeCompartment.reconfigure(buildThemeExtension(theme)),
+          languageCompartment.reconfigure(buildLanguageExtension(filePath)),
+        ],
+        ...(currentText !== expectedText
+          ? {
+              changes: {
+                from: 0,
+                to: view.state.doc.length,
+                insert: expectedText,
+              },
+            }
+          : {}),
+        annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+      });
+      fileStates.set(filePath, view.state);
+    } else {
+      const fresh = createEditorState(expectedText, filePath, theme);
+      fileStates.set(filePath, fresh);
+      view.setState(fresh);
+    }
+  }
+
   onMount(() => {
     if (!hostEl) return;
 
+    loadedProjectKey = projectKey;
     const initialPath = activeFile?.path ?? project.mainFile;
     const initialDoc = activeFile?.kind === 'text' ? (activeFile.text ?? '') : '';
-    editorLoadedPath = activeFile?.kind === 'text' ? initialPath : '';
+    const initialState = createEditorState(initialDoc, initialPath, theme);
+
+    if (activeFile?.kind === 'text') {
+      editorLoadedPath = initialPath;
+      fileStates.set(initialPath, initialState);
+    } else {
+      editorLoadedPath = '';
+    }
 
     view = new EditorView({
-      state: createEditorState(initialDoc, initialPath, theme),
+      state: initialState,
       parent: hostEl,
     });
 
     return () => {
+      unmounted = true;
+      fileStates.clear();
+      pathOpTokens.clear();
       view?.destroy();
       view = undefined;
     };
   });
 
-  // Sync active file selection and external text changes into CodeMirror
+  // Sync project replacements, active file selection, and external text changes into CodeMirror
   $effect(() => {
+    const key = projectKey;
+    const files = project.files;
     const file = activeFile;
     const nextText = activeText;
     if (!view) return;
 
+    if (loadedProjectKey !== key) {
+      loadedProjectKey = key;
+      fileStates.clear();
+      pathOpTokens.clear();
+      editorLoadedPath = '';
+      localBinaryError = null;
+    } else {
+      // Prune deleted or converted-to-binary files so recreated paths start with clean history
+      const validTextPaths = new Set(
+        files.filter((f) => f.kind === 'text').map((f) => f.path),
+      );
+      for (const cachedPath of fileStates.keys()) {
+        if (!validTextPaths.has(cachedPath)) {
+          fileStates.delete(cachedPath);
+        }
+      }
+    }
+
     if (!file || file.kind !== 'text') {
+      if (editorLoadedPath) {
+        const stillValidPrev = files.some(
+          (f) => f.path === editorLoadedPath && f.kind === 'text',
+        );
+        if (stillValidPrev) {
+          fileStates.set(editorLoadedPath, view.state);
+        }
+      }
       editorLoadedPath = '';
       return;
     }
 
     if (editorLoadedPath !== file.path) {
-      editorLoadedPath = file.path;
-      view.setState(createEditorState(nextText, file.path, theme));
+      activateTextFileInView(file.path, nextText);
       view.requestMeasure();
       return;
     }
@@ -332,8 +509,9 @@
           to: view.state.doc.length,
           insert: nextText,
         },
-        annotations: externalSync.of(true),
+        annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
       });
+      fileStates.set(file.path, view.state);
     }
   });
 
@@ -343,8 +521,11 @@
     if (!view) return;
     view.dispatch({
       effects: themeCompartment.reconfigure(buildThemeExtension(nextTheme)),
-      annotations: externalSync.of(true),
+      annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
     });
+    if (editorLoadedPath) {
+      fileStates.set(editorLoadedPath, view.state);
+    }
   });
 
   // Manage object URL for raster image asset previews with strict revocation cleanup
@@ -370,9 +551,14 @@
   export function scrollToLine(line: number): void {
     if (!view || !activeFile || activeFile.kind !== 'text') return;
 
+    if (loadedProjectKey !== projectKey) {
+      loadedProjectKey = projectKey;
+      fileStates.clear();
+      editorLoadedPath = '';
+    }
+
     if (editorLoadedPath !== activeFile.path) {
-      editorLoadedPath = activeFile.path;
-      view.setState(createEditorState(activeFile.text ?? '', activeFile.path, theme));
+      activateTextFileInView(activeFile.path, activeFile.text ?? '');
     } else {
       const expected = activeFile.text ?? '';
       if (expected !== view.state.doc.toString()) {
@@ -382,8 +568,9 @@
             to: view.state.doc.length,
             insert: expected,
           },
-          annotations: externalSync.of(true),
+          annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
         });
+        fileStates.set(activeFile.path, view.state);
       }
     }
 
@@ -393,8 +580,9 @@
     view.dispatch({
       selection: { anchor: lineInfo.from, head: lineInfo.to },
       effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
-      annotations: externalSync.of(true),
+      annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
     });
+    fileStates.set(activeFile.path, view.state);
     view.focus();
   }
 
@@ -403,6 +591,7 @@
     const selected = input.files ? Array.from(input.files) : [];
     input.value = '';
     if (selected.length > 0) {
+      localBinaryError = null;
       onimportFiles(selected);
     }
   }
@@ -420,6 +609,43 @@
     addingFile = false;
     newFilePath = '';
     addFileError = null;
+  }
+
+  function nextPathOpToken(path: string): number {
+    const next = (pathOpTokens.get(path) ?? 0) + 1;
+    pathOpTokens.set(path, next);
+    return next;
+  }
+
+  function precheckProjectedFileLimits(targetPath: string, incomingByteSize: number): void {
+    if (incomingByteSize > PROJECT_LIMITS.MAX_SINGLE_FILE_BYTES) {
+      throw new Error(
+        `File "${targetPath}" exceeds maximum single-file size of ${formatByteSize(PROJECT_LIMITS.MAX_SINGLE_FILE_BYTES)}`,
+      );
+    }
+
+    const exists = project.files.some((f) => f.path === targetPath);
+    const placeholder: ProjectFile = { path: targetPath, kind: 'text', text: '' };
+    const projectedFiles = exists
+      ? project.files.map((f) => (f.path === targetPath ? placeholder : f))
+      : [...project.files, placeholder];
+
+    // Checks file count, path length/depth/validity, duplicate paths, and file/dir prefix collisions
+    validateProjectLimits(projectedFiles);
+
+    let totalBytes = incomingByteSize;
+    for (const f of project.files) {
+      if (f.path === targetPath) continue;
+      totalBytes +=
+        f.kind === 'binary'
+          ? (f.bytes?.byteLength ?? 0)
+          : utf8CheckEncoder.encode(f.text ?? '').byteLength;
+      if (totalBytes > PROJECT_LIMITS.MAX_PROJECT_BYTES) {
+        throw new Error(
+          `Project exceeds maximum total size of ${formatByteSize(PROJECT_LIMITS.MAX_PROJECT_BYTES)}`,
+        );
+      }
+    }
   }
 
   function handleCreateTextFile(event?: Event): void {
@@ -445,11 +671,22 @@
       return;
     }
 
-    onaddFile({
-      path: normalized,
-      kind: 'text',
-      text: '',
-    });
+    try {
+      precheckProjectedFileLimits(normalized, 0);
+    } catch (err) {
+      addFileError = err instanceof Error ? err.message : String(err);
+      return;
+    }
+
+    nextPathOpToken(normalized);
+    onaddFile(
+      {
+        path: normalized,
+        kind: 'text',
+        text: '',
+      },
+      projectKey,
+    );
     closeAddFileBar();
   }
 
@@ -459,6 +696,7 @@
     input.value = '';
     if (!file) return;
 
+    const capturedProjectKey = projectKey;
     const typed = newFilePath.trim();
     let candidatePath = file.name;
     if (typed) {
@@ -471,21 +709,52 @@
       }
     }
 
-    let normalized: string;
+    let targetPath: string;
     try {
-      normalized = normalizeProjectPath(candidatePath);
+      targetPath = normalizeProjectPath(candidatePath);
+      precheckProjectedFileLimits(targetPath, file.size);
     } catch (err) {
       addFileError = err instanceof Error ? err.message : String(err);
       return;
     }
 
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    onaddFile({
-      path: normalized,
-      kind: 'binary',
-      bytes,
-    });
-    closeAddFileBar();
+    const capturedExistingFile = project.files.find((f) => f.path === targetPath) ?? null;
+    const opToken = nextPathOpToken(targetPath);
+
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (
+        unmounted ||
+        projectKey !== capturedProjectKey ||
+        pathOpTokens.get(targetPath) !== opToken
+      ) {
+        return;
+      }
+      const liveExistingFile = project.files.find((f) => f.path === targetPath) ?? null;
+      if (liveExistingFile !== capturedExistingFile) {
+        return;
+      }
+      precheckProjectedFileLimits(targetPath, bytes.byteLength);
+      onaddFile(
+        {
+          path: targetPath,
+          kind: 'binary',
+          bytes,
+        },
+        capturedProjectKey,
+        capturedExistingFile,
+      );
+      closeAddFileBar();
+    } catch (err) {
+      if (
+        unmounted ||
+        projectKey !== capturedProjectKey ||
+        pathOpTokens.get(targetPath) !== opToken
+      ) {
+        return;
+      }
+      addFileError = err instanceof Error ? err.message : String(err);
+    }
   }
 
   async function handleReplaceBinaryInput(event: Event): Promise<void> {
@@ -494,8 +763,47 @@
     input.value = '';
     if (!file || !activeFile || activeFile.kind !== 'binary') return;
 
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    onreplaceBinaryFile(activeFile.path, bytes);
+    const capturedTargetFile = activeFile;
+    const targetPath = capturedTargetFile.path;
+    const capturedProjectKey = projectKey;
+    localBinaryError = null;
+
+    try {
+      precheckProjectedFileLimits(targetPath, file.size);
+    } catch (err) {
+      localBinaryError = err instanceof Error ? err.message : String(err);
+      return;
+    }
+
+    const opToken = nextPathOpToken(targetPath);
+
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (
+        unmounted ||
+        projectKey !== capturedProjectKey ||
+        pathOpTokens.get(targetPath) !== opToken
+      ) {
+        return;
+      }
+      const liveTarget = project.files.find(
+        (f) => f.path === targetPath && f.kind === 'binary',
+      );
+      if (!liveTarget || liveTarget !== capturedTargetFile) {
+        return;
+      }
+      precheckProjectedFileLimits(targetPath, bytes.byteLength);
+      onreplaceBinaryFile(targetPath, bytes, capturedProjectKey, capturedTargetFile);
+    } catch (err) {
+      if (
+        unmounted ||
+        projectKey !== capturedProjectKey ||
+        pathOpTokens.get(targetPath) !== opToken
+      ) {
+        return;
+      }
+      localBinaryError = err instanceof Error ? err.message : String(err);
+    }
   }
 
   function handleImageLoad(event: Event): void {
@@ -508,13 +816,13 @@
     }
   }
 
-  function hasDraggedFiles(event: DragEvent): boolean {
-    return Boolean(event.dataTransfer?.types.includes('Files'));
-  }
-
-  function handleDragOver(event: DragEvent): void {
+  function handleDragOverCapture(event: DragEvent): void {
     if (!hasDraggedFiles(event)) return;
     event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
     isDragOver = true;
   }
 
@@ -527,15 +835,14 @@
     }
   }
 
-  function handleDrop(event: DragEvent): void {
+  function handleDropCapture(event: DragEvent): void {
     if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    isDragOver = false;
-    const dropped = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
-    if (dropped.length > 0) {
-      onimportFiles(dropped);
-    }
+    consumeFileDropEvent(event);
+  }
+
+  function clearDisplayedError(): void {
+    localBinaryError = null;
+    onclearImportError?.();
   }
 </script>
 
@@ -544,9 +851,11 @@
   class:drag-over={isDragOver}
   data-testid={testId}
   aria-label={title}
-  ondragover={handleDragOver}
+  ondragovercapture={handleDragOverCapture}
+  ondragover={handleDragOverCapture}
   ondragleave={handleDragLeave}
-  ondrop={handleDrop}
+  ondropcapture={handleDropCapture}
+  ondrop={handleDropCapture}
 >
   <header class="pane-header">
     <div class="pane-title-group">
@@ -570,6 +879,7 @@
         type="button"
         class="ctrl-btn compact"
         class:active={addingFile}
+        aria-pressed={addingFile}
         data-testid={`${testId}-add-file-btn`}
         title="Add a new text or image file to this project"
         onclick={() => void toggleAddFileBar()}
@@ -581,7 +891,7 @@
         bind:this={uploadInputEl}
         type="file"
         multiple
-        accept=".tex,.ltx,.bib,.bst,.sty,.cls,.png,.jpg,.jpeg,.pdf,.zip,.tar,.gz,.tgz"
+        accept=".tex,.ltx,.bib,.bbl,.bst,.sty,.cls,.png,.jpg,.jpeg,.pdf,.zip,.tar,.gz,.tgz"
         data-testid={`${testId}-file-input`}
         onchange={handleUploadInput}
         hidden
@@ -594,6 +904,25 @@
         onclick={() => uploadInputEl?.click()}
       >
         Upload
+      </button>
+
+      <input
+        bind:this={folderInputEl}
+        type="file"
+        webkitdirectory
+        multiple
+        data-testid={`${testId}-folder-input`}
+        onchange={handleUploadInput}
+        hidden
+      />
+      <button
+        type="button"
+        class="ctrl-btn compact"
+        data-testid={`${testId}-folder-btn`}
+        title="Select a project folder containing .tex, .bib, and figure subdirectories"
+        onclick={() => folderInputEl?.click()}
+      >
+        Folder
       </button>
     </div>
   </header>
@@ -657,15 +986,31 @@
     </form>
   {/if}
 
-  {#if importError}
+  {#if displayedError}
     <div class="import-error-bar" role="alert" data-testid={`${testId}-import-error`}>
-      <span class="pill err import-error-pill">{importError}</span>
-      {#if onclearImportError}
+      <span class="pill err import-error-pill">{displayedError}</span>
+      {#if onclearImportError || localBinaryError}
         <button
           type="button"
           class="ctrl-btn compact"
           aria-label="Dismiss upload error"
-          onclick={onclearImportError}
+          onclick={clearDisplayedError}
+        >
+          ×
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if importNotice}
+    <div class="import-notice-bar" role="status" data-testid={`${testId}-import-notice`}>
+      <span class="pill warn import-notice-pill">{importNotice}</span>
+      {#if onclearImportNotice}
+        <button
+          type="button"
+          class="ctrl-btn compact"
+          aria-label="Dismiss skipped files notice"
+          onclick={onclearImportNotice}
         >
           ×
         </button>
@@ -757,8 +1102,8 @@
   {#if isDragOver}
     <div class="drop-overlay" aria-hidden="true">
       <span>
-        Drop <code>.zip</code>, <code>.tar.gz</code>, <code>.tex</code>, <code>.bib</code>, or images
-        into {title}
+        Drop <code>.zip</code>, <code>.tar.gz</code>, folders, <code>.tex</code>, <code>.bib</code>,
+        or images into {title}
       </span>
     </div>
   {/if}
@@ -829,7 +1174,7 @@
   .pane-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-shrink: 0;
   }
 
@@ -870,18 +1215,27 @@
     font-size: 11px;
   }
 
-  .import-error-bar {
+  .import-error-bar,
+  .import-notice-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     padding: 4px 8px;
-    background: var(--slower-soft);
     border-bottom: 1px solid var(--rule);
     flex-shrink: 0;
   }
 
-  .import-error-pill {
+  .import-error-bar {
+    background: var(--slower-soft);
+  }
+
+  .import-notice-bar {
+    background: var(--warn-soft);
+  }
+
+  .import-error-pill,
+  .import-notice-pill {
     white-space: normal;
     height: auto;
     min-height: 20px;
