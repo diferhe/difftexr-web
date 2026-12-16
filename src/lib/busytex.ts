@@ -2,6 +2,7 @@ import {
   BusyTexRunner,
   PdfLatex,
   XeLatex,
+  ensureCacheVersion,
   type CompileResult as BusyTexCompileResult,
   type LogEntry,
 } from 'texlyre-busytex';
@@ -755,6 +756,9 @@ class CompileAbortedError extends Error {
 }
 
 const DEFAULT_BUSY_INIT_TIMEOUT_MS = 120_000;
+const EM_CACHE_DB = 'EM_PRELOAD_CACHE';
+const PACKAGES_STORE = 'PACKAGES';
+const METADATA_STORE = 'METADATA';
 const DOWNLOAD_PROGRESS_REGEX = /^(?:Preparing|Downloading data)\.\.\. \((\d+)\/(\d+)\)$/;
 
 function parseBusyTexDownloadProgress(
@@ -819,8 +823,11 @@ class CancellableBusyTexRunner extends BusyTexRunner {
     const config = this.getConfig();
     const internals = this as unknown as BusyTexRunnerInternals;
 
-    // Trigger BusyTeX cache version check once without mutating caches.
-    await this.isPackageCached(config.preloadDataPackages[0] || '').catch(() => {});
+    // Match BusyTexRunner startup by running ensureCacheVersion() directly, bounded by initTimeoutMs and Cancel.
+    await this.runWithInitGuard(
+      ensureCacheVersion(),
+      'Timeout waiting for BusyTeX cache initialization',
+    );
     if (this.disposed) {
       throw new CompileAbortedError('TeX initialization cancelled', true);
     }
@@ -858,9 +865,12 @@ class CancellableBusyTexRunner extends BusyTexRunner {
           throw new CompileAbortedError('TeX initialization cancelled', true);
         }
         try {
-          await this.deletePackageCache(packageUrl);
-        } catch {
-          // Ignore cache cleanup errors during retry preparation
+          await this.deletePackageCacheCancellable(packageUrl);
+        } catch (cacheErr) {
+          if (this.disposed || cacheErr instanceof CompileAbortedError) {
+            throw new CompileAbortedError('TeX initialization cancelled', true);
+          }
+          // Ignore non-cancellation cache cleanup errors during retry preparation
         }
       }
 
@@ -872,6 +882,371 @@ class CancellableBusyTexRunner extends BusyTexRunner {
 
     const detail = lastError instanceof Error ? lastError.message : String(lastError);
     throw new Error(`Failed to initialize BusyTeX: ${detail}`);
+  }
+
+  private runWithInitGuard<T>(task: Promise<T>, timeoutMessage: string): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (this.activeInitAbort === abortGuard) {
+          this.activeInitAbort = null;
+        }
+      };
+
+      const abortGuard = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new CompileAbortedError('TeX initialization cancelled', true));
+      };
+
+      this.activeInitAbort = abortGuard;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(timeoutMessage));
+      }, this.initTimeoutMs);
+
+      task.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (this.disposed) {
+            reject(new CompileAbortedError('TeX initialization cancelled', true));
+          } else {
+            resolve(value);
+          }
+        },
+        (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (this.disposed) {
+            reject(new CompileAbortedError('TeX initialization cancelled', true));
+          } else {
+            reject(err);
+          }
+        },
+      );
+    });
+  }
+
+  private async deletePackageCacheCancellable(packageJsUrl: string): Promise<void> {
+    if (this.disposed) {
+      throw new CompileAbortedError('TeX initialization cancelled', true);
+    }
+    const db = await this.openEmCacheCancellable();
+    if (!db) return;
+
+    try {
+      if (this.disposed) {
+        throw new CompileAbortedError('TeX initialization cancelled', true);
+      }
+      const fileName = packageJsUrl.split('/').pop() || '';
+      const dataFile = fileName.replace(/\.js$/, '.data');
+      const metadataKey = await this.findMetadataKeyCancellable(db, dataFile);
+      if (this.disposed) {
+        throw new CompileAbortedError('TeX initialization cancelled', true);
+      }
+      if (!metadataKey) return;
+
+      const stores = [METADATA_STORE];
+      if (db.objectStoreNames.contains(PACKAGES_STORE)) {
+        stores.push(PACKAGES_STORE);
+      }
+      await this.deleteMetadataAndPackagesCancellable(db, stores, metadataKey);
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  private openEmCacheCancellable(): Promise<IDBDatabase | null> {
+    if (this.disposed) {
+      return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
+    }
+    if (typeof indexedDB === 'undefined') {
+      return Promise.resolve(null);
+    }
+
+    return new Promise<IDBDatabase | null>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const request = indexedDB.open(EM_CACHE_DB);
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (this.activeInitAbort === abortOpen) {
+          this.activeInitAbort = null;
+        }
+      };
+
+      const abortOpen = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new CompileAbortedError('TeX initialization cancelled', true));
+      };
+
+      this.activeInitAbort = abortOpen;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(null);
+      }, this.initTimeoutMs);
+
+      request.onsuccess = () => {
+        const db = request.result;
+        if (settled || this.disposed) {
+          try {
+            db?.close?.();
+          } catch {
+            // ignore
+          }
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new CompileAbortedError('TeX initialization cancelled', true));
+          }
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(db);
+      };
+
+      request.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (this.disposed) {
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+        } else {
+          resolve(null);
+        }
+      };
+
+      request.onblocked = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (this.disposed) {
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+        } else {
+          resolve(null);
+        }
+      };
+
+      request.onupgradeneeded = () => {
+        try {
+          request.transaction?.abort();
+        } catch {
+          // ignore
+        }
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (this.disposed) {
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+        } else {
+          resolve(null);
+        }
+      };
+    });
+  }
+
+  private findMetadataKeyCancellable(
+    db: IDBDatabase,
+    dataFile: string,
+  ): Promise<IDBValidKey | null> {
+    if (this.disposed) {
+      return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
+    }
+    if (!db.objectStoreNames.contains(METADATA_STORE)) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise<IDBValidKey | null>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const tx = db.transaction(METADATA_STORE, 'readonly');
+      const req = tx.objectStore(METADATA_STORE).getAllKeys();
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (this.activeInitAbort === abortLookup) {
+          this.activeInitAbort = null;
+        }
+      };
+
+      const abortLookup = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          tx.abort?.();
+        } catch {
+          // ignore
+        }
+        reject(new CompileAbortedError('TeX initialization cancelled', true));
+      };
+
+      this.activeInitAbort = abortLookup;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          tx.abort?.();
+        } catch {
+          // ignore
+        }
+        resolve(null);
+      }, this.initTimeoutMs);
+
+      req.onsuccess = () => {
+        if (settled || this.disposed) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new CompileAbortedError('TeX initialization cancelled', true));
+          }
+          return;
+        }
+        settled = true;
+        cleanup();
+        const keys = Array.isArray(req.result) ? req.result : [];
+        const match = keys.find((k) => String(k).endsWith(`/${dataFile}`));
+        resolve(match ?? null);
+      };
+
+      const finishNull = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (this.disposed) {
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+        } else {
+          resolve(null);
+        }
+      };
+
+      req.onerror = finishNull;
+      tx.onerror = finishNull;
+      tx.onabort = finishNull;
+    });
+  }
+
+  private deleteMetadataAndPackagesCancellable(
+    db: IDBDatabase,
+    stores: string[],
+    metadataKey: IDBValidKey,
+  ): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const tx = db.transaction(stores, 'readwrite');
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (this.activeInitAbort === abortDelete) {
+          this.activeInitAbort = null;
+        }
+      };
+
+      const abortDelete = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          tx.abort?.();
+        } catch {
+          // ignore
+        }
+        reject(new CompileAbortedError('TeX initialization cancelled', true));
+      };
+
+      this.activeInitAbort = abortDelete;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          tx.abort?.();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, this.initTimeoutMs);
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (this.disposed) {
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+        } else {
+          resolve();
+        }
+      };
+
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
+
+      tx.objectStore(METADATA_STORE).delete(metadataKey);
+      if (stores.includes(PACKAGES_STORE)) {
+        const pkgPrefix = String(metadataKey).replace(/^metadata\//, 'package/');
+        const store = tx.objectStore(PACKAGES_STORE);
+        const cursorReq = store.openKeyCursor();
+        cursorReq.onsuccess = () => {
+          if (settled || this.disposed) {
+            try {
+              tx.abort?.();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          const cursor = cursorReq.result;
+          if (!cursor) return;
+          const k = String(cursor.key);
+          if (k.startsWith(pkgPrefix + '/')) {
+            store.delete(cursor.key);
+          }
+          cursor.continue();
+        };
+      }
+    });
   }
 
   private cancellableDelay(ms: number): Promise<void> {

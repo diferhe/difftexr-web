@@ -6,7 +6,6 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { gzipSync, zipSync, zlibSync } from 'fflate';
-import { BusyTexRunner } from 'texlyre-busytex';
 import {
   MAX_ARCHIVE_FILES,
   MAX_COMPRESSED_BYTES,
@@ -2975,22 +2974,136 @@ test('Live Preview turn-10 fixes: MEMFS directory rename tracking and TexCompile
   assert.equal(cancelSession2Terminated, true);
 });
 
-test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/released aux capture', async () => {
+test('Live Preview turn-11/12 fixes: cancellable BusyTexRunner init + cache paths and weak/released aux capture', async () => {
   const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
   const origWorker = globalThis.Worker;
-  const origDeletePackageCache = BusyTexRunner.prototype.deletePackageCache;
+  const origIndexedDB = globalThis.indexedDB;
+  const origLocalStorage = globalThis.localStorage;
 
   try {
-    // Part A: CancellableBusyTexRunner stops init timer, cache eviction, and retry loop on cancel
+    // Part A: CancellableBusyTexRunner handles cache preflight/eviction, init timer, and retry loop on Cancel
     let scenario = 'aux-timeout-recovery';
     let workersCreated = 0;
     let workersTerminated = 0;
-    let cacheDeleteCalls = 0;
     let onSecondWorkerCreated = null;
 
-    BusyTexRunner.prototype.deletePackageCache = async () => {
-      cacheDeleteCalls += 1;
-    };
+    let openCount = 0;
+    let deleteDbCount = 0;
+    let dbClosedCount = 0;
+    let readwriteTxCount = 0;
+    let metadataKeys = ['metadata/texlive-extra.data', 'metadata/other.data'];
+    let packageKeys = ['package/texlive-extra.data/a', 'package/other.data/b'];
+    const deletedKeys = [];
+    let holdDeleteDb = false;
+    let holdGetAllKeys = false;
+    let triggerGetAllKeys = null;
+    let storageVersion = '1.4';
+
+    globalThis.localStorage = /** @type {any} */ ({
+      getItem: (key) => (key === 'texlyre-busytex-version' ? storageVersion : null),
+      setItem: (key, val) => {
+        if (key === 'texlyre-busytex-version') storageVersion = String(val);
+      },
+    });
+
+    globalThis.indexedDB = /** @type {any} */ ({
+      deleteDatabase: () => {
+        deleteDbCount += 1;
+        const req = { onsuccess: null, onerror: null, onblocked: null };
+        if (!holdDeleteDb) {
+          queueMicrotask(() => req.onsuccess?.());
+        }
+        return req;
+      },
+      open: () => {
+        openCount += 1;
+        const db = {
+          objectStoreNames: {
+            contains: (name) => name === 'METADATA' || name === 'PACKAGES',
+          },
+          close: () => {
+            dbClosedCount += 1;
+          },
+          transaction: (_stores, mode) => {
+            if (mode === 'readwrite') readwriteTxCount += 1;
+            let aborted = false;
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              abort: () => {
+                if (aborted) return;
+                aborted = true;
+                queueMicrotask(() => tx.onabort?.());
+              },
+              objectStore: (storeName) => {
+                if (storeName === 'METADATA') {
+                  return {
+                    getAllKeys: () => {
+                      const req = { onsuccess: null, onerror: null, result: undefined };
+                      const finish = (keys) => {
+                        if (aborted) return;
+                        req.result = keys;
+                        req.onsuccess?.();
+                        if (!aborted) queueMicrotask(() => tx.oncomplete?.());
+                      };
+                      if (holdGetAllKeys) {
+                        triggerGetAllKeys = () => finish([...metadataKeys]);
+                      } else {
+                        queueMicrotask(() => finish([...metadataKeys]));
+                      }
+                      return req;
+                    },
+                    delete: (k) => {
+                      deletedKeys.push(k);
+                      metadataKeys = metadataKeys.filter((item) => item !== k);
+                    },
+                  };
+                }
+                return {
+                  openKeyCursor: () => {
+                    const req = { onsuccess: null, onerror: null, result: null };
+                    const snapshot = [...packageKeys];
+                    let idx = 0;
+                    const step = () => {
+                      if (aborted) return;
+                      if (idx >= snapshot.length) {
+                        req.result = null;
+                        req.onsuccess?.();
+                        if (!aborted) queueMicrotask(() => tx.oncomplete?.());
+                        return;
+                      }
+                      const key = snapshot[idx++];
+                      req.result = {
+                        key,
+                        continue: () => queueMicrotask(step),
+                      };
+                      req.onsuccess?.();
+                    };
+                    queueMicrotask(step);
+                    return req;
+                  },
+                  delete: (k) => {
+                    deletedKeys.push(k);
+                    packageKeys = packageKeys.filter((item) => item !== k);
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        const req = {
+          result: db,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+          onupgradeneeded: null,
+        };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    });
 
     class MockWorker {
       constructor() {
@@ -3014,8 +3127,7 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
                 }
               });
             }
-            // Worker 2 intentionally hangs during init until cancelled
-          } else if (scenario === 'retry-delay-cancel') {
+          } else if (scenario === 'retry-delay-cancel' || scenario === 'lookup-cancel') {
             queueMicrotask(() => {
               if (!this.terminated) {
                 this.onmessage?.({ data: { exception: 'transient init failure' } });
@@ -3029,7 +3141,6 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
                 }
               });
             }
-            // Worker 1 hangs past initTimeoutMs so retry path is exercised
           }
           return;
         }
@@ -3052,7 +3163,26 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
     }
     globalThis.Worker = /** @type {any} */ (MockWorker);
 
-    // Scenario 1: Cancel during Worker 2 recovery init after aux-loader timeout
+    const resetCounters = () => {
+      workersCreated = 0;
+      workersTerminated = 0;
+      openCount = 0;
+      deleteDbCount = 0;
+      dbClosedCount = 0;
+      readwriteTxCount = 0;
+      metadataKeys = ['metadata/texlive-extra.data', 'metadata/other.data'];
+      packageKeys = ['package/texlive-extra.data/a', 'package/other.data/b'];
+      deletedKeys.length = 0;
+      holdDeleteDb = false;
+      holdGetAllKeys = false;
+      triggerGetAllKeys = null;
+      storageVersion = '1.4';
+      onSecondWorkerCreated = null;
+    };
+
+    // Scenario 1: Up-to-date localStorage never opens indexedDB; Cancel during Worker 2 recovery stops retries
+    resetCounters();
+    scenario = 'aux-timeout-recovery';
     const compiler1 = new TexCompiler({
       auxCaptureTimeoutMs: 25,
       initTimeoutMs: 40,
@@ -3071,54 +3201,115 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
     assert.equal(res1.failureKind, 'cancelled');
     assert.equal(workersCreated, 2);
     assert.equal(workersTerminated, 2);
-    assert.equal(cacheDeleteCalls, 0);
+    assert.equal(openCount, 0);
+    assert.equal(readwriteTxCount, 0);
 
-    // Scenario 2: Cancel while sleeping inside BusyTexRunner retry backoff
+    // Scenario 2a: Blocked indexedDB.deleteDatabase during ensureCacheVersion() aborts on Cancel
+    resetCounters();
+    storageVersion = null;
+    holdDeleteDb = true;
+    const compiler2a = new TexCompiler({ initTimeoutMs: 120, initRetries: 1 });
+    const compile2aPromise = compiler2a.compile(
+      '\\documentclass{article}\\begin{document}Blocked\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    compiler2a.cancel();
+    const res2a = await compile2aPromise;
+    assert.equal(res2a.success, false);
+    assert.equal(res2a.failureKind, 'cancelled');
+    assert.equal(deleteDbCount, 1);
+    assert.equal(workersCreated, 0);
+
+    // Scenario 2b: Blocked indexedDB.deleteDatabase times out cleanly under initTimeoutMs
+    resetCounters();
+    storageVersion = null;
+    holdDeleteDb = true;
+    const compiler2b = new TexCompiler({ initTimeoutMs: 35, initRetries: 1 });
+    const res2b = await compiler2b.compile(
+      '\\documentclass{article}\\begin{document}Timeout\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    assert.equal(res2b.success, false);
+    assert.equal(res2b.failureKind, 'timeout');
+    assert.equal(deleteDbCount, 1);
+    assert.equal(workersCreated, 0);
+
+    // Scenario 3: Cancel while findMetadataKey lookup is pending prevents any readwrite transaction
+    resetCounters();
+    scenario = 'lookup-cancel';
+    holdGetAllKeys = true;
+    const compiler3 = new TexCompiler({ initTimeoutMs: 120, initRetryDelayMs: 30, initRetries: 1 });
+    const compile3Promise = compiler3.compile(
+      '\\documentclass{article}\\begin{document}Lookup\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    for (let i = 0; i < 40 && !triggerGetAllKeys; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(triggerGetAllKeys, 'expected pending metadata lookup before cancel');
+    compiler3.cancel();
+    const res3 = await compile3Promise;
+    triggerGetAllKeys();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(res3.success, false);
+    assert.equal(res3.failureKind, 'cancelled');
+    assert.equal(openCount, 1);
+    assert.equal(readwriteTxCount, 0);
+    assert.deepEqual(deletedKeys, []);
+    assert.ok(dbClosedCount >= 1);
+    assert.equal(workersCreated, 1);
+
+    // Scenario 4: Cancel while sleeping inside BusyTexRunner retry backoff
+    resetCounters();
     scenario = 'retry-delay-cancel';
-    workersCreated = 0;
-    workersTerminated = 0;
-    cacheDeleteCalls = 0;
-    onSecondWorkerCreated = null;
-    const compiler2 = new TexCompiler({
+    const compiler4 = new TexCompiler({
       initTimeoutMs: 40,
       initRetryDelayMs: 60,
       initRetries: 2,
     });
-    const compile2Promise = compiler2.compile(
+    const compile4Promise = compiler4.compile(
       '\\documentclass{article}\\begin{document}B\\end{document}',
       { engine: 'pdflatex' },
     );
     await new Promise((r) => setTimeout(r, 15));
-    compiler2.cancel();
-    const res2 = await compile2Promise;
+    compiler4.cancel();
+    const res4 = await compile4Promise;
     await new Promise((r) => setTimeout(r, 100));
-    assert.equal(res2.success, false);
-    assert.equal(res2.failureKind, 'cancelled');
+    assert.equal(res4.success, false);
+    assert.equal(res4.failureKind, 'cancelled');
     assert.equal(workersCreated, 1);
     assert.equal(workersTerminated, 1);
 
-    // Scenario 3: Genuine non-cancelled attempt-1 timeout still clears cache and retries
+    // Scenario 5: Genuine non-cancelled attempt-1 timeout evicts matching package keys and retries
+    resetCounters();
     scenario = 'non-cancel-retry';
-    workersCreated = 0;
-    workersTerminated = 0;
-    cacheDeleteCalls = 0;
-    const compiler3 = new TexCompiler({
+    const compiler5 = new TexCompiler({
       initTimeoutMs: 30,
       initRetryDelayMs: 15,
       initRetries: 1,
     });
-    const res3 = await compiler3.compile(
+    const res5 = await compiler5.compile(
       '\\documentclass{article}\\begin{document}C\\end{document}',
       { engine: 'pdflatex' },
     );
-    assert.equal(res3.success, true);
-    assert.ok(res3.pdf && res3.pdf.byteLength === 4);
+    assert.equal(res5.success, true);
+    assert.ok(res5.pdf && res5.pdf.byteLength === 4);
     assert.equal(workersCreated, 2);
-    assert.equal(cacheDeleteCalls, 1);
-    compiler3.dispose();
+    assert.equal(openCount, 1);
+    assert.equal(readwriteTxCount, 1);
+    assert.ok(dbClosedCount >= 1);
+    assert.deepEqual(deletedKeys.sort(), [
+      'metadata/texlive-extra.data',
+      'package/texlive-extra.data/a',
+    ]);
+    assert.deepEqual(metadataKeys, ['metadata/other.data']);
+    assert.deepEqual(packageKeys, ['package/other.data/b']);
+    compiler5.dispose();
   } finally {
     globalThis.Worker = origWorker;
-    BusyTexRunner.prototype.deletePackageCache = origDeletePackageCache;
+    globalThis.indexedDB = origIndexedDB;
+    globalThis.localStorage = origLocalStorage;
   }
 
   // Part B: unlink frees recorder slots, record clears after capture, and detached buffers GC
@@ -3264,66 +3455,59 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
   });
   assert.equal(readdirCalls, 1);
 
-  // Real --expose-gc check verifying 8 MiB unlinked buffers are reclaimable during and after build
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-  const gcCheck = [
-    "import assert from 'node:assert/strict';",
-    "import { readFileSync } from 'node:fs';",
-    "import { runInNewContext } from 'node:vm';",
-    "const src = readFileSync('web/public/busytex-aux-capture.js', 'utf8');",
-    'const rootNode = { name: "/", parent: null, mode: 0o040755, mount: null, contents: {} };',
-    'rootNode.parent = rootNode;',
-    'const projMount = { mountpoint: "/proj", root: rootNode };',
-    'rootNode.mount = projMount;',
-    'const MEMFS = {',
+  const gcProbeBody = [
+    'const gcRoot = { name: "/", parent: null, mode: 0o040755, mount: null, contents: {} };',
+    'gcRoot.parent = gcRoot;',
+    'const gcMount = { mountpoint: "/proj", root: gcRoot };',
+    'gcRoot.mount = gcMount;',
+    'const gcMemfs = {',
     '  createNode(parent, name, mode) {',
-    '    const n = { name, parent, mode, mount: projMount, contents: new Uint8Array(0) };',
+    '    const n = { name, parent, mode, mount: gcMount, contents: new Uint8Array(0) };',
     '    parent.contents[name] = n;',
     '    return n;',
     '  },',
     '  node_ops: { rename() {}, unlink(p, name) { delete p.contents[name]; } },',
     '};',
     'let lastPosted = null;',
-    'const mock = {',
+    'const gcMock = {',
     '  pipeline: {',
     '    project_dir: "/proj",',
     '    Module: Promise.resolve({',
     '      FS: {',
-    '        filesystems: { MEMFS },',
-    '        analyzePath: () => ({ exists: true, object: rootNode }),',
+    '        filesystems: { MEMFS: gcMemfs },',
+    '        analyzePath: () => ({ exists: true, object: gcRoot }),',
     '        readdir: () => [],',
     '        lstat: (p) => {',
-    '          const n = rootNode.contents[p.slice("/proj/".length)];',
+    '          const n = gcRoot.contents[p.slice("/proj/".length)];',
     '          if (!n) throw new Error("ENOENT");',
     '          return { mode: n.mode, size: n.contents.byteLength };',
     '        },',
     '        isDir: (m) => (m & 0o170000) === 0o040000,',
     '        isLink: () => false,',
     '        isFile: (m) => (m & 0o170000) === 0o100000,',
-    '        readFile: (p) => rootNode.contents[p.slice("/proj/".length)].contents,',
+    '        readFile: (p) => gcRoot.contents[p.slice("/proj/".length)].contents,',
     '      },',
     '      PATH: { join: (a, b) => a + "/" + b },',
     '    }),',
     '    async compile() {',
-    '      const res = await this.__compileBody();',
-    '      return res;',
+    '      return await this.__compileBody();',
     '    },',
     '  },',
     '  onmessage: null,',
     '  postMessage: (m) => { lastPosted = m; },',
     '};',
-    'mock.self = mock;',
-    'runInNewContext(src, mock);',
+    'gcMock.self = gcMock;',
+    'runInNewContext(src, gcMock);',
     'let midBuildNodeWeak;',
     'let midBuildBufWeak;',
     'function allocateAndDetachDirectly() {',
-    '  const big = MEMFS.createNode(rootNode, "mid_big.aux", 0o100644);',
+    '  const big = gcMemfs.createNode(gcRoot, "mid_big.aux", 0o100644);',
     '  big.contents = new Uint8Array(8 * 1024 * 1024);',
     '  midBuildNodeWeak = new WeakRef(big);',
     '  midBuildBufWeak = new WeakRef(big.contents);',
-    '  delete rootNode.contents["mid_big.aux"];',
+    '  delete gcRoot.contents["mid_big.aux"];',
     '}',
-    'mock.pipeline.__compileBody = async () => {',
+    'gcMock.pipeline.__compileBody = async () => {',
     '  allocateAndDetachDirectly();',
     '  await new Promise((r) => setTimeout(r, 0));',
     '  globalThis.gc();',
@@ -3331,17 +3515,17 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
     '  globalThis.gc();',
     '  assert.equal(midBuildNodeWeak.deref(), undefined);',
     '  assert.equal(midBuildBufWeak.deref(), undefined);',
-    '  const small = MEMFS.createNode(rootNode, "kept_small.aux", 0o100644);',
+    '  const small = gcMemfs.createNode(gcRoot, "kept_small.aux", 0o100644);',
     '  small.contents = new Uint8Array([1, 2, 3]);',
     '  return { success: true };',
     '};',
-    'await mock.pipeline.compile();',
-    'await mock.onmessage({ data: { difftexr_read_aux_files: { requestId: 1, maxFiles: 32, maxTotalBytes: 4194304, mainTexPath: "main.tex" } } });',
+    'await gcMock.pipeline.compile();',
+    'await gcMock.onmessage({ data: { difftexr_read_aux_files: { requestId: 1, maxFiles: 32, maxTotalBytes: 4194304, mainTexPath: "main.tex" } } });',
     'assert.equal(lastPosted.difftexr_aux_files.length, 1);',
     'let keptWeak;',
     'function detachKept() {',
-    '  keptWeak = new WeakRef(rootNode.contents["kept_small.aux"]);',
-    '  delete rootNode.contents["kept_small.aux"];',
+    '  keptWeak = new WeakRef(gcRoot.contents["kept_small.aux"]);',
+    '  delete gcRoot.contents["kept_small.aux"];',
     '}',
     'detachKept();',
     'lastPosted = null;',
@@ -3352,8 +3536,23 @@ test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/releas
     'assert.equal(keptWeak.deref(), undefined);',
   ].join('\n');
 
-  execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', gcCheck], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  });
+  // Run GC probe in-process when --expose-gc is active; otherwise spawn a subprocess with --expose-gc.
+  if (typeof globalThis.gc === 'function') {
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const runProbe = new AsyncFunction('assert', 'runInNewContext', 'src', gcProbeBody);
+    await runProbe(assert, runInNewContext, captureScriptSrc);
+  } else {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+    const gcSubprocessScript = [
+      "import assert from 'node:assert/strict';",
+      "import { readFileSync } from 'node:fs';",
+      "import { runInNewContext } from 'node:vm';",
+      "const src = readFileSync('web/public/busytex-aux-capture.js', 'utf8');",
+      gcProbeBody,
+    ].join('\n');
+    execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', gcSubprocessScript], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+  }
 });
