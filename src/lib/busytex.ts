@@ -37,6 +37,9 @@ export interface DiagnosticParseContext {
 
 export interface TexCompilerOptions {
   auxCaptureTimeoutMs?: number;
+  initTimeoutMs?: number;
+  initRetries?: number;
+  initRetryDelayMs?: number;
   createRunnerSession?: () => {
     runner: BusyTexRunner;
     pdflatex: PdfLatex;
@@ -751,6 +754,311 @@ class CompileAbortedError extends Error {
   }
 }
 
+const DEFAULT_BUSY_INIT_TIMEOUT_MS = 120_000;
+const DOWNLOAD_PROGRESS_REGEX = /^(?:Preparing|Downloading data)\.\.\. \((\d+)\/(\d+)\)$/;
+
+function parseBusyTexDownloadProgress(
+  message: string,
+): { loaded: number; total: number; percent: number } | null {
+  if (message === 'All downloads complete.') {
+    return { loaded: 1, total: 1, percent: 100 };
+  }
+  const match = DOWNLOAD_PROGRESS_REGEX.exec(message);
+  if (!match) return null;
+  const loaded = Number(match[1]);
+  const total = Number(match[2]);
+  return {
+    loaded,
+    total,
+    percent: total > 0 ? Math.round((loaded / total) * 100) : 0,
+  };
+}
+
+type BusyTexRunnerInternals = {
+  initialized: boolean;
+  worker: Worker | null;
+  getBiberAssetPaths: () => { biberJs: string; biberWasm: string; biberData: string };
+  getEngineAssetNames: () => { jsFile: string; wasmFile: string };
+};
+
+/**
+ * BusyTexRunner subclass whose worker initialization timer, retry loop, and shared
+ * preload cache invalidation halt immediately when `terminate()` is called.
+ */
+class CancellableBusyTexRunner extends BusyTexRunner {
+  private disposed = false;
+  private activeInitAbort: (() => void) | null = null;
+  private readonly initTimeoutMs: number;
+
+  constructor(config: ConstructorParameters<typeof BusyTexRunner>[0], initTimeoutMs?: number) {
+    super(config);
+    this.initTimeoutMs = initTimeoutMs ?? DEFAULT_BUSY_INIT_TIMEOUT_MS;
+  }
+
+  terminate(): void {
+    this.disposed = true;
+    const abortInit = this.activeInitAbort;
+    this.activeInitAbort = null;
+    if (abortInit) {
+      abortInit();
+    }
+    super.terminate();
+  }
+
+  async initialize(useWorker = true): Promise<void> {
+    if (this.disposed) {
+      throw new CompileAbortedError('TeX initialization cancelled', true);
+    }
+    if (this.isInitialized()) {
+      return;
+    }
+    if (!useWorker) {
+      return super.initialize(false);
+    }
+
+    const config = this.getConfig();
+    const internals = this as unknown as BusyTexRunnerInternals;
+
+    // Trigger BusyTeX cache version check once without mutating caches.
+    await this.isPackageCached(config.preloadDataPackages[0] || '').catch(() => {});
+    if (this.disposed) {
+      throw new CompileAbortedError('TeX initialization cancelled', true);
+    }
+
+    const maxAttempts = config.initRetries + 1;
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.disposed) {
+        throw new CompileAbortedError('TeX initialization cancelled', true);
+      }
+
+      try {
+        await this.initializeWorkerCancellable(config, internals);
+        if (this.disposed) {
+          super.terminate();
+          throw new CompileAbortedError('TeX initialization cancelled', true);
+        }
+        internals.initialized = true;
+        return;
+      } catch (error) {
+        if (this.disposed || error instanceof CompileAbortedError) {
+          super.terminate();
+          throw new CompileAbortedError('TeX initialization cancelled', true);
+        }
+        lastError = error;
+        super.terminate();
+        if (attempt === maxAttempts) {
+          break;
+        }
+      }
+
+      for (const packageUrl of config.preloadDataPackages) {
+        if (this.disposed) {
+          throw new CompileAbortedError('TeX initialization cancelled', true);
+        }
+        try {
+          await this.deletePackageCache(packageUrl);
+        } catch {
+          // Ignore cache cleanup errors during retry preparation
+        }
+      }
+
+      if (this.disposed) {
+        throw new CompileAbortedError('TeX initialization cancelled', true);
+      }
+      await this.cancellableDelay(config.initRetryDelayMs * attempt);
+    }
+
+    const detail = lastError instanceof Error ? lastError.message : String(lastError);
+    throw new Error(`Failed to initialize BusyTeX: ${detail}`);
+  }
+
+  private cancellableDelay(ms: number): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const abortDelay = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (this.activeInitAbort === abortDelay) {
+          this.activeInitAbort = null;
+        }
+        reject(new CompileAbortedError('TeX initialization cancelled', true));
+      };
+
+      this.activeInitAbort = abortDelay;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        timer = null;
+        if (this.activeInitAbort === abortDelay) {
+          this.activeInitAbort = null;
+        }
+        if (this.disposed) {
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+        } else {
+          resolve();
+        }
+      }, ms);
+    });
+  }
+
+  private initializeWorkerCancellable(
+    config: ReturnType<BusyTexRunner['getConfig']>,
+    internals: BusyTexRunnerInternals,
+  ): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new CompileAbortedError('TeX initialization cancelled', true));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const workerPath = `${config.busytexBasePath}/busytex_worker.js`;
+      const worker = new Worker(workerPath);
+      internals.worker = worker;
+
+      let settled = false;
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanupListenersAndTimer = () => {
+        if (timeout !== null) {
+          clearTimeout(timeout);
+          timeout = null;
+        }
+        if (this.activeInitAbort === abortAttempt) {
+          this.activeInitAbort = null;
+        }
+        if (worker.onmessage === onMessage) {
+          worker.onmessage = null;
+        }
+        if (worker.onerror === onError) {
+          worker.onerror = null;
+        }
+      };
+
+      const abortAttempt = () => {
+        if (settled) return;
+        settled = true;
+        cleanupListenersAndTimer();
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        if (internals.worker === worker) {
+          internals.worker = null;
+        }
+        reject(new CompileAbortedError('TeX initialization cancelled', true));
+      };
+
+      const settleSuccess = () => {
+        if (settled) return;
+        settled = true;
+        cleanupListenersAndTimer();
+        if (this.disposed) {
+          try {
+            worker.terminate();
+          } catch {
+            // ignore
+          }
+          if (internals.worker === worker) {
+            internals.worker = null;
+          }
+          reject(new CompileAbortedError('TeX initialization cancelled', true));
+          return;
+        }
+        resolve();
+      };
+
+      const settleError = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanupListenersAndTimer();
+        reject(err);
+      };
+
+      const resetTimeout = () => {
+        if (timeout !== null) {
+          clearTimeout(timeout);
+        }
+        timeout = setTimeout(() => {
+          settleError(new Error('Timeout waiting for BusyTeX worker to initialize'));
+        }, this.initTimeoutMs);
+      };
+
+      const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
+        if (settled) return;
+        if (this.disposed) {
+          abortAttempt();
+          return;
+        }
+        if (data?.initialized) {
+          settleSuccess();
+        } else if (data?.exception !== undefined) {
+          settleError(
+            new Error(
+              typeof data.exception === 'string' ? data.exception : String(data.exception),
+            ),
+          );
+        } else if (typeof data?.print === 'string') {
+          const progress = parseBusyTexDownloadProgress(data.print);
+          if (progress) {
+            config.onDownloadProgress(progress);
+            resetTimeout();
+          }
+        }
+      };
+
+      const onError = (error: Event) => {
+        if (typeof error?.preventDefault === 'function') {
+          error.preventDefault();
+        }
+        if (this.disposed) {
+          abortAttempt();
+          return;
+        }
+        settleError(new Error('BusyTeX worker failed to initialize'));
+      };
+
+      this.activeInitAbort = abortAttempt;
+      resetTimeout();
+      worker.onmessage = onMessage;
+      worker.onerror = onError;
+
+      if (this.disposed) {
+        abortAttempt();
+        return;
+      }
+
+      const { jsFile, wasmFile } = internals.getEngineAssetNames();
+      const { biberJs, biberWasm, biberData } = internals.getBiberAssetPaths();
+      try {
+        worker.postMessage({
+          busytex_js: `${config.busytexBasePath}/${jsFile}`,
+          busytex_wasm: `${config.busytexBasePath}/${wasmFile}`,
+          biber_js: biberJs,
+          biber_wasm: biberWasm,
+          biber_data: biberData,
+          preload_data_packages_js: config.preloadDataPackages,
+          data_packages_js: config.catalogDataPackages,
+          texmf_local: [],
+          preload: true,
+        });
+      } catch (postErr) {
+        settleError(postErr);
+      }
+    });
+  }
+}
+
 export class TexCompiler {
   private runner: BusyTexRunner | null = null;
   private pdflatex: PdfLatex | null = null;
@@ -759,6 +1067,9 @@ export class TexCompiler {
   private statusCallback: ((stage: BusyTexStage, detail: string) => void) | null = null;
 
   private readonly auxCaptureTimeoutMs: number;
+  private readonly initTimeoutMs?: number;
+  private readonly initRetries?: number;
+  private readonly initRetryDelayMs?: number;
   private readonly createRunnerSession?: TexCompilerOptions['createRunnerSession'];
 
   private runnerGeneration = 0;
@@ -770,6 +1081,9 @@ export class TexCompiler {
 
   constructor(options: TexCompilerOptions = {}) {
     this.auxCaptureTimeoutMs = options.auxCaptureTimeoutMs ?? AUX_CAPTURE_TIMEOUT_MS;
+    this.initTimeoutMs = options.initTimeoutMs;
+    this.initRetries = options.initRetries;
+    this.initRetryDelayMs = options.initRetryDelayMs;
     this.createRunnerSession = options.createRunnerSession;
   }
 
@@ -830,21 +1144,26 @@ export class TexCompiler {
       // hyperref, graphicx, natbib, plainnat.bst, T1 fontenc, and pdflatex/xelatex formats.
       const preloadPackages = [`${basePath}/texlive-extra.js`];
 
-      runner = new BusyTexRunner({
-        busytexBasePath: basePath,
-        engineMode: 'combined',
-        preloadDataPackages: preloadPackages,
-        catalogDataPackages: [],
-        verbose: false,
-        onDownloadProgress: (progress) => {
-          if (generation !== this.runnerGeneration) return;
-          if (progress.percent < 100) {
-            this.emitStatus('loading', `Downloading TeX Live assets (${progress.percent}%)...`);
-          } else {
-            this.emitStatus('loading', 'Initializing TeX Live filesystem...');
-          }
+      runner = new CancellableBusyTexRunner(
+        {
+          busytexBasePath: basePath,
+          engineMode: 'combined',
+          preloadDataPackages: preloadPackages,
+          catalogDataPackages: [],
+          initRetries: this.initRetries,
+          initRetryDelayMs: this.initRetryDelayMs,
+          verbose: false,
+          onDownloadProgress: (progress) => {
+            if (generation !== this.runnerGeneration) return;
+            if (progress.percent < 100) {
+              this.emitStatus('loading', `Downloading TeX Live assets (${progress.percent}%)...`);
+            } else {
+              this.emitStatus('loading', 'Initializing TeX Live filesystem...');
+            }
+          },
         },
-      });
+        this.initTimeoutMs,
+      );
       pdflatex = new PdfLatex(runner, false);
       xelatex = new XeLatex(runner, false);
     }

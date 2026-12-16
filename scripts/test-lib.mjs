@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { gzipSync, zipSync, zlibSync } from 'fflate';
+import { BusyTexRunner } from 'texlyre-busytex';
 import {
   MAX_ARCHIVE_FILES,
   MAX_COMPRESSED_BYTES,
@@ -2492,7 +2494,7 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
   // 6. Compile-time MEMFS recording avoids FS.readdir completely even with 20,000 flat aux files
   let readdirCallsC = 0;
   const memfsFiles = new Map();
-  const rootNode = { name: '/', parent: null, mount: null };
+  const rootNode = { name: '/', parent: null, mount: null, contents: {} };
   rootNode.parent = rootNode;
   const projMount = { mountpoint: '/proj', root: rootNode };
   rootNode.mount = projMount;
@@ -2501,10 +2503,19 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
   const MEMFS = {
     createNode(parent, name, mode) {
       const node = { name, parent, mode, mount: projMount };
+      if (parent && parent.contents) {
+        parent.contents[name] = node;
+      }
       return node;
     },
     node_ops: {
       rename(oldNode, newDir, newName) {
+        if (oldNode.parent && oldNode.parent.contents) {
+          delete oldNode.parent.contents[oldNode.name];
+        }
+        if (newDir && newDir.contents) {
+          newDir.contents[newName] = oldNode;
+        }
         oldNode.name = newName;
         oldNode.parent = newDir;
       },
@@ -2523,7 +2534,7 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
       Module: Promise.resolve({
         FS: {
           filesystems: { MEMFS },
-          analyzePath: (p) => ({ exists: p === '/proj' }),
+          analyzePath: (p) => ({ exists: p === '/proj', object: p === '/proj' ? rootNode : null }),
           readdir: () => {
             readdirCallsC += 1;
             throw new Error('FS.readdir must not be called when MEMFS recorder is active');
@@ -2544,7 +2555,14 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
         },
       }),
       async compile() {
-        const subDir = { name: 'sub', parent: rootNode, mode: 0o040755, mount: projMount };
+        const subDir = {
+          name: 'sub',
+          parent: rootNode,
+          mode: 0o040755,
+          mount: projMount,
+          contents: {},
+        };
+        rootNode.contents.sub = subDir;
         const addFile = (parent, dirPrefix, name, contentStr) => {
           MEMFS.createNode(parent, name, 0o100644);
           const rel = dirPrefix ? `${dirPrefix}/${name}` : name;
@@ -2955,4 +2973,387 @@ test('Live Preview turn-10 fixes: MEMFS directory rename tracking and TexCompile
   assert.equal(res3.failureKind, 'cancelled');
   assert.equal(cancelSession, 2);
   assert.equal(cancelSession2Terminated, true);
+});
+
+test('Live Preview turn-11 fixes: cancellable BusyTexRunner init and weak/released aux capture', async () => {
+  const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  const origWorker = globalThis.Worker;
+  const origDeletePackageCache = BusyTexRunner.prototype.deletePackageCache;
+
+  try {
+    // Part A: CancellableBusyTexRunner stops init timer, cache eviction, and retry loop on cancel
+    let scenario = 'aux-timeout-recovery';
+    let workersCreated = 0;
+    let workersTerminated = 0;
+    let cacheDeleteCalls = 0;
+    let onSecondWorkerCreated = null;
+
+    BusyTexRunner.prototype.deletePackageCache = async () => {
+      cacheDeleteCalls += 1;
+    };
+
+    class MockWorker {
+      constructor() {
+        workersCreated += 1;
+        this.idx = workersCreated;
+        this.onmessage = null;
+        this.onerror = null;
+        this.terminated = false;
+        if (this.idx === 2 && onSecondWorkerCreated) {
+          onSecondWorkerCreated();
+        }
+      }
+      postMessage(msg) {
+        if (this.terminated || !msg || typeof msg !== 'object') return;
+        if (msg.busytex_js) {
+          if (scenario === 'aux-timeout-recovery') {
+            if (this.idx === 1) {
+              queueMicrotask(() => {
+                if (!this.terminated) {
+                  this.onmessage?.({ data: { initialized: { pdftex: 'ok' } } });
+                }
+              });
+            }
+            // Worker 2 intentionally hangs during init until cancelled
+          } else if (scenario === 'retry-delay-cancel') {
+            queueMicrotask(() => {
+              if (!this.terminated) {
+                this.onmessage?.({ data: { exception: 'transient init failure' } });
+              }
+            });
+          } else if (scenario === 'non-cancel-retry') {
+            if (this.idx === 2) {
+              queueMicrotask(() => {
+                if (!this.terminated) {
+                  this.onmessage?.({ data: { initialized: { pdftex: 'ok' } } });
+                }
+              });
+            }
+            // Worker 1 hangs past initTimeoutMs so retry path is exercised
+          }
+          return;
+        }
+        if (msg.main_tex_path && scenario === 'non-cancel-retry' && this.idx === 2) {
+          queueMicrotask(() => {
+            if (!this.terminated) {
+              this.onmessage?.({
+                data: { exit_code: 0, pdf: validPdf, log: '', logs: [] },
+              });
+            }
+          });
+        }
+      }
+      terminate() {
+        if (!this.terminated) {
+          this.terminated = true;
+          workersTerminated += 1;
+        }
+      }
+    }
+    globalThis.Worker = /** @type {any} */ (MockWorker);
+
+    // Scenario 1: Cancel during Worker 2 recovery init after aux-loader timeout
+    const compiler1 = new TexCompiler({
+      auxCaptureTimeoutMs: 25,
+      initTimeoutMs: 40,
+      initRetryDelayMs: 25,
+      initRetries: 2,
+    });
+    onSecondWorkerCreated = () => {
+      setTimeout(() => compiler1.cancel(), 5);
+    };
+    const res1 = await compiler1.compile('\\documentclass{article}\\begin{document}A\\end{document}', {
+      engine: 'pdflatex',
+      captureAux: true,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(res1.success, false);
+    assert.equal(res1.failureKind, 'cancelled');
+    assert.equal(workersCreated, 2);
+    assert.equal(workersTerminated, 2);
+    assert.equal(cacheDeleteCalls, 0);
+
+    // Scenario 2: Cancel while sleeping inside BusyTexRunner retry backoff
+    scenario = 'retry-delay-cancel';
+    workersCreated = 0;
+    workersTerminated = 0;
+    cacheDeleteCalls = 0;
+    onSecondWorkerCreated = null;
+    const compiler2 = new TexCompiler({
+      initTimeoutMs: 40,
+      initRetryDelayMs: 60,
+      initRetries: 2,
+    });
+    const compile2Promise = compiler2.compile(
+      '\\documentclass{article}\\begin{document}B\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    compiler2.cancel();
+    const res2 = await compile2Promise;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(res2.success, false);
+    assert.equal(res2.failureKind, 'cancelled');
+    assert.equal(workersCreated, 1);
+    assert.equal(workersTerminated, 1);
+
+    // Scenario 3: Genuine non-cancelled attempt-1 timeout still clears cache and retries
+    scenario = 'non-cancel-retry';
+    workersCreated = 0;
+    workersTerminated = 0;
+    cacheDeleteCalls = 0;
+    const compiler3 = new TexCompiler({
+      initTimeoutMs: 30,
+      initRetryDelayMs: 15,
+      initRetries: 1,
+    });
+    const res3 = await compiler3.compile(
+      '\\documentclass{article}\\begin{document}C\\end{document}',
+      { engine: 'pdflatex' },
+    );
+    assert.equal(res3.success, true);
+    assert.ok(res3.pdf && res3.pdf.byteLength === 4);
+    assert.equal(workersCreated, 2);
+    assert.equal(cacheDeleteCalls, 1);
+    compiler3.dispose();
+  } finally {
+    globalThis.Worker = origWorker;
+    BusyTexRunner.prototype.deletePackageCache = origDeletePackageCache;
+  }
+
+  // Part B: unlink frees recorder slots, record clears after capture, and detached buffers GC
+  const captureScriptPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../public/busytex-aux-capture.js',
+  );
+  const captureScriptSrc = readFileSync(captureScriptPath, 'utf8');
+
+  let readdirCalls = 0;
+  const rootNode = { name: '/', parent: null, mode: 0o040755, mount: null, contents: {} };
+  rootNode.parent = rootNode;
+  const projMount = { mountpoint: '/proj', root: rootNode };
+  rootNode.mount = projMount;
+
+  const MEMFS = {
+    createNode(parent, name, mode) {
+      const node = {
+        name,
+        parent,
+        mode,
+        mount: projMount,
+        contents: (mode & 0o170000) === 0o040000 ? {} : new Uint8Array(0),
+      };
+      if (parent && parent.contents) {
+        parent.contents[name] = node;
+      }
+      return node;
+    },
+    node_ops: {
+      rename(oldNode, newDir, newName) {
+        if (oldNode.parent && oldNode.parent.contents) {
+          delete oldNode.parent.contents[oldNode.name];
+        }
+        newDir.contents[newName] = oldNode;
+        oldNode.name = newName;
+      },
+      unlink(parent, name) {
+        delete parent.contents[name];
+      },
+    },
+    ops_table: { dir: { node: null } },
+  };
+  MEMFS.ops_table.dir.node = {
+    rename: MEMFS.node_ops.rename,
+    unlink: MEMFS.node_ops.unlink,
+  };
+
+  const lookupRelNode = (full) => {
+    const clean = full.replace(/^\/proj\/?/, '');
+    if (!clean) return rootNode;
+    let cur = rootNode;
+    for (const seg of clean.split('/')) {
+      if (!cur || !cur.contents || typeof cur.contents !== 'object') return null;
+      cur = cur.contents[seg] ?? null;
+    }
+    return cur;
+  };
+
+  const posted = [];
+  const mockWorker = {
+    pipeline: {
+      project_dir: '/proj',
+      Module: Promise.resolve({
+        FS: {
+          filesystems: { MEMFS },
+          analyzePath: (p) => {
+            const obj = lookupRelNode(p);
+            return { exists: Boolean(obj), object: obj };
+          },
+          readdir: () => {
+            readdirCalls += 1;
+            const out = [];
+            for (const name of Object.keys(rootNode.contents)) {
+              out.push(name);
+            }
+            return out;
+          },
+          lstat: (p) => {
+            const node = lookupRelNode(p);
+            if (!node) throw new Error(`ENOENT: ${p}`);
+            return {
+              mode: node.mode,
+              size: node.contents instanceof Uint8Array ? node.contents.byteLength : 0,
+            };
+          },
+          isDir: (m) => (m & 0o170000) === 0o040000,
+          isLink: () => false,
+          isFile: (m) => (m & 0o170000) === 0o100000,
+          readFile: (p) => lookupRelNode(p).contents,
+        },
+        PATH: { join: (a, b) => (a.endsWith('/') ? `${a}${b}` : `${a}/${b}`) },
+      }),
+      async compile() {
+        for (let i = 0; i < 150; i++) {
+          const tmpName = `temp_${i}.aux`;
+          const n = MEMFS.createNode(rootNode, tmpName, 0o100644);
+          n.contents = encoder.encode('tmp');
+          MEMFS.node_ops.unlink(rootNode, tmpName);
+        }
+        const kept = MEMFS.createNode(rootNode, 'kept.aux', 0o100644);
+        kept.contents = encoder.encode('kept-data');
+        return { success: true };
+      },
+    },
+    onmessage: null,
+    postMessage: (msg) => {
+      posted.push(msg);
+    },
+  };
+  mockWorker.self = mockWorker;
+  runInNewContext(captureScriptSrc, mockWorker);
+
+  await mockWorker.pipeline.compile();
+  await mockWorker.onmessage({
+    data: {
+      difftexr_read_aux_files: {
+        requestId: 1,
+        maxFiles: 32,
+        maxTotalBytes: 4 * 1024 * 1024,
+        mainTexPath: 'main.tex',
+      },
+    },
+  });
+  assert.equal(readdirCalls, 0);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].truncated, false);
+  assert.deepEqual(
+    Array.from(posted[0].difftexr_aux_files, (f) => String(f.path)),
+    ['kept.aux'],
+  );
+
+  // Second read without another compile falls back to walk() because lastCompileRecord was released
+  await mockWorker.onmessage({
+    data: {
+      difftexr_read_aux_files: {
+        requestId: 2,
+        maxFiles: 32,
+        maxTotalBytes: 4 * 1024 * 1024,
+        mainTexPath: 'main.tex',
+      },
+    },
+  });
+  assert.equal(readdirCalls, 1);
+
+  // Real --expose-gc check verifying 8 MiB unlinked buffers are reclaimable during and after build
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const gcCheck = [
+    "import assert from 'node:assert/strict';",
+    "import { readFileSync } from 'node:fs';",
+    "import { runInNewContext } from 'node:vm';",
+    "const src = readFileSync('web/public/busytex-aux-capture.js', 'utf8');",
+    'const rootNode = { name: "/", parent: null, mode: 0o040755, mount: null, contents: {} };',
+    'rootNode.parent = rootNode;',
+    'const projMount = { mountpoint: "/proj", root: rootNode };',
+    'rootNode.mount = projMount;',
+    'const MEMFS = {',
+    '  createNode(parent, name, mode) {',
+    '    const n = { name, parent, mode, mount: projMount, contents: new Uint8Array(0) };',
+    '    parent.contents[name] = n;',
+    '    return n;',
+    '  },',
+    '  node_ops: { rename() {}, unlink(p, name) { delete p.contents[name]; } },',
+    '};',
+    'let lastPosted = null;',
+    'const mock = {',
+    '  pipeline: {',
+    '    project_dir: "/proj",',
+    '    Module: Promise.resolve({',
+    '      FS: {',
+    '        filesystems: { MEMFS },',
+    '        analyzePath: () => ({ exists: true, object: rootNode }),',
+    '        readdir: () => [],',
+    '        lstat: (p) => {',
+    '          const n = rootNode.contents[p.slice("/proj/".length)];',
+    '          if (!n) throw new Error("ENOENT");',
+    '          return { mode: n.mode, size: n.contents.byteLength };',
+    '        },',
+    '        isDir: (m) => (m & 0o170000) === 0o040000,',
+    '        isLink: () => false,',
+    '        isFile: (m) => (m & 0o170000) === 0o100000,',
+    '        readFile: (p) => rootNode.contents[p.slice("/proj/".length)].contents,',
+    '      },',
+    '      PATH: { join: (a, b) => a + "/" + b },',
+    '    }),',
+    '    async compile() {',
+    '      const res = await this.__compileBody();',
+    '      return res;',
+    '    },',
+    '  },',
+    '  onmessage: null,',
+    '  postMessage: (m) => { lastPosted = m; },',
+    '};',
+    'mock.self = mock;',
+    'runInNewContext(src, mock);',
+    'let midBuildNodeWeak;',
+    'let midBuildBufWeak;',
+    'function allocateAndDetachDirectly() {',
+    '  const big = MEMFS.createNode(rootNode, "mid_big.aux", 0o100644);',
+    '  big.contents = new Uint8Array(8 * 1024 * 1024);',
+    '  midBuildNodeWeak = new WeakRef(big);',
+    '  midBuildBufWeak = new WeakRef(big.contents);',
+    '  delete rootNode.contents["mid_big.aux"];',
+    '}',
+    'mock.pipeline.__compileBody = async () => {',
+    '  allocateAndDetachDirectly();',
+    '  await new Promise((r) => setTimeout(r, 0));',
+    '  globalThis.gc();',
+    '  await new Promise((r) => setTimeout(r, 0));',
+    '  globalThis.gc();',
+    '  assert.equal(midBuildNodeWeak.deref(), undefined);',
+    '  assert.equal(midBuildBufWeak.deref(), undefined);',
+    '  const small = MEMFS.createNode(rootNode, "kept_small.aux", 0o100644);',
+    '  small.contents = new Uint8Array([1, 2, 3]);',
+    '  return { success: true };',
+    '};',
+    'await mock.pipeline.compile();',
+    'await mock.onmessage({ data: { difftexr_read_aux_files: { requestId: 1, maxFiles: 32, maxTotalBytes: 4194304, mainTexPath: "main.tex" } } });',
+    'assert.equal(lastPosted.difftexr_aux_files.length, 1);',
+    'let keptWeak;',
+    'function detachKept() {',
+    '  keptWeak = new WeakRef(rootNode.contents["kept_small.aux"]);',
+    '  delete rootNode.contents["kept_small.aux"];',
+    '}',
+    'detachKept();',
+    'lastPosted = null;',
+    'await new Promise((r) => setTimeout(r, 0));',
+    'globalThis.gc();',
+    'await new Promise((r) => setTimeout(r, 0));',
+    'globalThis.gc();',
+    'assert.equal(keptWeak.deref(), undefined);',
+  ].join('\n');
+
+  execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', gcCheck], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
 });

@@ -11,10 +11,35 @@
   const DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
   const DEFAULT_MAX_VISITS = 512;
   const MAX_RECORDED_AUX = 128;
+  const HAS_WEAK_REF = typeof WeakRef === 'function';
 
   const hookedModules = new WeakSet();
   let activeRecord = null;
   let lastCompileRecord = null;
+
+  function derefEntry(entry) {
+    return HAS_WEAK_REF ? entry.deref() : entry;
+  }
+
+  function pruneDeadEntries(record) {
+    if (!HAS_WEAK_REF || !record || !record.entries) return;
+    for (const entry of record.entries) {
+      if (entry.deref() === undefined) {
+        record.entries.delete(entry);
+      }
+    }
+  }
+
+  function untrackMemfsNode(node, record) {
+    const target = record || (activeRecord && activeRecord.active ? activeRecord : lastCompileRecord);
+    if (!target || !node) return;
+    const entry = target.refByNode.get(node);
+    if (entry !== undefined) {
+      target.entries.delete(entry);
+      target.refByNode.delete(node);
+    }
+    target.seen.delete(node);
+  }
 
   function normalizeAuxRelPath(raw) {
     if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
@@ -60,14 +85,20 @@
       }
     }
 
-    if (activeRecord.nodes.has(node)) {
+    if (activeRecord.seen.has(node)) {
       return;
     }
-    if (activeRecord.nodes.size >= MAX_RECORDED_AUX) {
-      activeRecord.overflow = true;
-      return;
+    if (activeRecord.entries.size >= MAX_RECORDED_AUX) {
+      pruneDeadEntries(activeRecord);
+      if (activeRecord.entries.size >= MAX_RECORDED_AUX) {
+        activeRecord.overflow = true;
+        return;
+      }
     }
-    activeRecord.nodes.add(node);
+    const entry = HAS_WEAK_REF ? new WeakRef(node) : node;
+    activeRecord.entries.add(entry);
+    activeRecord.refByNode.set(node, entry);
+    activeRecord.seen.add(node);
   }
 
   function resolveNodeRelPath(FS, node, root, rootMount) {
@@ -160,11 +191,53 @@
       }
       const origRename = container.rename;
       const wrappedRename = function (oldNode, newDir, newName) {
+        const overwritten =
+          newDir &&
+          newDir.contents &&
+          typeof newDir.contents === 'object' &&
+          !ArrayBuffer.isView(newDir.contents)
+            ? newDir.contents[newName]
+            : null;
         origRename.call(this, oldNode, newDir, newName);
-        recordMemfsNode(FS, oldNode, newName);
+        if (overwritten && overwritten !== oldNode) {
+          untrackMemfsNode(overwritten);
+        }
+        const effectiveName =
+          typeof newName === 'string' && newName ? newName : oldNode && oldNode.name;
+        const isFile =
+          oldNode &&
+          !(typeof FS.isLink === 'function' && FS.isLink(oldNode.mode)) &&
+          (typeof FS.isFile === 'function' ? FS.isFile(oldNode.mode) : !FS.isDir(oldNode.mode));
+        if (isFile && (!effectiveName || !CACHEABLE_AUX_RE.test(effectiveName))) {
+          untrackMemfsNode(oldNode);
+        } else {
+          recordMemfsNode(FS, oldNode, newName);
+        }
       };
       container.rename = wrappedRename;
       container.__difftexrRenameHooked = wrappedRename;
+    };
+
+    const wrapUnlink = (container) => {
+      if (!container || typeof container.unlink !== 'function' || container.__difftexrUnlinkHooked) {
+        return;
+      }
+      const origUnlink = container.unlink;
+      const wrappedUnlink = function (parent, name) {
+        const victim =
+          parent &&
+          parent.contents &&
+          typeof parent.contents === 'object' &&
+          !ArrayBuffer.isView(parent.contents)
+            ? parent.contents[name]
+            : null;
+        origUnlink.call(this, parent, name);
+        if (victim) {
+          untrackMemfsNode(victim);
+        }
+      };
+      container.unlink = wrappedUnlink;
+      container.__difftexrUnlinkHooked = wrappedUnlink;
     };
 
     if (MEMFS.node_ops) {
@@ -177,6 +250,17 @@
         MEMFS.ops_table.dir.node.rename === rawNodeOpsRename
       ) {
         MEMFS.ops_table.dir.node.rename = MEMFS.node_ops.rename;
+      }
+
+      const rawNodeOpsUnlink = MEMFS.node_ops.unlink;
+      wrapUnlink(MEMFS.node_ops);
+      if (
+        MEMFS.ops_table &&
+        MEMFS.ops_table.dir &&
+        MEMFS.ops_table.dir.node &&
+        MEMFS.ops_table.dir.node.unlink === rawNodeOpsUnlink
+      ) {
+        MEMFS.ops_table.dir.node.unlink = MEMFS.node_ops.unlink;
       }
     }
   }
@@ -217,7 +301,9 @@
         }
         const rec = {
           root,
-          nodes: new Set(),
+          entries: new Set(),
+          seen: new WeakSet(),
+          refByNode: new WeakMap(),
           overflow: false,
           active: true,
           usedRecorder: Boolean(preMod && hookedModules.has(preMod)),
@@ -282,6 +368,10 @@
     const maxCandidates = Math.max(maxFiles * 4, 64);
 
     if (maxFiles === 0 || maxTotalBytes === 0) {
+      if (lastCompileRecord && lastCompileRecord.root === root) {
+        lastCompileRecord.entries.clear();
+        lastCompileRecord = null;
+      }
       return { files: [], transferables: [], truncated: false };
     }
 
@@ -289,9 +379,17 @@
     try {
       rootInfo = FS.analyzePath(root);
     } catch {
+      if (lastCompileRecord && lastCompileRecord.root === root) {
+        lastCompileRecord.entries.clear();
+        lastCompileRecord = null;
+      }
       return { files: [], transferables: [], truncated: false };
     }
     if (!rootInfo || !rootInfo.exists) {
+      if (lastCompileRecord && lastCompileRecord.root === root) {
+        lastCompileRecord.entries.clear();
+        lastCompileRecord = null;
+      }
       return { files: [], transferables: [], truncated: false };
     }
 
@@ -382,83 +480,98 @@
     }
 
     // Step B: prefer bounded compile-time MEMFS records (zero FS.readdir allocation) when available.
-    if (lastCompileRecord && lastCompileRecord.usedRecorder && lastCompileRecord.root === root) {
-      if (lastCompileRecord.overflow) {
-        truncated = true;
-      }
-      const rootMount =
-        rootInfo && rootInfo.object && rootInfo.object.mount ? rootInfo.object.mount : null;
-      for (const node of lastCompileRecord.nodes) {
-        const resolved = resolveNodeRelPath(FS, node, root, rootMount);
-        if (resolved.tooDeep) {
+    const compileRecord =
+      lastCompileRecord && lastCompileRecord.root === root ? lastCompileRecord : null;
+    try {
+      if (compileRecord && compileRecord.usedRecorder) {
+        if (compileRecord.overflow) {
           truncated = true;
-          continue;
         }
-        if (!resolved.path) {
-          continue;
+        const rootMount =
+          rootInfo && rootInfo.object && rootInfo.object.mount ? rootInfo.object.mount : null;
+        for (const entry of compileRecord.entries) {
+          const node = derefEntry(entry);
+          if (!node) {
+            continue;
+          }
+          const resolved = resolveNodeRelPath(FS, node, root, rootMount);
+          if (resolved.tooDeep) {
+            truncated = true;
+            continue;
+          }
+          if (!resolved.path) {
+            continue;
+          }
+          const priority = isMainPriorityRel(resolved.path.toLowerCase()) ? 0 : 1;
+          considerFile(PATH.join(root, resolved.path), resolved.path, priority);
         }
-        const priority = isMainPriorityRel(resolved.path.toLowerCase()) ? 0 : 1;
-        considerFile(PATH.join(root, resolved.path), resolved.path, priority);
-      }
-    } else {
-      function walk(dir, depth) {
-        if (depth > MAX_DEPTH) {
-          truncated = true;
-          return;
-        }
-        if (visits >= maxVisits) {
-          truncated = true;
-          return;
-        }
-        let entries;
-        try {
-          entries = FS.readdir(dir);
-        } catch {
-          return;
-        }
-
-        for (const name of entries) {
-          if (name === '.' || name === '..') continue;
+      } else {
+        function walk(dir, depth) {
+          if (depth > MAX_DEPTH) {
+            truncated = true;
+            return;
+          }
           if (visits >= maxVisits) {
             truncated = true;
             return;
           }
-          visits += 1;
-
-          const full = PATH.join(dir, name);
-          let stat;
+          let entries;
           try {
-            stat = typeof FS.lstat === 'function' ? FS.lstat(full) : FS.stat(full);
+            entries = FS.readdir(dir);
           } catch {
-            continue;
+            return;
           }
-          if (!stat) continue;
-          if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
-            continue;
-          }
-          if (FS.isDir(stat.mode)) {
-            walk(full, depth + 1);
+
+          for (const name of entries) {
+            if (name === '.' || name === '..') continue;
             if (visits >= maxVisits) {
               truncated = true;
               return;
             }
-            continue;
-          }
-          if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
-            continue;
-          }
+            visits += 1;
 
-          const rel = full.startsWith(rootPrefix) ? full.slice(rootPrefix.length) : full;
-          const norm = normalizeAuxRelPath(rel);
-          if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
-            continue;
+            const full = PATH.join(dir, name);
+            let stat;
+            try {
+              stat = typeof FS.lstat === 'function' ? FS.lstat(full) : FS.stat(full);
+            } catch {
+              continue;
+            }
+            if (!stat) continue;
+            if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
+              continue;
+            }
+            if (FS.isDir(stat.mode)) {
+              walk(full, depth + 1);
+              if (visits >= maxVisits) {
+                truncated = true;
+                return;
+              }
+              continue;
+            }
+            if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
+              continue;
+            }
+
+            const rel = full.startsWith(rootPrefix) ? full.slice(rootPrefix.length) : full;
+            const norm = normalizeAuxRelPath(rel);
+            if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
+              continue;
+            }
+            const priority = isMainPriorityRel(norm.toLowerCase()) ? 0 : 1;
+            considerFile(full, norm, priority, stat);
           }
-          const priority = isMainPriorityRel(norm.toLowerCase()) ? 0 : 1;
-          considerFile(full, norm, priority, stat);
+        }
+
+        walk(root, 0);
+      }
+    } finally {
+      if (compileRecord) {
+        compileRecord.entries.clear();
+        if (lastCompileRecord === compileRecord) {
+          lastCompileRecord = null;
         }
       }
-
-      walk(root, 0);
     }
 
     // Step C: sort main artifacts first, then alphabetically, and enforce count/byte limits.
