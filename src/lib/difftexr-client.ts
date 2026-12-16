@@ -90,6 +90,7 @@ export class DiffClient {
       sourceIndex: SyncTexIndex | null;
       diffIndex: SyncTexIndex | null;
       pageMediaBoxes: Array<[number, number, number, number] | null>;
+      mediaBoxesIncomplete: boolean;
     }) => void;
     reject: (reason: Error) => void;
     cleanup?: () => void;
@@ -477,6 +478,7 @@ export class DiffClient {
             sourceIndex: msg.sourceIndex,
             diffIndex: msg.diffIndex,
             pageMediaBoxes: msg.pageMediaBoxes,
+            mediaBoxesIncomplete: msg.mediaBoxesIncomplete,
           });
         } else if (!msg.ok) {
           active.reject(new Error(msg.error));
@@ -517,6 +519,7 @@ export class DiffClient {
     sourceIndex: SyncTexIndex | null;
     diffIndex: SyncTexIndex | null;
     pageMediaBoxes: Array<[number, number, number, number] | null>;
+    mediaBoxesIncomplete: boolean;
   }> {
     if (this.disposed) {
       return Promise.reject(new Error('DiffClient has been disposed'));
@@ -525,7 +528,12 @@ export class DiffClient {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
     }
     if (!rawSyncTexBytes || rawSyncTexBytes.byteLength === 0) {
-      return { sourceIndex: null, diffIndex: null, pageMediaBoxes: [] };
+      return {
+        sourceIndex: null,
+        diffIndex: null,
+        pageMediaBoxes: [],
+        mediaBoxesIncomplete: false,
+      };
     }
 
     if (this.activeSyncTex) {
@@ -536,6 +544,7 @@ export class DiffClient {
       sourceIndex: SyncTexIndex | null;
       diffIndex: SyncTexIndex | null;
       pageMediaBoxes: Array<[number, number, number, number] | null>;
+      mediaBoxesIncomplete: boolean;
     }>(
       (resolve, reject) => {
         let worker: Worker;

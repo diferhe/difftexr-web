@@ -125,7 +125,11 @@ code:
   `.git`) are skipped on import.
 - **SyncTeX**: BusyTeX compiles with `-synctex=1`, and difftexr in WebAssembly
   rewrites the SyncTeX data back to the `New .tex` files (including
-  `--flatten` projects and wrapped fragments). From `New .tex` or `Diff
+  `--flatten` projects and wrapped fragments). Because the bundled BusyTeX
+  pipeline passes `-synctex=1` rather than `-synctex=5`, PDF XForms defined via
+  `\pdfxform` / `\pdfrefxform` sync to their placement line rather than inside
+  the form definition (though the SyncTeX parser also resolves nested
+  `SyncTeX Version:5` form blocks when present). From `New .tex` or `Diff
   Source`, click **Sync → PDF**, press `Ctrl/Cmd+Click`, or press
   `Alt+Shift+J` to jump to the matching spot in the PDF. From the PDF,
   double-click, press `Ctrl/Cmd+Click`, or use **Sync → Source** (`Enter` or

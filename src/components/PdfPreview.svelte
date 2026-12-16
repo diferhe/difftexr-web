@@ -23,6 +23,7 @@
     visible?: boolean;
     hasSyncTex?: boolean;
     pageMediaBoxes?: Array<[number, number, number, number] | null>;
+    mediaBoxesIncomplete?: boolean;
     syncHighlight?: { page: number; rects: SyncTexRect[]; id: number } | null;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
@@ -41,6 +42,7 @@
     visible = true,
     hasSyncTex = false,
     pageMediaBoxes = [],
+    mediaBoxesIncomplete = false,
     syncHighlight = null,
     onopenDiagnostics,
     onretryCompile,
@@ -602,13 +604,24 @@
     pumpRenderQueue();
   }
 
+  let hasIncompleteMediaBoxes = $derived(
+    mediaBoxesIncomplete || (pageMediaBoxes.length > 0 && pageMediaBoxes.length !== pageCount),
+  );
+
+  function getPageMediaBox(pageNum: number): [number, number, number, number] | null {
+    if (hasIncompleteMediaBoxes || pageMediaBoxes.length !== pageCount) {
+      return null;
+    }
+    return pageMediaBoxes[pageNum - 1] ?? null;
+  }
+
   function transformRectForPage(rect: SyncTexRect, pageNum: number): SyncTexRect {
     const baseVp = pageBaseViewports[pageNum - 1];
     if (baseVp) {
       return syncTexRectToViewportRect(
         rect,
         baseVp.clone({ scale: effectiveScale }),
-        pageMediaBoxes[pageNum - 1],
+        getPageMediaBox(pageNum),
       );
     }
     return {
@@ -630,7 +643,7 @@
     if (baseVp && frameWidth > 0 && frameHeight > 0) {
       const vpX = (offsetX / frameWidth) * baseVp.width;
       const vpY = (offsetY / frameHeight) * baseVp.height;
-      return viewportPointToSyncTexPoint(vpX, vpY, baseVp, pageMediaBoxes[pageNum - 1]);
+      return viewportPointToSyncTexPoint(vpX, vpY, baseVp, getPageMediaBox(pageNum));
     }
     const baseSize = pageBaseSizes[pageNum - 1] ?? {
       width: basePageWidth,
@@ -883,11 +896,13 @@
 
       {#if hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && pageCount > 0}
         <span
-          class="pill ok"
+          class={`pill ${hasIncompleteMediaBoxes ? 'warn' : 'ok'}`}
           data-testid="synctex-pill"
-          title="SyncTeX ready — double-click, Ctrl/Cmd-click, or press Enter on a page to jump to source"
+          title={hasIncompleteMediaBoxes
+            ? 'SyncTeX ready, though uncropped PDF page boxes could not be extracted — sync geometry may be approximate on cropped pages'
+            : 'SyncTeX ready — double-click, Ctrl/Cmd-click, or press Enter on a page to jump to source'}
         >
-          SyncTeX
+          {hasIncompleteMediaBoxes ? 'SyncTeX (approx)' : 'SyncTeX'}
         </span>
         <button
           type="button"

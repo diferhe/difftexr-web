@@ -28,7 +28,10 @@ import {
   parseTeXDiagnostics,
   stripTexComments,
 } from '../src/lib/busytex.ts';
-import { extractPdfPageMediaBoxes } from '../src/lib/pdf-boxes.ts';
+import {
+  extractPdfPageMediaBoxes,
+  extractPdfPageMediaBoxesDetailed,
+} from '../src/lib/pdf-boxes.ts';
 import {
   forwardSync,
   inverseSync,
@@ -1407,6 +1410,84 @@ test('SyncTeX: viewport coordinate transforms across all rotations and nonzero C
     ].join('\n'),
   );
   assert.deepEqual(extractPdfPageMediaBoxes(incPdf), [[0, 0, 500, 700]]);
+
+  // Partial metadata (Page 1 in skipped /ObjStm, Page 2 top-level) discards shifted list & marks incomplete
+  const p1Header = '3 0 ';
+  const p1Body = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>';
+  const p1Compressed = zlibSync(encoder.encode(p1Header + p1Body));
+  const partialParts = [
+    encoder.encode('%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n'),
+    encoder.encode('2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n'),
+    encoder.encode('4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] >> endobj\n'),
+    encoder.encode(
+      `5 0 obj << /Type /ObjStm /N 1 /First ${p1Header.length} /Length ${p1Compressed.length} /Filter /FlateDecode >> stream\n`,
+    ),
+    p1Compressed,
+    encoder.encode('\nendstream endobj\ntrailer << /Root 1 0 R >>\n'),
+  ];
+  const partialPdf = new Uint8Array(partialParts.reduce((s, a) => s + a.length, 0));
+  for (let i = 0, off = 0; i < partialParts.length; i++) {
+    partialPdf.set(partialParts[i], off);
+    off += partialParts[i].length;
+  }
+  assert.deepEqual(
+    extractPdfPageMediaBoxesDetailed(partialPdf, { maxStreamDecompressedBytes: 16 }),
+    { boxes: [], incomplete: true },
+  );
+  assert.deepEqual(extractPdfPageMediaBoxes(partialPdf, { maxStreamDecompressedBytes: 16 }), []);
+  assert.deepEqual(extractPdfPageMediaBoxesDetailed(partialPdf), {
+    boxes: [
+      [0, 0, 612, 792],
+      [0, 0, 500, 700],
+    ],
+    incomplete: false,
+  });
+
+  // Cumulative budget charges bytes already expanded before a stream exceeds per-stream cap
+  const dummyHeader = '90 0 ';
+  const dummyBody = `(${'x'.repeat(700)})`;
+  const bigStm1 = zlibSync(encoder.encode(dummyHeader + dummyBody));
+  const dummyHeader2 = '91 0 ';
+  const bigStm2 = zlibSync(encoder.encode(dummyHeader2 + dummyBody));
+  const smallPageHeader = '3 0 ';
+  const smallPageBody = '<< /Type /Page /Parent 2 0 R >>';
+  const smallStm3 = zlibSync(encoder.encode(smallPageHeader + smallPageBody));
+  const budgetParts = [
+    encoder.encode('%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n'),
+    encoder.encode('2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >> endobj\n'),
+    encoder.encode(
+      `10 0 obj << /Type /ObjStm /N 1 /First ${dummyHeader.length} /Length ${bigStm1.length} /Filter /FlateDecode >> stream\n`,
+    ),
+    bigStm1,
+    encoder.encode(
+      `\nendstream endobj\n11 0 obj << /Type /ObjStm /N 1 /First ${dummyHeader2.length} /Length ${bigStm2.length} /Filter /FlateDecode >> stream\n`,
+    ),
+    bigStm2,
+    encoder.encode(
+      `\nendstream endobj\n12 0 obj << /Type /ObjStm /N 1 /First ${smallPageHeader.length} /Length ${smallStm3.length} /Filter /FlateDecode >> stream\n`,
+    ),
+    smallStm3,
+    encoder.encode('\nendstream endobj\ntrailer << /Root 1 0 R >>\n'),
+  ];
+  const budgetPdf = new Uint8Array(budgetParts.reduce((s, a) => s + a.length, 0));
+  for (let i = 0, off = 0; i < budgetParts.length; i++) {
+    budgetPdf.set(budgetParts[i], off);
+    off += budgetParts[i].length;
+  }
+  assert.deepEqual(
+    extractPdfPageMediaBoxesDetailed(budgetPdf, {
+      maxStreamDecompressedBytes: 400,
+      maxTotalDecompressedBytes: 700,
+    }),
+    { boxes: [], incomplete: true },
+  );
+  assert.deepEqual(
+    extractPdfPageMediaBoxesDetailed(budgetPdf, {
+      maxStreamDecompressedBytes: 4000,
+      maxTotalDecompressedBytes: 10000,
+    }),
+    { boxes: [[0, 0, 612, 792]], incomplete: false },
+  );
 });
 
 test('SyncTeX: real XeLaTeX paragraph spans ignore zero-height indent and recover trailing word before kern', () => {
@@ -1605,4 +1686,107 @@ test('SyncTeX: PDF form translation (v5 & root height), template budget, Post sc
     'Postamble:',
   ].join('\n');
   assert.equal(parseSyncTex(budgetSample, '', 5), null);
+
+  // 4. Nested SyncTeX Version:5 forms (BusyTeX output where <1 is nested inside <2) + cyclic safety
+  const nestedV5 = [
+    'SyncTeX Version:5',
+    'Input:1:/home/web_user/project_dir/./main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!1',
+    '{1',
+    '[1,11:4736286,46220574:26673152,41484288,0',
+    '[1,11:8799518,44254494:22609920,36044800,0',
+    'f2:8799518,9451237',
+    '(1,11:8799518,10106597:22609920,455111,0',
+    'x1,10:15050934,10106597',
+    ')',
+    ']',
+    '<2',
+    '[1,6:0,1241543:4609375,1241543,0',
+    '(1,6:0,455111:4261669,455111,127431',
+    'x1,6:1676633,455111',
+    'g1,6:1895086,455111',
+    'x1,6:4261669,455111',
+    ')',
+    '(1,6:0,1241543:4609375,455111,0',
+    'f1:0,1241543',
+    ')',
+    ']',
+    '<1',
+    '(1,3:0,455111:4609375,455111,0',
+    'x1,3:1512792,455111',
+    'g1,3:1731245,455111',
+    'x1,3:4609375,455111',
+    ')',
+    '>',
+    '>',
+    '}1',
+    'Postamble:',
+  ].join('\n');
+
+  const nestedIdx = parseSyncTex(nestedV5, '');
+  assert.ok(nestedIdx !== null);
+
+  const fwdOuter6 = forwardSync(nestedIdx, 'main.tex', 6);
+  assert.ok(fwdOuter6 !== null);
+  assert.equal(fwdOuter6.page, 1);
+  assert.ok(
+    Math.abs(fwdOuter6.rects[0].top - 124.8) < 3,
+    `outer line 6 top=${fwdOuter6.rects[0].top}`,
+  );
+
+  const fwdInner3 = forwardSync(nestedIdx, 'main.tex', 3);
+  assert.ok(fwdInner3 !== null);
+  assert.equal(fwdInner3.page, 1);
+  assert.ok(
+    Math.abs(fwdInner3.rects[0].top - 136.8) < 3,
+    `inner line 3 top=${fwdInner3.rects[0].top}`,
+  );
+
+  const invOuter = inverseSync(nestedIdx, 1, 158, 129);
+  assert.ok(invOuter !== null);
+  assert.equal(invOuter.line, 6);
+
+  const invInner = inverseSync(nestedIdx, 1, 165, 141);
+  assert.ok(invInner !== null);
+  assert.equal(invInner.line, 3);
+  assert.equal(invInner.exact, true);
+
+  // Cyclic form placements terminate safely and respect node budget
+  const cyclicV5 = [
+    'SyncTeX Version:5',
+    'Input:1:/home/web_user/project_dir/c.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '<1',
+    `(1,2:0,${pt(12)}:${pt(100)},${pt(12)},0`,
+    `x1,2:${pt(40)},=`,
+    ')',
+    'f2:0,0',
+    '>',
+    '<2',
+    `(1,3:0,${pt(12)}:${pt(100)},${pt(12)},0`,
+    `x1,3:${pt(40)},=`,
+    ')',
+    'f1:0,0',
+    '>',
+    '{1',
+    `f1:${pt(50)},${pt(100)}`,
+    '}1',
+    'Postamble:',
+  ].join('\n');
+  const cycIdx = parseSyncTex(cyclicV5, '');
+  assert.ok(cycIdx !== null);
+  assert.ok(forwardSync(cycIdx, 'c.tex', 2) !== null);
+  assert.ok(forwardSync(cycIdx, 'c.tex', 3) !== null);
+  assert.equal(parseSyncTex(cyclicV5, '', 2), null);
 });

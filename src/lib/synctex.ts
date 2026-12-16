@@ -72,8 +72,19 @@ interface FormNode {
 
 interface FormDefinition {
   nodes: FormNode[];
+  childPlacements: Array<{ formTag: number; offsetX: number; offsetY: number }>;
   rootHeightPt: number | null;
 }
+
+interface FormStackFrame {
+  tag: number;
+  savedPrevH: number;
+  savedPrevV: number;
+  savedBoxStack: BoxFrame[];
+}
+
+const MAX_FORM_STACK_DEPTH = 32;
+const MAX_FORM_EXPANSION_DEPTH = 16;
 
 interface FormPlacement {
   page: number;
@@ -507,10 +518,22 @@ export function parseSyncTex(
 
   let inContent = false;
   let currentPage = 0;
-  let currentFormTag: number | null = null;
+  const formStack: FormStackFrame[] = [];
   let prevH = 0;
   let prevV = 0;
-  const boxStack: BoxFrame[] = [];
+  let boxStack: BoxFrame[] = [];
+
+  const getCurrentFormTag = (): number | null =>
+    formStack.length > 0 ? formStack[formStack.length - 1].tag : null;
+
+  const ensureFormEntry = (tag: number): FormDefinition => {
+    let entry = forms.get(tag);
+    if (!entry) {
+      entry = { nodes: [], childPlacements: [], rootHeightPt: null };
+      forms.set(tag, entry);
+    }
+    return entry;
+  };
 
   const pushPageNode = (node: SyncTexNode): boolean => {
     totalNodes += 1;
@@ -549,16 +572,13 @@ export function parseSyncTex(
     kind: SyncTexNodeKind,
     approximate = false,
   ): boolean => {
-    if (currentFormTag !== null) {
+    const activeFormTag = getCurrentFormTag();
+    if (activeFormTag !== null) {
       totalNodes += 1;
       if (totalNodes > maxNodes) {
         return false;
       }
-      let formEntry = forms.get(currentFormTag);
-      if (!formEntry) {
-        formEntry = { nodes: [], rootHeightPt: null };
-        forms.set(currentFormTag, formEntry);
-      }
+      const formEntry = ensureFormEntry(activeFormTag);
       formEntry.nodes.push({
         file: loc.file,
         line: loc.line,
@@ -611,37 +631,50 @@ export function parseSyncTex(
       const p = parseIntStrict(rawLine.slice(1));
       if (p !== null && p >= 1) {
         currentPage = p;
-        currentFormTag = null;
+        formStack.length = 0;
         prevH = 0;
         prevV = 0;
-        boxStack.length = 0;
+        boxStack = [];
       }
       continue;
     }
 
     if (first === '}') {
       currentPage = 0;
-      boxStack.length = 0;
+      formStack.length = 0;
+      boxStack = [];
       continue;
     }
 
     if (first === '<') {
       const formTag = parseIntStrict(rawLine.slice(1));
       if (formTag !== null && formTag >= 0) {
-        currentFormTag = formTag;
-        if (!forms.has(formTag)) {
-          forms.set(formTag, { nodes: [], rootHeightPt: null });
+        if (formStack.length >= MAX_FORM_STACK_DEPTH) {
+          return null;
         }
+        formStack.push({
+          tag: formTag,
+          savedPrevH: prevH,
+          savedPrevV: prevV,
+          savedBoxStack: boxStack,
+        });
+        ensureFormEntry(formTag);
         prevH = 0;
         prevV = 0;
-        boxStack.length = 0;
+        boxStack = [];
       }
       continue;
     }
 
     if (first === '>') {
-      currentFormTag = null;
-      boxStack.length = 0;
+      const popped = formStack.pop();
+      if (popped) {
+        prevH = popped.savedPrevH;
+        prevV = popped.savedPrevV;
+        boxStack = popped.savedBoxStack;
+      } else {
+        boxStack = [];
+      }
       continue;
     }
 
@@ -690,7 +723,8 @@ export function parseSyncTex(
       continue;
     }
 
-    if (currentPage < 1 && currentFormTag === null) continue;
+    const activeFormTag = getCurrentFormTag();
+    if (currentPage < 1 && activeFormTag === null) continue;
 
     if (first === 'f') {
       const c1 = rawLine.indexOf(':', 1);
@@ -702,13 +736,21 @@ export function parseSyncTex(
           const vVal = parseCoord(rawLine.slice(comma + 1), prevV);
           if (hVal !== null) prevH = hVal;
           if (vVal !== null) prevV = vVal;
-          if (formTag !== null && hVal !== null && vVal !== null && currentPage >= 1 && currentFormTag === null) {
-            formPlacements.push({
-              page: currentPage,
-              formTag,
-              offsetX: hVal * coordScale + xOffsetPt,
-              offsetY: vVal * coordScale + yOffsetPt,
-            });
+          if (formTag !== null && hVal !== null && vVal !== null) {
+            if (activeFormTag !== null) {
+              ensureFormEntry(activeFormTag).childPlacements.push({
+                formTag,
+                offsetX: hVal * coordScale,
+                offsetY: vVal * coordScale,
+              });
+            } else if (currentPage >= 1) {
+              formPlacements.push({
+                page: currentPage,
+                formTag,
+                offsetX: hVal * coordScale + xOffsetPt,
+                offsetY: vVal * coordScale + yOffsetPt,
+              });
+            }
           }
         }
       }
@@ -732,7 +774,7 @@ export function parseSyncTex(
     // Default BusyTeX `-synctex=1` emits `\pdfxform` leaf records outside any open box
     // at page end without `<tag` ... `>` delimiters; skip top-level orphan leaf records.
     if (
-      currentFormTag === null &&
+      activeFormTag === null &&
       currentPage >= 1 &&
       boxStack.length === 0 &&
       first !== '(' &&
@@ -762,8 +804,8 @@ export function parseSyncTex(
     prevH = hRaw;
     prevV = vRaw;
 
-    const localOffsetX = currentFormTag !== null ? 0 : xOffsetPt;
-    const localOffsetY = currentFormTag !== null ? 0 : yOffsetPt;
+    const localOffsetX = activeFormTag !== null ? 0 : xOffsetPt;
+    const localOffsetY = activeFormTag !== null ? 0 : yOffsetPt;
     const xPt = hRaw * coordScale + localOffsetX;
     const yBaseline = vRaw * coordScale + localOffsetY;
     const isVbox = first === '[' || first === 'v';
@@ -830,8 +872,8 @@ export function parseSyncTex(
       height = Math.max(0, hPt + dPt);
 
       if (pushesBox) {
-        if (currentFormTag !== null && boxStack.length === 0) {
-          const formEntry = forms.get(currentFormTag);
+        if (activeFormTag !== null && boxStack.length === 0) {
+          const formEntry = forms.get(activeFormTag);
           if (formEntry && formEntry.rootHeightPt === null) {
             formEntry.rootHeightPt = hPt;
           }
@@ -960,21 +1002,71 @@ export function parseSyncTex(
     }
   }
 
-  for (const placement of formPlacements) {
-    const template = forms.get(placement.formTag);
-    if (!template || template.nodes.length === 0) continue;
-    const rootHeightPt = template.rootHeightPt ?? 0;
-    for (const item of template.nodes) {
-      if (
-        !pushPageNode({
-          ...item,
-          page: placement.page,
-          left: item.left + placement.offsetX,
-          top: item.top + placement.offsetY - rootHeightPt,
-        })
-      ) {
-        return null;
+  const expandFormPlacement = (
+    page: number,
+    formTag: number,
+    originX: number,
+    originY: number,
+    activeChain: Set<number>,
+    depth: number,
+  ): boolean => {
+    if (depth > MAX_FORM_EXPANSION_DEPTH || activeChain.has(formTag)) {
+      return true;
+    }
+    const template = forms.get(formTag);
+    if (!template) {
+      return true;
+    }
+
+    const baseX = originX;
+    const baseY = originY - (template.rootHeightPt ?? 0);
+
+    activeChain.add(formTag);
+    try {
+      for (const item of template.nodes) {
+        if (
+          !pushPageNode({
+            ...item,
+            page,
+            left: item.left + baseX,
+            top: item.top + baseY,
+          })
+        ) {
+          return false;
+        }
       }
+      for (const child of template.childPlacements) {
+        if (
+          !expandFormPlacement(
+            page,
+            child.formTag,
+            baseX + child.offsetX,
+            baseY + child.offsetY,
+            activeChain,
+            depth + 1,
+          )
+        ) {
+          return false;
+        }
+      }
+    } finally {
+      activeChain.delete(formTag);
+    }
+    return true;
+  };
+
+  for (const placement of formPlacements) {
+    if (
+      !expandFormPlacement(
+        placement.page,
+        placement.formTag,
+        placement.offsetX,
+        placement.offsetY,
+        new Set<number>(),
+        0,
+      )
+    ) {
+      return null;
     }
   }
 

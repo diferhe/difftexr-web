@@ -356,6 +356,7 @@
   let sourceSyncTexIndex = $state<SyncTexIndex | null>(null);
   let diffSyncTexIndex = $state<SyncTexIndex | null>(null);
   let syncTexPageMediaBoxes = $state<Array<[number, number, number, number] | null>>([]);
+  let syncTexMediaBoxesIncomplete = $state(false);
   let syncTexDiffPath = $state<string | null>(null);
   let pdfCompileId = $state(0);
   let pdfLoadedCompileId = $state(0);
@@ -560,6 +561,7 @@
     sourceSyncTexIndex = null;
     diffSyncTexIndex = null;
     syncTexPageMediaBoxes = [];
+    syncTexMediaBoxesIncomplete = false;
     syncTexDiffPath = null;
   }
 
@@ -850,6 +852,7 @@
         sourceSyncTexIndex = null;
         diffSyncTexIndex = null;
         syncTexPageMediaBoxes = [];
+        syncTexMediaBoxesIncomplete = false;
         syncTexDiffPath = mainTexPath;
         clearSyncFeedback();
         compileError = null;
@@ -865,7 +868,7 @@
               ac.signal,
               res.pdf,
             )
-            .then(({ sourceIndex, diffIndex, pageMediaBoxes }) => {
+            .then(({ sourceIndex, diffIndex, pageMediaBoxes, mediaBoxesIncomplete }) => {
               if (
                 unmounted ||
                 ac.signal.aborted ||
@@ -877,6 +880,7 @@
               sourceSyncTexIndex = sourceIndex;
               diffSyncTexIndex = diffIndex;
               syncTexPageMediaBoxes = pageMediaBoxes;
+              syncTexMediaBoxesIncomplete = mediaBoxesIncomplete;
             })
             .catch(() => {
               // Cancellation or worker failure leaves SyncTeX disabled for this build.
@@ -1923,6 +1927,7 @@
             visible={outputTab === 'pdf' || outputTab === 'split'}
             hasSyncTex={isPdfSyncReady}
             pageMediaBoxes={syncTexPageMediaBoxes}
+            mediaBoxesIncomplete={syncTexMediaBoxesIncomplete}
             syncHighlight={pdfSyncHighlight}
             onopenDiagnostics={() => (diagnosticsOpen = true)}
             onretryCompile={() => void runCompileNow('manual')}

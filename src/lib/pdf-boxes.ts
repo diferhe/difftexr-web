@@ -18,6 +18,11 @@ export interface ExtractPdfBoxesOptions {
   maxTotalDecompressedBytes?: number;
 }
 
+export interface PdfMediaBoxesResult {
+  boxes: Array<[number, number, number, number] | null>;
+  incomplete: boolean;
+}
+
 type PdfValue =
   | { kind: 'dict'; entries: Map<string, PdfValue> }
   | { kind: 'array'; items: PdfValue[] }
@@ -338,21 +343,6 @@ function resolveDictRect(
   ];
 }
 
-function extractKidObjectIds(
-  dict: ReadonlyMap<string, PdfValue>,
-  objects: ReadonlyMap<number, ParsedObjectRecord>,
-): number[] {
-  const kidsVal = resolveValue(dict.get('Kids'), objects);
-  if (kidsVal?.kind !== 'array') return [];
-  const refs: number[] = [];
-  for (const item of kidsVal.items) {
-    if (item.kind === 'ref' && Number.isSafeInteger(item.id) && item.id > 0) {
-      refs.push(item.id);
-    }
-  }
-  return refs;
-}
-
 function getObjStmFilterMode(
   header: ReadonlyMap<string, PdfValue>,
   objects: ReadonlyMap<number, ParsedObjectRecord>,
@@ -401,7 +391,7 @@ function inflateBoundedFlate(
   slice: Uint8Array,
   maxStreamBytes: number,
   remainingTotalBytes: number,
-): { bytes: Uint8Array | null; hitTotalCap: boolean } {
+): { bytes: Uint8Array | null; emittedBytes: number; hitTotalCap: boolean } {
   const chunks: Uint8Array[] = [];
   let totalStreamBytes = 0;
   let sawFinal = false;
@@ -431,7 +421,7 @@ function inflateBoundedFlate(
     }
 
     if (!sawFinal) {
-      return { bytes: null, hitTotalCap };
+      return { bytes: null, emittedBytes: totalStreamBytes, hitTotalCap };
     }
 
     const out = new Uint8Array(totalStreamBytes);
@@ -440,23 +430,26 @@ function inflateBoundedFlate(
       out.set(chunk, cursor);
       cursor += chunk.byteLength;
     }
-    return { bytes: out, hitTotalCap: false };
+    return { bytes: out, emittedBytes: totalStreamBytes, hitTotalCap: false };
   } catch {
-    return { bytes: null, hitTotalCap };
+    return { bytes: null, emittedBytes: totalStreamBytes, hitTotalCap };
   }
 }
 
 /**
  * Extract the uncropped inherited `/MediaBox` (`[x0, y0, x1, y1]`) for every PDF page in
- * document order directly from the PDF bytes, using bounded streaming inflation for `/ObjStm`
- * streams and a structured dictionary parser that ignores nested dictionaries, strings, and comments.
+ * document order together with completeness metadata. If truncation/caps leave the tree
+ * partial, `incomplete` is `true` and positional boxes are cleared rather than shifted.
  */
-export function extractPdfPageMediaBoxes(
+export function extractPdfPageMediaBoxesDetailed(
   pdfBytes: Uint8Array,
   options?: ExtractPdfBoxesOptions,
-): Array<[number, number, number, number] | null> {
-  if (!pdfBytes || pdfBytes.byteLength === 0 || pdfBytes.byteLength > MAX_PDF_METADATA_BYTES) {
-    return [];
+): PdfMediaBoxesResult {
+  if (!pdfBytes || pdfBytes.byteLength === 0) {
+    return { boxes: [], incomplete: false };
+  }
+  if (pdfBytes.byteLength > MAX_PDF_METADATA_BYTES) {
+    return { boxes: [], incomplete: true };
   }
 
   const maxStreamBytes = Math.max(
@@ -472,6 +465,7 @@ export function extractPdfPageMediaBoxes(
   const objects = new Map<number, ParsedObjectRecord>();
   const objStms: ObjStmRecord[] = [];
   const rootCandidates: Array<{ offset: number; rootId: number }> = [];
+  let incomplete = false;
 
   const setObject = (id: number, value: PdfValue, offset: number): void => {
     const existing = objects.get(id);
@@ -540,15 +534,19 @@ export function extractPdfPageMediaBoxes(
 
           const typeVal = header.get('Type');
           if (typeVal?.kind === 'name') {
-            if (typeVal.value === 'ObjStm' && objStms.length < MAX_OBJSTM_COUNT) {
-              objStms.push({
-                header,
-                streamStart,
-                inlineLen,
-                lenRef,
-                fallbackEnd,
-                fileOffset: pos,
-              });
+            if (typeVal.value === 'ObjStm') {
+              if (objStms.length < MAX_OBJSTM_COUNT) {
+                objStms.push({
+                  header,
+                  streamStart,
+                  inlineLen,
+                  lenRef,
+                  fallbackEnd,
+                  fileOffset: pos,
+                });
+              } else {
+                incomplete = true;
+              }
             } else if (typeVal.value === 'XRef') {
               const rootVal = header.get('Root');
               if (rootVal?.kind === 'ref') {
@@ -597,9 +595,16 @@ export function extractPdfPageMediaBoxes(
     }
   }
 
+  if (scannedObjects >= MAX_PDF_OBJECTS) {
+    incomplete = true;
+  }
+
   let cumulativeDecompressedBytes = 0;
   for (const stm of objStms) {
-    if (cumulativeDecompressedBytes >= maxTotalBytes) break;
+    if (cumulativeDecompressedBytes >= maxTotalBytes) {
+      incomplete = true;
+      break;
+    }
 
     let rawLen = stm.inlineLen;
     if (rawLen === null && stm.lenRef !== null) {
@@ -616,12 +621,16 @@ export function extractPdfPageMediaBoxes(
       rawLen > MAX_OBJSTM_COMPRESSED_BYTES ||
       stm.streamStart + rawLen > pdfBytes.byteLength
     ) {
+      incomplete = true;
       continue;
     }
 
     const nVal = resolveValue(stm.header.get('N'), objects);
     const firstVal = resolveValue(stm.header.get('First'), objects);
-    if (nVal?.kind !== 'number' || firstVal?.kind !== 'number') continue;
+    if (nVal?.kind !== 'number' || firstVal?.kind !== 'number') {
+      incomplete = true;
+      continue;
+    }
 
     const objCount = nVal.value;
     const firstOffset = firstVal.value;
@@ -632,11 +641,13 @@ export function extractPdfPageMediaBoxes(
       !Number.isSafeInteger(firstOffset) ||
       firstOffset < 0
     ) {
+      incomplete = true;
       continue;
     }
 
     const filterMode = getObjStmFilterMode(stm.header, objects);
     if (filterMode === 'unsupported') {
+      incomplete = true;
       continue;
     }
 
@@ -644,9 +655,13 @@ export function extractPdfPageMediaBoxes(
     let plainBytes: Uint8Array | null = null;
     if (filterMode === 'none') {
       if (slice.byteLength > maxTotalBytes - cumulativeDecompressedBytes) {
+        cumulativeDecompressedBytes = maxTotalBytes;
+        incomplete = true;
         break;
       }
       if (slice.byteLength > maxStreamBytes) {
+        cumulativeDecompressedBytes += slice.byteLength;
+        incomplete = true;
         continue;
       }
       plainBytes = slice;
@@ -657,17 +672,22 @@ export function extractPdfPageMediaBoxes(
         maxStreamBytes,
         maxTotalBytes - cumulativeDecompressedBytes,
       );
+      cumulativeDecompressedBytes += inflated.emittedBytes;
       if (inflated.hitTotalCap) {
+        incomplete = true;
         break;
       }
       if (!inflated.bytes) {
+        incomplete = true;
         continue;
       }
       plainBytes = inflated.bytes;
-      cumulativeDecompressedBytes += plainBytes.byteLength;
     }
 
-    if (!plainBytes || firstOffset > plainBytes.byteLength) continue;
+    if (!plainBytes || firstOffset > plainBytes.byteLength) {
+      incomplete = true;
+      continue;
+    }
 
     const stmText = latin1Decoder.decode(plainBytes);
     const headerNums = stmText
@@ -685,7 +705,11 @@ export function extractPdfPageMediaBoxes(
       }
     }
 
-    for (let i = 0; i < entries.length && scannedObjects < MAX_PDF_OBJECTS; i++) {
+    for (let i = 0; i < entries.length; i++) {
+      if (scannedObjects >= MAX_PDF_OBJECTS) {
+        incomplete = true;
+        break;
+      }
       const start = firstOffset + entries[i].offset;
       const end =
         i + 1 < entries.length
@@ -713,12 +737,12 @@ export function extractPdfPageMediaBoxes(
       }
     }
   }
-  if (rootId === null) return [];
+  if (rootId === null) return { boxes: [], incomplete: true };
 
   const catalogObj = objects.get(rootId)?.value;
-  if (catalogObj?.kind !== 'dict') return [];
+  if (catalogObj?.kind !== 'dict') return { boxes: [], incomplete: true };
   const pagesVal = catalogObj.entries.get('Pages');
-  if (pagesVal?.kind !== 'ref') return [];
+  if (pagesVal?.kind !== 'ref') return { boxes: [], incomplete: true };
   const pagesRootId = pagesVal.id;
 
   const result: Array<[number, number, number, number] | null> = [];
@@ -728,27 +752,85 @@ export function extractPdfPageMediaBoxes(
     nodeId: number,
     inheritedMediaBox: [number, number, number, number] | null,
     depth: number,
-  ): void => {
-    if (visited.has(nodeId) || depth > 64 || result.length >= MAX_PDF_PAGES) return;
+  ): number => {
+    if (visited.has(nodeId) || depth > 64 || result.length >= MAX_PDF_PAGES) {
+      incomplete = true;
+      return 0;
+    }
     visited.add(nodeId);
 
     const obj = objects.get(nodeId)?.value;
-    if (obj?.kind !== 'dict') return;
+    if (obj?.kind !== 'dict') {
+      incomplete = true;
+      return 0;
+    }
 
     const dict = obj.entries;
-    const mediaBox = resolveDictRect(dict, 'MediaBox', objects) ?? inheritedMediaBox;
-    const kids = extractKidObjectIds(dict, objects);
-    const nodeType = getDictName(dict, 'Type', objects);
-
-    if (kids.length > 0 || nodeType === 'Pages') {
-      for (const kidId of kids) {
-        visit(kidId, mediaBox, depth + 1);
+    let mediaBox = inheritedMediaBox;
+    if (dict.has('MediaBox')) {
+      const ownMediaBox = resolveDictRect(dict, 'MediaBox', objects);
+      if (ownMediaBox === null) {
+        incomplete = true;
+      } else {
+        mediaBox = ownMediaBox;
       }
-    } else if (nodeType === 'Page' || mediaBox !== null) {
-      result.push(mediaBox);
     }
+
+    const nodeType = getDictName(dict, 'Type', objects);
+    if (dict.has('Kids') || nodeType === 'Pages') {
+      const kidsVal = resolveValue(dict.get('Kids'), objects);
+      if (kidsVal?.kind !== 'array') {
+        incomplete = true;
+        return 0;
+      }
+      const kids: number[] = [];
+      for (const item of kidsVal.items) {
+        if (item.kind !== 'ref' || !Number.isSafeInteger(item.id) || item.id <= 0) {
+          incomplete = true;
+          return 0;
+        }
+        kids.push(item.id);
+      }
+
+      let subCount = 0;
+      for (const kidId of kids) {
+        subCount += visit(kidId, mediaBox, depth + 1);
+      }
+
+      const countVal = resolveValue(dict.get('Count'), objects);
+      if (
+        countVal?.kind === 'number' &&
+        Number.isSafeInteger(countVal.value) &&
+        subCount !== countVal.value
+      ) {
+        incomplete = true;
+      }
+      return subCount;
+    }
+
+    if (nodeType === 'Page' || mediaBox !== null) {
+      result.push(mediaBox);
+      return 1;
+    }
+
+    incomplete = true;
+    return 0;
   };
 
   visit(pagesRootId, null, 0);
-  return result;
+  if (incomplete) {
+    return { boxes: [], incomplete: true };
+  }
+  return { boxes: result, incomplete: false };
+}
+
+/**
+ * Extract the uncropped inherited `/MediaBox` (`[x0, y0, x1, y1]`) for every PDF page in
+ * document order directly from the PDF bytes, returning `[]` if extraction was incomplete.
+ */
+export function extractPdfPageMediaBoxes(
+  pdfBytes: Uint8Array,
+  options?: ExtractPdfBoxesOptions,
+): Array<[number, number, number, number] | null> {
+  return extractPdfPageMediaBoxesDetailed(pdfBytes, options).boxes;
 }
