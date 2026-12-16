@@ -141,7 +141,7 @@ code:
   citations change, a full multi-pass finalize build runs automatically after a
   short pause. While **Live** is active, **Follow** keeps the preview near
   your `New .tex` cursor via SyncTeX without jumping if the line is already in
-  view. If you introduce a syntax error while typing, the previous PDF stays
+  view. If you introduce a TeX error while typing, the previous PDF stays
   visible with a clickable status pill instead of opening the diagnostics drawer.
 
 Enforced project and archive limits:

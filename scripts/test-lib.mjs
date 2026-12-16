@@ -2144,7 +2144,7 @@ test('Live Preview review fixes: style/order fingerprints, bounded merge, MEMFS 
       rawLog: '! Undefined control sequence.',
       origin: 'live-draft',
     }),
-    '⚠ Syntax error',
+    '⚠ TeX error',
   );
   assert.equal(
     classifyLiveCompileError({
@@ -2362,7 +2362,17 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
       origin: 'live-draft',
       failureKind: 'tex',
     }),
-    '⚠ Syntax error',
+    '⚠ TeX error',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: "LaTeX Error: File 'diagram.pdf' not found.",
+      diagnostics: [{ severity: 'error', message: "LaTeX Error: File 'diagram.pdf' not found." }],
+      rawLog: "! LaTeX Error: File 'diagram.pdf' not found.",
+      origin: 'live-draft',
+      failureKind: 'tex',
+    }),
+    '⚠ TeX error',
   );
 
   // 5. busytex-aux-capture.js: (a) 32 chapters + diff.aux + diff.toc prioritizes diff.* & sets truncated
@@ -2477,4 +2487,106 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
   assert.equal(readCalls, 32);
   const pathsB = Array.from(postedB[0].difftexr_aux_files, (f) => String(f.path));
   assert.equal(pathsB.includes('main.aux'), true);
+
+  // 6. Compile-time MEMFS recording avoids FS.readdir completely even with 20,000 flat aux files
+  let readdirCallsC = 0;
+  const memfsFiles = new Map();
+  const rootNode = { name: '/', parent: null, mount: null };
+  rootNode.parent = rootNode;
+  const projMount = { mountpoint: '/proj', root: rootNode };
+  rootNode.mount = projMount;
+  const postedC = [];
+
+  const MEMFS = {
+    createNode(parent, name, mode) {
+      const node = { name, parent, mode, mount: projMount };
+      return node;
+    },
+    node_ops: {
+      rename(oldNode, newDir, newName) {
+        oldNode.name = newName;
+        oldNode.parent = newDir;
+      },
+    },
+    ops_table: {
+      dir: {
+        node: null,
+      },
+    },
+  };
+  MEMFS.ops_table.dir.node = { rename: MEMFS.node_ops.rename };
+
+  const mockC = {
+    pipeline: {
+      project_dir: '/proj',
+      Module: Promise.resolve({
+        FS: {
+          filesystems: { MEMFS },
+          analyzePath: (p) => ({ exists: p === '/proj' }),
+          readdir: () => {
+            readdirCallsC += 1;
+            throw new Error('FS.readdir must not be called when MEMFS recorder is active');
+          },
+          lstat: (p) => {
+            const rel = p.slice('/proj/'.length);
+            const entry = memfsFiles.get(rel);
+            if (!entry) throw new Error('ENOENT');
+            return { mode: 0o100644, size: entry.byteLength };
+          },
+          isDir: (m) => (m & 0o170000) === 0o040000,
+          isLink: () => false,
+          isFile: (m) => (m & 0o170000) === 0o100000,
+          readFile: (p) => memfsFiles.get(p.slice('/proj/'.length)),
+        },
+        PATH: {
+          join: (a, b) => (a.endsWith('/') ? `${a}${b}` : `${a}/${b}`),
+        },
+      }),
+      async compile() {
+        const subDir = { name: 'sub', parent: rootNode, mode: 0o040755, mount: projMount };
+        const addFile = (parent, dirPrefix, name, contentStr) => {
+          MEMFS.createNode(parent, name, 0o100644);
+          const rel = dirPrefix ? `${dirPrefix}/${name}` : name;
+          memfsFiles.set(rel, encoder.encode(contentStr));
+        };
+        addFile(rootNode, '', 'z_diff.aux', 'main-aux');
+        addFile(rootNode, '', 'z_diff.toc', 'main-toc');
+        const tmpNode = MEMFS.createNode(subDir, 'temp.txt', 0o100644);
+        MEMFS.node_ops.rename(tmpNode, subDir, 'renamed.bbl');
+        memfsFiles.set('sub/renamed.bbl', encoder.encode('bbl-bytes'));
+        for (let i = 0; i < 20_000; i++) {
+          const name = `z_flat_${String(i).padStart(5, '0')}.aux`;
+          addFile(rootNode, '', name, 'flat');
+        }
+        return { success: true };
+      },
+    },
+    onmessage: null,
+    postMessage: (msg) => {
+      postedC.push(msg);
+    },
+  };
+  mockC.self = mockC;
+
+  runInNewContext(captureScriptSrc, mockC);
+  await mockC.pipeline.compile();
+  await mockC.onmessage({
+    data: {
+      difftexr_read_aux_files: {
+        requestId: 3,
+        maxFiles: 32,
+        maxTotalBytes: 4 * 1024 * 1024,
+        mainTexPath: 'z_diff.tex',
+      },
+    },
+  });
+
+  assert.equal(readdirCallsC, 0);
+  assert.equal(postedC.length, 1);
+  assert.equal(postedC[0].truncated, true);
+  assert.equal(postedC[0].difftexr_aux_files.length, 32);
+  const pathsC = Array.from(postedC[0].difftexr_aux_files, (f) => String(f.path));
+  assert.equal(pathsC.includes('z_diff.aux'), true);
+  assert.equal(pathsC.includes('z_diff.toc'), true);
+  assert.equal(pathsC.includes('sub/renamed.bbl'), true);
 });

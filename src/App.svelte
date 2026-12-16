@@ -444,6 +444,7 @@
   let projectGeneration = 0;
   let auxGeneration = 0;
   let cancelEpoch = 0;
+  let autoEpoch = 0;
   let followSeq = 0;
   let oldImportGen = 0;
   let newImportGen = 0;
@@ -451,7 +452,11 @@
   let newEditGen = 0;
   let initInFlight = false;
   let unmounted = false;
-  let pendingCompileAfterInit: { origin: CompileOrigin; cancelEpoch: number } | null = null;
+  let pendingCompileAfterInit: {
+    origin: CompileOrigin;
+    cancelEpoch: number;
+    autoEpoch: number;
+  } | null = null;
   let inFlightCompileMeta: {
     revision: number;
     engine: EngineKind;
@@ -643,6 +648,7 @@
     abortPendingSyncTex();
     clearSyncFeedback();
     cancelEpoch += 1;
+    autoEpoch += 1;
     pendingCompileAfterInit = null;
     projectGeneration += 1;
     invalidateAuxCache();
@@ -679,11 +685,11 @@
 
   function runDiffNow(
     compilePolicy: PostDiffCompilePolicy,
-    expectedCancelEpoch = cancelEpoch,
+    expectedAutoEpoch = autoEpoch,
   ): Promise<boolean> {
     clearDiffTimer();
     const targetRevision = sourceRevision;
-    const startCancelEpoch = expectedCancelEpoch;
+    const startAutoEpoch = expectedAutoEpoch;
     const mySeq = ++diffSeq;
     isDiffing = true;
 
@@ -728,7 +734,7 @@
             inFlightCompileMeta.bibBackend === bibBackend &&
             inFlightCompileMeta.auxGen === auxGeneration,
         );
-        if (startCancelEpoch === cancelEpoch && autoCompile && !fullCompileAlreadyRunning) {
+        if (startAutoEpoch === autoEpoch && autoCompile && !fullCompileAlreadyRunning) {
           if (compilePolicy.kind === 'live-draft') {
             scheduleAutoCompile(compilePolicy.delayMs, livePreview ? 'live-draft' : 'auto');
           } else if (compilePolicy.kind === 'auto-immediate') {
@@ -762,16 +768,16 @@
 
   function scheduleDiff(delayMs: number, compilePolicy: PostDiffCompilePolicy): void {
     clearDiffTimer();
-    const scheduledCancelEpoch = cancelEpoch;
+    const scheduledAutoEpoch = autoEpoch;
     if (delayMs <= 0) {
-      void runDiffNow(compilePolicy, scheduledCancelEpoch);
+      void runDiffNow(compilePolicy, scheduledAutoEpoch);
       return;
     }
     diffTimer = setTimeout(() => {
       diffTimer = undefined;
       const effectivePolicy =
-        scheduledCancelEpoch === cancelEpoch ? compilePolicy : ({ kind: 'none' } as const);
-      void runDiffNow(effectivePolicy, scheduledCancelEpoch);
+        scheduledAutoEpoch === autoEpoch ? compilePolicy : ({ kind: 'none' } as const);
+      void runDiffNow(effectivePolicy, scheduledAutoEpoch);
     }, delayMs);
   }
 
@@ -935,6 +941,9 @@
     clearCompileTimer();
     clearFinalizeTimer();
     const startCancelEpoch = cancelEpoch;
+    const startAutoEpoch = autoEpoch;
+    const isRequestInvalidated = () =>
+      startCancelEpoch !== cancelEpoch || (origin !== 'manual' && startAutoEpoch !== autoEpoch);
     if (origin !== 'manual' && !autoCompile) {
       return;
     }
@@ -943,24 +952,24 @@
     let syncAttempts = 0;
     while ((diffRevision !== sourceRevision || !diffProjectSnapshot) && syncAttempts < 8) {
       syncAttempts += 1;
-      if (unmounted || startCancelEpoch !== cancelEpoch) return;
+      if (unmounted || isRequestInvalidated()) return;
       if (origin !== 'manual' && !autoCompile) return;
       if (diffError && diffErrorRevision === sourceRevision) return;
 
       if (diffTimer !== undefined) {
-        const ok = await runDiffNow({ kind: 'none' });
+        const ok = await runDiffNow({ kind: 'none' }, startAutoEpoch);
         if (!ok && diffError && diffErrorRevision === sourceRevision) return;
       } else if (activeDiffEntry && activeDiffEntry.revision === sourceRevision) {
         const ok = await activeDiffEntry.promise;
         if (!ok && diffError && diffErrorRevision === sourceRevision) return;
       } else {
-        const ok = await runDiffNow({ kind: 'none' });
+        const ok = await runDiffNow({ kind: 'none' }, startAutoEpoch);
         if (!ok && diffError && diffErrorRevision === sourceRevision) return;
       }
-      if (unmounted || startCancelEpoch !== cancelEpoch) return;
+      if (unmounted || isRequestInvalidated()) return;
     }
 
-    if (unmounted || startCancelEpoch !== cancelEpoch) return;
+    if (unmounted || isRequestInvalidated()) return;
     if (origin !== 'manual' && !autoCompile) return;
     if (
       !diffProjectSnapshot ||
@@ -974,12 +983,15 @@
       origin === 'live-draft' && !livePreview ? 'auto' : origin;
 
     if (!texReady) {
+      const keepManual =
+        pendingCompileAfterInit?.origin === 'manual' &&
+        pendingCompileAfterInit.cancelEpoch === cancelEpoch;
       pendingCompileAfterInit =
         effectiveOrigin === 'manual'
-          ? { origin: 'manual', cancelEpoch }
-          : pendingCompileAfterInit?.cancelEpoch === cancelEpoch
+          ? { origin: 'manual', cancelEpoch, autoEpoch }
+          : keepManual
             ? pendingCompileAfterInit
-            : { origin: effectiveOrigin, cancelEpoch };
+            : { origin: effectiveOrigin, cancelEpoch, autoEpoch };
       if (!initInFlight) {
         void initBusyTex();
       }
@@ -1332,6 +1344,7 @@
 
   function cancelCompile(): void {
     cancelEpoch += 1;
+    autoEpoch += 1;
     clearCompileTimer();
     clearFinalizeTimer();
     cancelPendingCursorFollow();
@@ -1369,7 +1382,7 @@
       }
       if (pending.origin === 'manual') {
         void runCompileNow('manual');
-      } else if (autoCompile) {
+      } else if (autoCompile && pending.autoEpoch === autoEpoch) {
         void runCompileNow(pending.origin);
       }
     } catch (err) {
@@ -1858,7 +1871,7 @@
     if (enabled) {
       scheduleAutoCompile(0, livePreview ? 'live-draft' : 'auto');
     } else {
-      cancelEpoch += 1;
+      autoEpoch += 1;
       livePreview = false;
       clearCompileTimer();
       clearFinalizeTimer();
@@ -1866,9 +1879,7 @@
       if (isTransientLiveError && compileError) {
         isTransientLiveError = false;
       }
-      if (pendingCompileAfterInit?.origin === 'manual') {
-        pendingCompileAfterInit = { origin: 'manual', cancelEpoch };
-      } else {
+      if (pendingCompileAfterInit?.origin !== 'manual') {
         pendingCompileAfterInit = null;
       }
     }

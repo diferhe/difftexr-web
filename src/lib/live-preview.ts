@@ -571,7 +571,7 @@ export function classifyLiveCompileError(params: {
     (failureKind === undefined &&
       (diagnostics.some((d) => d.severity === 'error') || /^!\s+/m.test(rawLog)))
   ) {
-    return '⚠ Syntax error';
+    return '⚠ TeX error';
   }
   if (origin === 'live-finalize') {
     return '⚠ Finalize failed';

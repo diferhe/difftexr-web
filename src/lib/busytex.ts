@@ -1152,6 +1152,29 @@ export class TexCompiler {
       });
       timeoutPromise.catch(() => {});
 
+      let captureArmed = false;
+      let captureInstallTimedOut = false;
+      if (opts.captureAux && this.runner?.isInitialized()) {
+        const worker =
+          (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
+        if (worker) {
+          try {
+            const installRes = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
+            captureArmed = installRes.ok;
+            captureInstallTimedOut = installRes.timedOut;
+          } catch (installErr) {
+            if (installErr instanceof CompileAbortedError && installErr.isCancellation) {
+              throw installErr;
+            }
+            captureArmed = false;
+          }
+        }
+      }
+
+      if (gen !== this.runnerGeneration) {
+        return makeAbortResult('Compilation cancelled', performance.now() - start);
+      }
+
       const compilePromise = tool.compile({
         input: texSource,
         mainTexPath,
@@ -1204,29 +1227,43 @@ export class TexCompiler {
       let auxTruncated = false;
       let retiredForAuxTimeout = false;
       if (success && opts.captureAux && this.runner?.isInitialized()) {
-        try {
-          const captureRes = await this.captureBoundedAuxFiles(gen, mainTexPath, abortPromise);
-          if (captureRes.timedOut) {
-            retiredForAuxTimeout = true;
+        if (captureInstallTimedOut) {
+          retiredForAuxTimeout = true;
+          auxTruncated = true;
+          if (gen === this.runnerGeneration) {
+            this.terminateRunner();
+            this.emitStatus(
+              'idle',
+              'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
+            );
+          }
+        } else if (!captureArmed) {
+          auxTruncated = true;
+        } else {
+          try {
+            const captureRes = await this.captureBoundedAuxFiles(gen, mainTexPath, abortPromise);
+            if (captureRes.timedOut) {
+              retiredForAuxTimeout = true;
+              auxFiles = undefined;
+              auxTruncated = true;
+              if (gen === this.runnerGeneration) {
+                this.terminateRunner();
+                this.emitStatus(
+                  'idle',
+                  'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
+                );
+              }
+            } else {
+              auxFiles = captureRes.files;
+              auxTruncated = captureRes.truncated;
+            }
+          } catch (auxErr) {
+            if (auxErr instanceof CompileAbortedError && auxErr.isCancellation) {
+              throw auxErr;
+            }
             auxFiles = undefined;
             auxTruncated = true;
-            if (gen === this.runnerGeneration) {
-              this.terminateRunner();
-              this.emitStatus(
-                'idle',
-                'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
-              );
-            }
-          } else {
-            auxFiles = captureRes.files;
-            auxTruncated = captureRes.truncated;
           }
-        } catch (auxErr) {
-          if (auxErr instanceof CompileAbortedError && auxErr.isCancellation) {
-            throw auxErr;
-          }
-          auxFiles = undefined;
-          auxTruncated = true;
         }
       }
 

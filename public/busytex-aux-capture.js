@@ -10,6 +10,11 @@
   const DEFAULT_MAX_FILES = 32;
   const DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
   const DEFAULT_MAX_VISITS = 512;
+  const MAX_RECORDED_AUX = 128;
+
+  const hookedModules = new WeakSet();
+  let activeRecord = null;
+  let lastCompileRecord = null;
 
   function normalizeAuxRelPath(raw) {
     if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
@@ -34,7 +39,169 @@
     return stem || null;
   }
 
+  function recordMemfsNode(FS, node, nameOverride, parentOverride) {
+    if (!activeRecord || !activeRecord.active || !node) return;
+    if (typeof FS.isFile === 'function' ? !FS.isFile(node.mode) : FS.isDir(node.mode)) {
+      return;
+    }
+
+    const name = typeof nameOverride === 'string' && nameOverride ? nameOverride : node.name;
+    if (!name || !CACHEABLE_AUX_RE.test(name)) {
+      return;
+    }
+
+    if (node.mount && typeof node.mount.mountpoint === 'string') {
+      const mp = String(node.mount.mountpoint).replace(/\/+$/, '') || '/';
+      if (mp !== activeRecord.root) {
+        return;
+      }
+    }
+
+    const segments = [name];
+    let cur = parentOverride !== undefined ? parentOverride : node.parent;
+    let depth = 0;
+    while (cur && cur.parent && cur.parent !== cur && depth < MAX_DEPTH) {
+      if (node.mount && cur === node.mount.root) {
+        break;
+      }
+      if (cur.name && cur.name !== '/') {
+        segments.push(cur.name);
+      }
+      cur = cur.parent;
+      depth += 1;
+    }
+    if (depth >= MAX_DEPTH && cur && cur.parent && cur.parent !== cur && cur !== node.mount?.root) {
+      return;
+    }
+
+    segments.reverse();
+    const norm = normalizeAuxRelPath(segments.join('/'));
+    if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
+      return;
+    }
+
+    if (activeRecord.paths.has(norm)) {
+      return;
+    }
+    if (activeRecord.paths.size >= MAX_RECORDED_AUX) {
+      activeRecord.overflow = true;
+      return;
+    }
+    activeRecord.paths.add(norm);
+  }
+
+  function installMemfsRecorder(Module) {
+    if (!Module || hookedModules.has(Module)) return;
+    const FS = Module.FS;
+    const MEMFS = FS && FS.filesystems && FS.filesystems.MEMFS;
+    if (!FS || !MEMFS || typeof MEMFS.createNode !== 'function') {
+      return;
+    }
+    hookedModules.add(Module);
+
+    const origCreateNode = MEMFS.createNode.bind(MEMFS);
+    MEMFS.createNode = function (parent, name, mode, dev) {
+      const node = origCreateNode(parent, name, mode, dev);
+      recordMemfsNode(FS, node, name, parent);
+      return node;
+    };
+
+    const wrapRename = (container) => {
+      if (!container || typeof container.rename !== 'function' || container.__difftexrRenameHooked) {
+        return;
+      }
+      const origRename = container.rename;
+      const wrappedRename = function (oldNode, newDir, newName) {
+        origRename.call(this, oldNode, newDir, newName);
+        recordMemfsNode(FS, oldNode, newName, newDir);
+      };
+      container.rename = wrappedRename;
+      container.__difftexrRenameHooked = wrappedRename;
+    };
+
+    if (MEMFS.node_ops) {
+      const rawNodeOpsRename = MEMFS.node_ops.rename;
+      wrapRename(MEMFS.node_ops);
+      if (
+        MEMFS.ops_table &&
+        MEMFS.ops_table.dir &&
+        MEMFS.ops_table.dir.node &&
+        MEMFS.ops_table.dir.node.rename === rawNodeOpsRename
+      ) {
+        MEMFS.ops_table.dir.node.rename = MEMFS.node_ops.rename;
+      }
+    }
+  }
+
+  function installPipelineHooks() {
+    const pipeline = self.pipeline;
+    if (!pipeline || pipeline.__difftexrCompileHooked) return;
+    pipeline.__difftexrCompileHooked = true;
+
+    if (typeof pipeline.reload_module_if_needed === 'function') {
+      const origReload = pipeline.reload_module_if_needed.bind(pipeline);
+      pipeline.reload_module_if_needed = (...args) => {
+        const res = origReload(...args);
+        if (res && typeof res.then === 'function') {
+          return res.then((mod) => {
+            installMemfsRecorder(mod);
+            return mod;
+          });
+        }
+        installMemfsRecorder(res);
+        return res;
+      };
+    }
+
+    if (typeof pipeline.compile === 'function') {
+      const origCompile = pipeline.compile.bind(pipeline);
+      pipeline.compile = async (...args) => {
+        const root = String(pipeline.project_dir || '').replace(/\/+$/, '') || '/';
+        let preMod = null;
+        if (pipeline.Module) {
+          try {
+            preMod = await pipeline.Module;
+            installMemfsRecorder(preMod);
+          } catch {
+            preMod = null;
+          }
+        }
+        const rec = {
+          root,
+          paths: new Set(),
+          overflow: false,
+          active: true,
+          usedRecorder: Boolean(preMod && hookedModules.has(preMod)),
+        };
+        activeRecord = rec;
+        try {
+          return await origCompile(...args);
+        } finally {
+          rec.active = false;
+          if (!rec.usedRecorder && pipeline.Module) {
+            try {
+              const postMod = await pipeline.Module;
+              installMemfsRecorder(postMod);
+              if (postMod && hookedModules.has(postMod)) {
+                rec.usedRecorder = true;
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (activeRecord === rec) {
+            activeRecord = null;
+          }
+          lastCompileRecord = rec;
+        }
+      };
+    }
+  }
+
+  installPipelineHooks();
+
   async function readBoundedAuxFiles(opts) {
+    installPipelineHooks();
     const pipeline = self.pipeline;
     if (!pipeline) return { files: [], transferables: [], truncated: false };
 
@@ -42,6 +209,7 @@
     if (!Module || !Module.FS || !Module.PATH) {
       return { files: [], transferables: [], truncated: false };
     }
+    installMemfsRecorder(Module);
 
     const FS = Module.FS;
     const PATH = Module.PATH;
@@ -145,7 +313,7 @@
       });
     }
 
-    // Step A: prioritize the main job's artifacts before bounded traversal.
+    // Step A: prioritize the main job's artifacts before traversal/recorded iteration.
     if (mainStem) {
       const stemsToProbe = [mainStem];
       const lastSlash = mainStem.lastIndexOf('/');
@@ -164,65 +332,75 @@
       }
     }
 
-    // Step B: walk MEMFS under strict visit and candidate bounds.
-    function walk(dir, depth) {
-      if (depth > MAX_DEPTH) {
+    // Step B: prefer bounded compile-time MEMFS records (zero FS.readdir allocation) when available.
+    if (lastCompileRecord && lastCompileRecord.usedRecorder && lastCompileRecord.root === root) {
+      if (lastCompileRecord.overflow) {
         truncated = true;
-        return;
       }
-      if (visits >= maxVisits) {
-        truncated = true;
-        return;
+      for (const rel of lastCompileRecord.paths) {
+        const priority = isMainPriorityRel(rel.toLowerCase()) ? 0 : 1;
+        considerFile(PATH.join(root, rel), rel, priority);
       }
-      let entries;
-      try {
-        entries = FS.readdir(dir);
-      } catch {
-        return;
-      }
-
-      for (const name of entries) {
-        if (name === '.' || name === '..') continue;
+    } else {
+      function walk(dir, depth) {
+        if (depth > MAX_DEPTH) {
+          truncated = true;
+          return;
+        }
         if (visits >= maxVisits) {
           truncated = true;
           return;
         }
-        visits += 1;
-
-        const full = PATH.join(dir, name);
-        let stat;
+        let entries;
         try {
-          stat = typeof FS.lstat === 'function' ? FS.lstat(full) : FS.stat(full);
+          entries = FS.readdir(dir);
         } catch {
-          continue;
+          return;
         }
-        if (!stat) continue;
-        if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
-          continue;
-        }
-        if (FS.isDir(stat.mode)) {
-          walk(full, depth + 1);
+
+        for (const name of entries) {
+          if (name === '.' || name === '..') continue;
           if (visits >= maxVisits) {
             truncated = true;
             return;
           }
-          continue;
-        }
-        if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
-          continue;
-        }
+          visits += 1;
 
-        const rel = full.startsWith(rootPrefix) ? full.slice(rootPrefix.length) : full;
-        const norm = normalizeAuxRelPath(rel);
-        if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
-          continue;
+          const full = PATH.join(dir, name);
+          let stat;
+          try {
+            stat = typeof FS.lstat === 'function' ? FS.lstat(full) : FS.stat(full);
+          } catch {
+            continue;
+          }
+          if (!stat) continue;
+          if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
+            continue;
+          }
+          if (FS.isDir(stat.mode)) {
+            walk(full, depth + 1);
+            if (visits >= maxVisits) {
+              truncated = true;
+              return;
+            }
+            continue;
+          }
+          if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
+            continue;
+          }
+
+          const rel = full.startsWith(rootPrefix) ? full.slice(rootPrefix.length) : full;
+          const norm = normalizeAuxRelPath(rel);
+          if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
+            continue;
+          }
+          const priority = isMainPriorityRel(norm.toLowerCase()) ? 0 : 1;
+          considerFile(full, norm, priority, stat);
         }
-        const priority = isMainPriorityRel(norm.toLowerCase()) ? 0 : 1;
-        considerFile(full, norm, priority, stat);
       }
-    }
 
-    walk(root, 0);
+      walk(root, 0);
+    }
 
     // Step C: sort main artifacts first, then alphabetically, and enforce count/byte limits.
     const sorted = Array.from(candidatesByLower.values()).sort(
