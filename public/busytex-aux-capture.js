@@ -39,8 +39,11 @@
     return stem || null;
   }
 
-  function recordMemfsNode(FS, node, nameOverride, parentOverride) {
+  function recordMemfsNode(FS, node, nameOverride) {
     if (!activeRecord || !activeRecord.active || !node) return;
+    if (typeof FS.isLink === 'function' && FS.isLink(node.mode)) {
+      return;
+    }
     if (typeof FS.isFile === 'function' ? !FS.isFile(node.mode) : FS.isDir(node.mode)) {
       return;
     }
@@ -57,37 +60,82 @@
       }
     }
 
-    const segments = [name];
-    let cur = parentOverride !== undefined ? parentOverride : node.parent;
+    if (activeRecord.nodes.has(node)) {
+      return;
+    }
+    if (activeRecord.nodes.size >= MAX_RECORDED_AUX) {
+      activeRecord.overflow = true;
+      return;
+    }
+    activeRecord.nodes.add(node);
+  }
+
+  function resolveNodeRelPath(FS, node, root, rootMount) {
+    if (!node) {
+      return { path: null, tooDeep: false };
+    }
+    if (typeof FS.isLink === 'function' && FS.isLink(node.mode)) {
+      return { path: null, tooDeep: false };
+    }
+    if (typeof FS.isFile === 'function' ? !FS.isFile(node.mode) : FS.isDir(node.mode)) {
+      return { path: null, tooDeep: false };
+    }
+
+    const leafName = node.name;
+    if (!leafName || !CACHEABLE_AUX_RE.test(leafName)) {
+      return { path: null, tooDeep: false };
+    }
+
+    if (node.mount) {
+      if (rootMount && node.mount !== rootMount) {
+        return { path: null, tooDeep: false };
+      }
+      if (typeof node.mount.mountpoint === 'string') {
+        const mp = String(node.mount.mountpoint).replace(/\/+$/, '') || '/';
+        if (mp !== root) {
+          return { path: null, tooDeep: false };
+        }
+      }
+    }
+
+    const mountRoot = (node.mount && node.mount.root) || (rootMount && rootMount.root) || null;
+    const segments = [];
+    let cur = node;
     let depth = 0;
-    while (cur && cur.parent && cur.parent !== cur && depth < MAX_DEPTH) {
-      if (node.mount && cur === node.mount.root) {
-        break;
+
+    while (cur && cur !== mountRoot && cur.parent && cur.parent !== cur && depth < MAX_DEPTH) {
+      const parent = cur.parent;
+      if (typeof FS.isLink === 'function' && parent.mode !== undefined && FS.isLink(parent.mode)) {
+        return { path: null, tooDeep: false };
+      }
+      if (
+        parent.contents &&
+        typeof parent.contents === 'object' &&
+        !ArrayBuffer.isView(parent.contents) &&
+        parent.contents[cur.name] !== cur
+      ) {
+        return { path: null, tooDeep: false };
       }
       if (cur.name && cur.name !== '/') {
         segments.push(cur.name);
       }
-      cur = cur.parent;
+      cur = parent;
       depth += 1;
     }
-    if (depth >= MAX_DEPTH && cur && cur.parent && cur.parent !== cur && cur !== node.mount?.root) {
-      return;
+
+    if (cur && cur !== mountRoot && cur.parent && cur.parent !== cur) {
+      return { path: null, tooDeep: true };
+    }
+    if (mountRoot && cur !== mountRoot) {
+      return { path: null, tooDeep: false };
     }
 
     segments.reverse();
     const norm = normalizeAuxRelPath(segments.join('/'));
     if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
-      return;
+      return { path: null, tooDeep: false };
     }
-
-    if (activeRecord.paths.has(norm)) {
-      return;
-    }
-    if (activeRecord.paths.size >= MAX_RECORDED_AUX) {
-      activeRecord.overflow = true;
-      return;
-    }
-    activeRecord.paths.add(norm);
+    return { path: norm, tooDeep: false };
   }
 
   function installMemfsRecorder(Module) {
@@ -102,7 +150,7 @@
     const origCreateNode = MEMFS.createNode.bind(MEMFS);
     MEMFS.createNode = function (parent, name, mode, dev) {
       const node = origCreateNode(parent, name, mode, dev);
-      recordMemfsNode(FS, node, name, parent);
+      recordMemfsNode(FS, node, name);
       return node;
     };
 
@@ -113,7 +161,7 @@
       const origRename = container.rename;
       const wrappedRename = function (oldNode, newDir, newName) {
         origRename.call(this, oldNode, newDir, newName);
-        recordMemfsNode(FS, oldNode, newName, newDir);
+        recordMemfsNode(FS, oldNode, newName);
       };
       container.rename = wrappedRename;
       container.__difftexrRenameHooked = wrappedRename;
@@ -156,6 +204,7 @@
     if (typeof pipeline.compile === 'function') {
       const origCompile = pipeline.compile.bind(pipeline);
       pipeline.compile = async (...args) => {
+        lastCompileRecord = null;
         const root = String(pipeline.project_dir || '').replace(/\/+$/, '') || '/';
         let preMod = null;
         if (pipeline.Module) {
@@ -168,7 +217,7 @@
         }
         const rec = {
           root,
-          paths: new Set(),
+          nodes: new Set(),
           overflow: false,
           active: true,
           usedRecorder: Boolean(preMod && hookedModules.has(preMod)),
@@ -337,9 +386,19 @@
       if (lastCompileRecord.overflow) {
         truncated = true;
       }
-      for (const rel of lastCompileRecord.paths) {
-        const priority = isMainPriorityRel(rel.toLowerCase()) ? 0 : 1;
-        considerFile(PATH.join(root, rel), rel, priority);
+      const rootMount =
+        rootInfo && rootInfo.object && rootInfo.object.mount ? rootInfo.object.mount : null;
+      for (const node of lastCompileRecord.nodes) {
+        const resolved = resolveNodeRelPath(FS, node, root, rootMount);
+        if (resolved.tooDeep) {
+          truncated = true;
+          continue;
+        }
+        if (!resolved.path) {
+          continue;
+        }
+        const priority = isMainPriorityRel(resolved.path.toLowerCase()) ? 0 : 1;
+        considerFile(PATH.join(root, resolved.path), resolved.path, priority);
       }
     } else {
       function walk(dir, depth) {

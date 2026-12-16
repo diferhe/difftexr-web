@@ -25,6 +25,7 @@ import {
   supplementBibFiles,
 } from '../src/lib/bib-merge.ts';
 import {
+  TexCompiler,
   collectReachableTexSources,
   decodeSyncTexPayload,
   detectBibBackend,
@@ -2589,4 +2590,369 @@ test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated f
   assert.equal(pathsC.includes('z_diff.aux'), true);
   assert.equal(pathsC.includes('z_diff.toc'), true);
   assert.equal(pathsC.includes('sub/renamed.bbl'), true);
+});
+
+test('Live Preview turn-10 fixes: MEMFS directory rename tracking and TexCompiler aux-loader timeout recovery', async () => {
+  // Part A: Directory renames, nested directory moves, unlinks, and overwrites in busytex-aux-capture.js
+  const captureScriptPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../public/busytex-aux-capture.js',
+  );
+  const captureScriptSrc = readFileSync(captureScriptPath, 'utf8');
+
+  let readdirCalls = 0;
+  const rootNode = { name: '/', parent: null, mode: 0o040755, mount: null, contents: {} };
+  rootNode.parent = rootNode;
+  const projMount = { mountpoint: '/proj', root: rootNode };
+  rootNode.mount = projMount;
+
+  const MEMFS = {
+    createNode(parent, name, mode) {
+      const node = {
+        name,
+        parent,
+        mode,
+        mount: projMount,
+        contents: (mode & 0o170000) === 0o040000 ? {} : new Uint8Array(0),
+      };
+      if (parent && parent.contents) {
+        parent.contents[name] = node;
+      }
+      return node;
+    },
+    node_ops: {
+      rename(oldNode, newDir, newName) {
+        if (oldNode.parent && oldNode.parent.contents && oldNode.parent.contents[oldNode.name] === oldNode) {
+          delete oldNode.parent.contents[oldNode.name];
+        }
+        newDir.contents[newName] = oldNode;
+        oldNode.name = newName;
+      },
+    },
+    ops_table: {
+      dir: {
+        node: null,
+      },
+    },
+  };
+  MEMFS.ops_table.dir.node = { rename: MEMFS.node_ops.rename };
+
+  const fsRename = (oldNode, newDir, newName) => {
+    MEMFS.node_ops.rename(oldNode, newDir, newName);
+    oldNode.parent = newDir;
+  };
+  const fsUnlink = (parent, name) => {
+    delete parent.contents[name];
+  };
+  const lookupRelNode = (full) => {
+    const clean = full.replace(/^\/proj\/?/, '');
+    if (!clean) return rootNode;
+    let cur = rootNode;
+    for (const seg of clean.split('/')) {
+      if (!cur || !cur.contents || typeof cur.contents !== 'object') return null;
+      cur = cur.contents[seg] ?? null;
+    }
+    return cur;
+  };
+
+  const posted = [];
+  const decoder = new TextDecoder();
+  const mockMemfsWorker = {
+    pipeline: {
+      project_dir: '/proj',
+      Module: Promise.resolve({
+        FS: {
+          filesystems: { MEMFS },
+          analyzePath: (p) => {
+            const obj = lookupRelNode(p);
+            return { exists: Boolean(obj), object: obj };
+          },
+          readdir: () => {
+            readdirCalls += 1;
+            throw new Error('FS.readdir must not be called when MEMFS recorder is active');
+          },
+          lstat: (p) => {
+            const node = lookupRelNode(p);
+            if (!node) throw new Error(`ENOENT: ${p}`);
+            const size = node.contents instanceof Uint8Array ? node.contents.byteLength : 0;
+            return { mode: node.mode, size };
+          },
+          isDir: (m) => (m & 0o170000) === 0o040000,
+          isLink: (m) => (m & 0o170000) === 0o120000,
+          isFile: (m) => (m & 0o170000) === 0o100000,
+          readFile: (p) => {
+            const node = lookupRelNode(p);
+            if (!node || !(node.contents instanceof Uint8Array)) throw new Error(`ENOENT: ${p}`);
+            return node.contents;
+          },
+        },
+        PATH: {
+          join: (a, b) => (a.endsWith('/') ? `${a}${b}` : `${a}/${b}`),
+        },
+      }),
+      async compile() {
+        // 1. Create old_dir/chapter.aux, rename old_dir -> new_dir, then move new_dir -> nested/moved_dir
+        const oldDir = MEMFS.createNode(rootNode, 'old_dir', 0o040755);
+        const chapterAux = MEMFS.createNode(oldDir, 'chapter.aux', 0o100644);
+        chapterAux.contents = encoder.encode('chapter-aux');
+        const nestedDir = MEMFS.createNode(rootNode, 'nested', 0o040755);
+        const newDir = MEMFS.createNode(rootNode, 'new_dir', 0o040755);
+        // Empty newDir doesn't exist for rename unless unlinked first; mimic fresh rename to unused name
+        fsUnlink(rootNode, 'new_dir');
+        void newDir;
+        fsRename(oldDir, rootNode, 'new_dir');
+        fsRename(oldDir, nestedDir, 'moved_dir');
+
+        // 2. Create dir_x/temp.txt, rename file temp.txt -> later.bbl, then rename dir_x -> dir_y
+        const dirX = MEMFS.createNode(rootNode, 'dir_x', 0o040755);
+        const tempTxt = MEMFS.createNode(dirX, 'temp.txt', 0o100644);
+        tempTxt.contents = encoder.encode('bbl-bytes');
+        fsRename(tempTxt, dirX, 'later.bbl');
+        fsRename(dirX, rootNode, 'dir_y');
+
+        // 3. Create ephemeral.aux and unlink it -> must NOT be captured
+        const eph = MEMFS.createNode(rootNode, 'ephemeral.aux', 0o100644);
+        eph.contents = encoder.encode('ephemeral');
+        fsUnlink(rootNode, 'ephemeral.aux');
+
+        // 4. Create renamed_away.aux and rename it to renamed_away.tmp -> must NOT be captured
+        const renAway = MEMFS.createNode(rootNode, 'renamed_away.aux', 0o100644);
+        renAway.contents = encoder.encode('away');
+        fsRename(renAway, rootNode, 'renamed_away.tmp');
+
+        // 5. Create overwritten.aux ('old') and replacement.tmp ('new'), overwrite via rename -> captures 'new'
+        const oldOver = MEMFS.createNode(rootNode, 'overwritten.aux', 0o100644);
+        oldOver.contents = encoder.encode('old');
+        const newOver = MEMFS.createNode(rootNode, 'replacement.tmp', 0o100644);
+        newOver.contents = encoder.encode('new');
+        fsRename(newOver, rootNode, 'overwritten.aux');
+
+        return { success: true };
+      },
+    },
+    onmessage: null,
+    postMessage: (msg) => {
+      posted.push(msg);
+    },
+  };
+  mockMemfsWorker.self = mockMemfsWorker;
+
+  runInNewContext(captureScriptSrc, mockMemfsWorker);
+  await mockMemfsWorker.pipeline.compile();
+  await mockMemfsWorker.onmessage({
+    data: {
+      difftexr_read_aux_files: {
+        requestId: 101,
+        maxFiles: 32,
+        maxTotalBytes: 4 * 1024 * 1024,
+        mainTexPath: 'main.tex',
+      },
+    },
+  });
+
+  assert.equal(readdirCalls, 0);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].truncated, false);
+  const capturedMap = new Map(
+    Array.from(posted[0].difftexr_aux_files, (f) => [String(f.path), decoder.decode(f.bytes)]),
+  );
+  assert.deepEqual(
+    [...capturedMap.keys()],
+    ['dir_y/later.bbl', 'nested/moved_dir/chapter.aux', 'overwritten.aux'],
+  );
+  assert.equal(capturedMap.get('nested/moved_dir/chapter.aux'), 'chapter-aux');
+  assert.equal(capturedMap.get('dir_y/later.bbl'), 'bbl-bytes');
+  assert.equal(capturedMap.get('overwritten.aux'), 'new');
+
+  // Part B: TexCompiler aux-loader timeout retires worker before compile, ignores late importScripts errors, and starts compile deadline after reinit
+  const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  let sessionsCreated = 0;
+  let session1Terminated = false;
+  let tool1CompileCalls = 0;
+  let tool2CompileCalls = 0;
+  let worker2PostCalls = 0;
+  const lateTimers = [];
+
+  const compiler1 = new TexCompiler({
+    auxCaptureTimeoutMs: 30,
+    createRunnerSession: () => {
+      sessionsCreated += 1;
+      const idx = sessionsCreated;
+      let initialized = false;
+      let terminated = false;
+
+      if (idx === 1) {
+        const worker = {
+          onmessage: null,
+          postMessage: () => {
+            // Hang past 30ms timeout, then emit a late untagged { exception } at 55ms
+            const t = setTimeout(() => {
+              worker.onmessage?.({ data: { exception: 'late importScripts failure' } });
+            }, 55);
+            lateTimers.push(t);
+          },
+        };
+        const runner = {
+          worker,
+          isInitialized: () => initialized && !terminated,
+          initialize: async () => {
+            initialized = true;
+          },
+          terminate: () => {
+            terminated = true;
+            session1Terminated = true;
+          },
+        };
+        const tool = {
+          compile: async () => {
+            tool1CompileCalls += 1;
+            return { success: true, pdf: validPdf, logs: [], log: '', exitCode: 0 };
+          },
+        };
+        return { runner, pdflatex: tool, xelatex: tool };
+      }
+
+      const worker = {
+        onmessage: null,
+        postMessage: () => {
+          worker2PostCalls += 1;
+        },
+      };
+      const runner = {
+        worker,
+        isInitialized: () => initialized && !terminated,
+        initialize: async () => {
+          await new Promise((r) => setTimeout(r, 45));
+          if (!terminated) initialized = true;
+        },
+        terminate: () => {
+          terminated = true;
+        },
+      };
+      const tool = {
+        compile: async () => {
+          tool2CompileCalls += 1;
+          await new Promise((r) => setTimeout(r, 45));
+          return { success: true, pdf: validPdf, logs: [], log: '', exitCode: 0 };
+        },
+      };
+      return { runner, pdflatex: tool, xelatex: tool };
+    },
+  });
+
+  // Total wall time (~120ms = 30ms install timeout + 45ms reinit + 45ms compile) exceeds timeoutMs (85ms),
+  // but compile deadline starts after reinit (45ms < 85ms), so compile MUST succeed!
+  const res1 = await compiler1.compile('\\documentclass{article}\\begin{document}Hi\\end{document}', {
+    engine: 'pdflatex',
+    captureAux: true,
+    timeoutMs: 85,
+  });
+  for (const t of lateTimers) clearTimeout(t);
+
+  assert.equal(res1.success, true);
+  assert.ok(res1.pdf && res1.pdf.byteLength === 4);
+  assert.equal(res1.auxFiles, undefined);
+  assert.equal(res1.auxTruncated, true);
+  assert.equal(sessionsCreated, 2);
+  assert.equal(session1Terminated, true);
+  assert.equal(tool1CompileCalls, 0);
+  assert.equal(tool2CompileCalls, 1);
+  assert.equal(worker2PostCalls, 0);
+
+  // Non-timeout immediate exception from load_shell_handler_script should proceed on the same worker
+  let nonTimeoutTerminated = false;
+  let nonTimeoutCompileCalls = 0;
+  const compiler2 = new TexCompiler({
+    auxCaptureTimeoutMs: 50,
+    createRunnerSession: () => {
+      let initialized = false;
+      const worker = {
+        onmessage: null,
+        postMessage: () => {
+          queueMicrotask(() => {
+            worker.onmessage?.({ data: { exception: '404 Not Found' } });
+          });
+        },
+      };
+      const runner = {
+        worker,
+        isInitialized: () => initialized,
+        initialize: async () => {
+          initialized = true;
+        },
+        terminate: () => {
+          nonTimeoutTerminated = true;
+        },
+      };
+      const tool = {
+        compile: async () => {
+          nonTimeoutCompileCalls += 1;
+          return { success: true, pdf: validPdf, logs: [], log: '', exitCode: 0 };
+        },
+      };
+      return { runner, pdflatex: tool, xelatex: tool };
+    },
+  });
+  const res2 = await compiler2.compile('\\documentclass{article}\\begin{document}Hi\\end{document}', {
+    engine: 'pdflatex',
+    captureAux: true,
+  });
+  assert.equal(res2.success, true);
+  assert.equal(res2.auxTruncated, true);
+  assert.equal(nonTimeoutTerminated, false);
+  assert.equal(nonTimeoutCompileCalls, 1);
+
+  // Cancelling during post-timeout reinit must abort cleanly and terminate the reinitializing worker
+  let cancelSession = 0;
+  let cancelSession2Terminated = false;
+  let cancelTimer = null;
+  const compiler3 = new TexCompiler({
+    auxCaptureTimeoutMs: 20,
+    createRunnerSession: () => {
+      cancelSession += 1;
+      const idx = cancelSession;
+      let initialized = false;
+      let terminated = false;
+      const worker = {
+        onmessage: null,
+        postMessage: () => {},
+      };
+      const runner = {
+        worker,
+        isInitialized: () => initialized && !terminated,
+        initialize: async () => {
+          if (idx === 1) {
+            initialized = true;
+            return;
+          }
+          await new Promise((r) => {
+            cancelTimer = setTimeout(r, 200);
+          });
+          if (!terminated) initialized = true;
+        },
+        terminate: () => {
+          terminated = true;
+          if (idx === 2) cancelSession2Terminated = true;
+        },
+      };
+      const tool = {
+        compile: async () => ({ success: true, pdf: validPdf, logs: [], log: '', exitCode: 0 }),
+      };
+      return { runner, pdflatex: tool, xelatex: tool };
+    },
+  });
+
+  const pendingCancelPromise = compiler3.compile(
+    '\\documentclass{article}\\begin{document}Hi\\end{document}',
+    { engine: 'pdflatex', captureAux: true },
+  );
+  await new Promise((r) => setTimeout(r, 35));
+  compiler3.cancel();
+  const res3 = await pendingCancelPromise;
+  if (cancelTimer !== null) clearTimeout(cancelTimer);
+
+  assert.equal(res3.success, false);
+  assert.equal(res3.failureKind, 'cancelled');
+  assert.equal(cancelSession, 2);
+  assert.equal(cancelSession2Terminated, true);
 });

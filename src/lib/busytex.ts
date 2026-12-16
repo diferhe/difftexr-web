@@ -35,6 +35,15 @@ export interface DiagnosticParseContext {
   knownFiles?: ReadonlySet<string>;
 }
 
+export interface TexCompilerOptions {
+  auxCaptureTimeoutMs?: number;
+  createRunnerSession?: () => {
+    runner: BusyTexRunner;
+    pdflatex: PdfLatex;
+    xelatex: XeLatex;
+  };
+}
+
 interface PendingJob {
   texSource: string;
   opts: CompileTexOptions;
@@ -251,14 +260,16 @@ export function detectBibBackend(
  * so that Web Workers find assets under relative base paths (`base: './'`).
  */
 function resolveBusyTexBaseUrl(): string {
-  const base = import.meta.env.BASE_URL || './';
-  const baseUrl = new URL(base, window.location.href);
+  const base = (import.meta.env?.BASE_URL as string | undefined) || './';
+  const href = typeof window !== 'undefined' ? window.location.href : 'http://localhost/';
+  const baseUrl = new URL(base, href);
   return new URL('core/busytex', baseUrl).href.replace(/\/+$/, '');
 }
 
 function resolveAuxCaptureScriptUrl(): string {
-  const base = import.meta.env.BASE_URL || './';
-  const baseUrl = new URL(base, window.location.href);
+  const base = (import.meta.env?.BASE_URL as string | undefined) || './';
+  const href = typeof window !== 'undefined' ? window.location.href : 'http://localhost/';
+  const baseUrl = new URL(base, href);
   return new URL('busytex-aux-capture.js', baseUrl).href;
 }
 
@@ -747,12 +758,20 @@ export class TexCompiler {
   private initPromise: Promise<void> | null = null;
   private statusCallback: ((stage: BusyTexStage, detail: string) => void) | null = null;
 
+  private readonly auxCaptureTimeoutMs: number;
+  private readonly createRunnerSession?: TexCompilerOptions['createRunnerSession'];
+
   private runnerGeneration = 0;
   private auxCaptureInstalledGen = -1;
   private auxCaptureRequestSeq = 0;
   private running = false;
   private queued: PendingJob | null = null;
   private activeAbort: ((err: CompileAbortedError) => void) | null = null;
+
+  constructor(options: TexCompilerOptions = {}) {
+    this.auxCaptureTimeoutMs = options.auxCaptureTimeoutMs ?? AUX_CAPTURE_TIMEOUT_MS;
+    this.createRunnerSession = options.createRunnerSession;
+  }
 
   supportedEngines(): EngineKind[] {
     return [...SUPPORTED_ENGINES];
@@ -796,31 +815,43 @@ export class TexCompiler {
     this.emitStatus('loading', 'Downloading TeX Live WebAssembly runtime...');
 
     const generation = ++this.runnerGeneration;
-    const basePath = resolveBusyTexBaseUrl();
-    // Empirically verified: `texlive-extra.js` is a full superset of `texlive-basic` and
-    // `texlive-recommended` and includes ulem, cancel, xcolor, amsmath, amssymb, booktabs,
-    // hyperref, graphicx, natbib, plainnat.bst, T1 fontenc, and pdflatex/xelatex formats.
-    const preloadPackages = [`${basePath}/texlive-extra.js`];
+    let runner: BusyTexRunner;
+    let pdflatex: PdfLatex;
+    let xelatex: XeLatex;
+    if (this.createRunnerSession) {
+      const session = this.createRunnerSession();
+      runner = session.runner;
+      pdflatex = session.pdflatex;
+      xelatex = session.xelatex;
+    } else {
+      const basePath = resolveBusyTexBaseUrl();
+      // Empirically verified: `texlive-extra.js` is a full superset of `texlive-basic` and
+      // `texlive-recommended` and includes ulem, cancel, xcolor, amsmath, amssymb, booktabs,
+      // hyperref, graphicx, natbib, plainnat.bst, T1 fontenc, and pdflatex/xelatex formats.
+      const preloadPackages = [`${basePath}/texlive-extra.js`];
 
-    const runner = new BusyTexRunner({
-      busytexBasePath: basePath,
-      engineMode: 'combined',
-      preloadDataPackages: preloadPackages,
-      catalogDataPackages: [],
-      verbose: false,
-      onDownloadProgress: (progress) => {
-        if (generation !== this.runnerGeneration) return;
-        if (progress.percent < 100) {
-          this.emitStatus('loading', `Downloading TeX Live assets (${progress.percent}%)...`);
-        } else {
-          this.emitStatus('loading', 'Initializing TeX Live filesystem...');
-        }
-      },
-    });
+      runner = new BusyTexRunner({
+        busytexBasePath: basePath,
+        engineMode: 'combined',
+        preloadDataPackages: preloadPackages,
+        catalogDataPackages: [],
+        verbose: false,
+        onDownloadProgress: (progress) => {
+          if (generation !== this.runnerGeneration) return;
+          if (progress.percent < 100) {
+            this.emitStatus('loading', `Downloading TeX Live assets (${progress.percent}%)...`);
+          } else {
+            this.emitStatus('loading', 'Initializing TeX Live filesystem...');
+          }
+        },
+      });
+      pdflatex = new PdfLatex(runner, false);
+      xelatex = new XeLatex(runner, false);
+    }
 
     this.runner = runner;
-    this.pdflatex = new PdfLatex(runner, false);
-    this.xelatex = new XeLatex(runner, false);
+    this.pdflatex = pdflatex;
+    this.xelatex = xelatex;
 
     this.initPromise = runner
       .initialize(true)
@@ -893,18 +924,11 @@ export class TexCompiler {
     }
 
     const scriptUrl = resolveAuxCaptureScriptUrl();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onMessage: ((ev: MessageEvent<Record<string, unknown>>) => void) | null = null;
+
     const installPromise = new Promise<{ ok: boolean; timedOut: boolean }>((resolve) => {
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-
-      const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
-        if (!data) return;
-        if (data.shell_handler_script_loaded === scriptUrl) {
-          settle({ ok: true, timedOut: false });
-        } else if (typeof data.exception === 'string') {
-          settle({ ok: false, timedOut: false });
-        }
-      };
 
       const settle = (res: { ok: boolean; timedOut: boolean }) => {
         if (settled) return;
@@ -913,13 +937,22 @@ export class TexCompiler {
           clearTimeout(timer);
           timer = null;
         }
-        if (worker.onmessage === onMessage) {
+        if (onMessage && worker.onmessage === onMessage) {
           worker.onmessage = null;
         }
         resolve(res);
       };
 
-      timer = setTimeout(() => settle({ ok: false, timedOut: true }), AUX_CAPTURE_TIMEOUT_MS);
+      onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
+        if (!data) return;
+        if (data.shell_handler_script_loaded === scriptUrl) {
+          settle({ ok: true, timedOut: false });
+        } else if (data.exception !== undefined) {
+          settle({ ok: false, timedOut: false });
+        }
+      };
+
+      timer = setTimeout(() => settle({ ok: false, timedOut: true }), this.auxCaptureTimeoutMs);
       worker.onmessage = onMessage;
       try {
         worker.postMessage({ load_shell_handler_script: scriptUrl });
@@ -928,12 +961,22 @@ export class TexCompiler {
       }
     });
 
-    const res = await Promise.race([installPromise, abortPromise]);
-    if (res.ok && gen === this.runnerGeneration) {
-      this.auxCaptureInstalledGen = gen;
-      return { ok: true, timedOut: false };
+    try {
+      const res = await Promise.race([installPromise, abortPromise]);
+      if (res.ok && gen === this.runnerGeneration) {
+        this.auxCaptureInstalledGen = gen;
+        return { ok: true, timedOut: false };
+      }
+      return res;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (onMessage && worker.onmessage === onMessage) {
+        worker.onmessage = null;
+      }
     }
-    return res;
   }
 
   private async captureBoundedAuxFiles(
@@ -953,26 +996,15 @@ export class TexCompiler {
     }
 
     const requestId = ++this.auxCaptureRequestSeq;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onMessage: ((ev: MessageEvent<Record<string, unknown>>) => void) | null = null;
+
     const readPromise = new Promise<{
       files?: Array<{ path: string; bytes: Uint8Array }>;
       truncated: boolean;
       timedOut: boolean;
     }>((resolve) => {
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-
-      const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
-        if (!data || data.requestId !== requestId) return;
-        if (Array.isArray(data.difftexr_aux_files)) {
-          settle({
-            files: data.difftexr_aux_files as Array<{ path: string; bytes: Uint8Array }>,
-            truncated: Boolean(data.truncated),
-            timedOut: false,
-          });
-        } else if (data.difftexr_aux_error !== undefined || data.exception !== undefined) {
-          settle({ truncated: true, timedOut: false });
-        }
-      };
 
       const settle = (res: {
         files?: Array<{ path: string; bytes: Uint8Array }>;
@@ -985,13 +1017,26 @@ export class TexCompiler {
           clearTimeout(timer);
           timer = null;
         }
-        if (worker.onmessage === onMessage) {
+        if (onMessage && worker.onmessage === onMessage) {
           worker.onmessage = null;
         }
         resolve(res);
       };
 
-      timer = setTimeout(() => settle({ truncated: true, timedOut: true }), AUX_CAPTURE_TIMEOUT_MS);
+      onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
+        if (!data || data.requestId !== requestId) return;
+        if (Array.isArray(data.difftexr_aux_files)) {
+          settle({
+            files: data.difftexr_aux_files as Array<{ path: string; bytes: Uint8Array }>,
+            truncated: Boolean(data.truncated),
+            timedOut: false,
+          });
+        } else if (data.difftexr_aux_error !== undefined || data.exception !== undefined) {
+          settle({ truncated: true, timedOut: false });
+        }
+      };
+
+      timer = setTimeout(() => settle({ truncated: true, timedOut: true }), this.auxCaptureTimeoutMs);
       worker.onmessage = onMessage;
       try {
         worker.postMessage({
@@ -1007,7 +1052,22 @@ export class TexCompiler {
       }
     });
 
-    const readRes = await Promise.race([readPromise, abortPromise]);
+    let readRes: {
+      files?: Array<{ path: string; bytes: Uint8Array }>;
+      truncated: boolean;
+      timedOut: boolean;
+    };
+    try {
+      readRes = await Promise.race([readPromise, abortPromise]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (onMessage && worker.onmessage === onMessage) {
+        worker.onmessage = null;
+      }
+    }
     if (gen !== this.runnerGeneration) {
       return { truncated: true, timedOut: readRes.timedOut };
     }
@@ -1066,8 +1126,8 @@ export class TexCompiler {
       initPromise.catch(() => {});
       await Promise.race([initPromise, abortPromise]);
 
-      const gen = this.runnerGeneration;
-      const tool = opts.engine === 'xelatex' ? this.xelatex : this.pdflatex;
+      let gen = this.runnerGeneration;
+      let tool = opts.engine === 'xelatex' ? this.xelatex : this.pdflatex;
       if (!tool || !this.runner?.isInitialized()) {
         throw new Error('BusyTeX compiler is not initialized');
       }
@@ -1137,6 +1197,51 @@ export class TexCompiler {
         : additionalFiles;
       const usedCachedAux = isDraft && compileAdditionalFiles.length > additionalFiles.length;
 
+      let captureArmed = false;
+      if (opts.captureAux && this.runner?.isInitialized()) {
+        const worker =
+          (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
+        if (worker) {
+          let installTimedOut = false;
+          try {
+            const installRes = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
+            captureArmed = installRes.ok;
+            installTimedOut = installRes.timedOut;
+          } catch (installErr) {
+            if (installErr instanceof CompileAbortedError && installErr.isCancellation) {
+              throw installErr;
+            }
+            captureArmed = false;
+          }
+
+          if (installTimedOut && gen === this.runnerGeneration) {
+            // Retire immediately so a late untagged `{ exception }` from the pending
+            // `importScripts` on the timed-out worker cannot reject `tool.compile(...)`.
+            this.terminateRunner();
+            const reinitPromise = this.init();
+            reinitPromise.catch(() => {});
+            await Promise.race([reinitPromise, abortPromise]);
+
+            gen = this.runnerGeneration;
+            tool = opts.engine === 'xelatex' ? this.xelatex : this.pdflatex;
+            if (!tool || !this.runner?.isInitialized()) {
+              throw new Error('BusyTeX compiler is not initialized');
+            }
+            captureArmed = false;
+            this.emitStatus(
+              'compiling',
+              isDraft
+                ? `Updating preview with ${opts.engine}...`
+                : `Compiling with ${opts.engine}...`,
+            );
+          }
+        }
+      }
+
+      if (gen !== this.runnerGeneration) {
+        return makeAbortResult('Compilation cancelled', performance.now() - start);
+      }
+
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => {
           const timeoutErr = new CompileAbortedError(
@@ -1151,29 +1256,6 @@ export class TexCompiler {
         }, timeoutMs);
       });
       timeoutPromise.catch(() => {});
-
-      let captureArmed = false;
-      let captureInstallTimedOut = false;
-      if (opts.captureAux && this.runner?.isInitialized()) {
-        const worker =
-          (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
-        if (worker) {
-          try {
-            const installRes = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
-            captureArmed = installRes.ok;
-            captureInstallTimedOut = installRes.timedOut;
-          } catch (installErr) {
-            if (installErr instanceof CompileAbortedError && installErr.isCancellation) {
-              throw installErr;
-            }
-            captureArmed = false;
-          }
-        }
-      }
-
-      if (gen !== this.runnerGeneration) {
-        return makeAbortResult('Compilation cancelled', performance.now() - start);
-      }
 
       const compilePromise = tool.compile({
         input: texSource,
@@ -1226,18 +1308,8 @@ export class TexCompiler {
       let auxFiles: CachedAuxFile[] | undefined;
       let auxTruncated = false;
       let retiredForAuxTimeout = false;
-      if (success && opts.captureAux && this.runner?.isInitialized()) {
-        if (captureInstallTimedOut) {
-          retiredForAuxTimeout = true;
-          auxTruncated = true;
-          if (gen === this.runnerGeneration) {
-            this.terminateRunner();
-            this.emitStatus(
-              'idle',
-              'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
-            );
-          }
-        } else if (!captureArmed) {
+      if (success && opts.captureAux) {
+        if (!captureArmed || !this.runner?.isInitialized()) {
           auxTruncated = true;
         } else {
           try {
