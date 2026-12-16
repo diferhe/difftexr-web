@@ -5,9 +5,11 @@
   self.__difftexrAuxCaptureInstalled = true;
 
   const CACHEABLE_AUX_RE = /\.(?:aux|bbl|toc|lof|lot|out|nav|snm|vrb)$/i;
+  const MAIN_AUX_EXTENSIONS = ['.aux', '.bbl', '.toc', '.lof', '.lot', '.out', '.nav', '.snm', '.vrb'];
   const MAX_DEPTH = 32;
   const DEFAULT_MAX_FILES = 32;
   const DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+  const DEFAULT_MAX_VISITS = 512;
 
   function normalizeAuxRelPath(raw) {
     if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
@@ -24,19 +26,27 @@
     return segments.join('/');
   }
 
+  function extractMainStem(mainTexPath) {
+    if (typeof mainTexPath !== 'string' || !mainTexPath) return null;
+    const norm = normalizeAuxRelPath(mainTexPath);
+    if (!norm) return null;
+    const stem = norm.replace(/\.(?:tex|ltx)$/i, '');
+    return stem || null;
+  }
+
   async function readBoundedAuxFiles(opts) {
     const pipeline = self.pipeline;
-    if (!pipeline) return { files: [], transferables: [] };
+    if (!pipeline) return { files: [], transferables: [], truncated: false };
 
     const Module = await pipeline.Module;
     if (!Module || !Module.FS || !Module.PATH) {
-      return { files: [], transferables: [] };
+      return { files: [], transferables: [], truncated: false };
     }
 
     const FS = Module.FS;
     const PATH = Module.PATH;
     const rootRaw = (opts && typeof opts.dir === 'string' && opts.dir) || pipeline.project_dir;
-    if (!rootRaw) return { files: [], transferables: [] };
+    if (!rootRaw) return { files: [], transferables: [], truncated: false };
     const root = String(rootRaw).replace(/\/+$/, '') || '/';
     const rootPrefix = root === '/' ? '/' : `${root}/`;
 
@@ -48,25 +58,122 @@
       opts && typeof opts.maxTotalBytes === 'number' && opts.maxTotalBytes >= 0
         ? Math.floor(opts.maxTotalBytes)
         : DEFAULT_MAX_TOTAL_BYTES;
+    const maxVisits =
+      opts && typeof opts.maxVisits === 'number' && opts.maxVisits >= 1
+        ? Math.floor(opts.maxVisits)
+        : DEFAULT_MAX_VISITS;
+    const maxCandidates = Math.max(maxFiles * 4, 64);
 
     if (maxFiles === 0 || maxTotalBytes === 0) {
-      return { files: [], transferables: [] };
+      return { files: [], transferables: [], truncated: false };
     }
 
     let rootInfo;
     try {
       rootInfo = FS.analyzePath(root);
     } catch {
-      return { files: [], transferables: [] };
+      return { files: [], transferables: [], truncated: false };
     }
     if (!rootInfo || !rootInfo.exists) {
-      return { files: [], transferables: [] };
+      return { files: [], transferables: [], truncated: false };
     }
 
+    const mainStem = extractMainStem(opts && opts.mainTexPath);
+    const mainStemLower = mainStem ? mainStem.toLowerCase() : null;
     const candidatesByLower = new Map();
+    let visits = 0;
+    let truncated = false;
 
+    function isMainPriorityRel(normLower) {
+      if (!mainStemLower) return false;
+      return (
+        normLower.startsWith(`${mainStemLower}.`) &&
+        normLower.indexOf('/', mainStemLower.length) === -1
+      );
+    }
+
+    function considerFile(full, relRaw, priority, preloadedStat) {
+      const norm = normalizeAuxRelPath(relRaw);
+      if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
+        return;
+      }
+
+      let stat = preloadedStat;
+      if (!stat) {
+        try {
+          stat = typeof FS.lstat === 'function' ? FS.lstat(full) : FS.stat(full);
+        } catch {
+          return;
+        }
+      }
+      if (!stat) return;
+      if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
+        return;
+      }
+      if (FS.isDir(stat.mode)) {
+        return;
+      }
+      if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
+        return;
+      }
+
+      const size = typeof stat.size === 'number' && stat.size >= 0 ? stat.size : 0;
+      if (size > maxTotalBytes) {
+        truncated = true;
+        return;
+      }
+
+      const lower = norm.toLowerCase();
+      const existing = candidatesByLower.get(lower);
+      if (existing) {
+        if (priority < existing.priority) {
+          existing.priority = priority;
+        }
+        return;
+      }
+
+      if (candidatesByLower.size >= maxCandidates) {
+        truncated = true;
+        return;
+      }
+
+      candidatesByLower.set(lower, {
+        path: norm,
+        full,
+        size,
+        priority,
+      });
+    }
+
+    // Step A: prioritize the main job's artifacts before bounded traversal.
+    if (mainStem) {
+      const stemsToProbe = [mainStem];
+      const lastSlash = mainStem.lastIndexOf('/');
+      if (lastSlash !== -1) {
+        const baseStem = mainStem.slice(lastSlash + 1);
+        if (baseStem && baseStem !== mainStem) {
+          stemsToProbe.push(baseStem);
+        }
+      }
+      for (const stem of stemsToProbe) {
+        for (const ext of MAIN_AUX_EXTENSIONS) {
+          const rel = `${stem}${ext}`;
+          const full = PATH.join(root, rel);
+          considerFile(full, rel, 0);
+        }
+      }
+    }
+
+    // Step B: walk MEMFS under strict visit and candidate bounds.
     function walk(dir, depth) {
-      if (depth > MAX_DEPTH) return;
+      if (depth > MAX_DEPTH) {
+        truncated = true;
+        return;
+      }
+      if (visits >= maxVisits) {
+        truncated = true;
+        return;
+      }
       let entries;
       try {
         entries = FS.readdir(dir);
@@ -76,6 +183,12 @@
 
       for (const name of entries) {
         if (name === '.' || name === '..') continue;
+        if (visits >= maxVisits) {
+          truncated = true;
+          return;
+        }
+        visits += 1;
+
         const full = PATH.join(dir, name);
         let stat;
         try {
@@ -89,6 +202,10 @@
         }
         if (FS.isDir(stat.mode)) {
           walk(full, depth + 1);
+          if (visits >= maxVisits) {
+            truncated = true;
+            return;
+          }
           continue;
         }
         if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
@@ -100,43 +217,44 @@
         if (!norm || !CACHEABLE_AUX_RE.test(norm)) {
           continue;
         }
-
-        const size = typeof stat.size === 'number' && stat.size >= 0 ? stat.size : 0;
-        if (size > maxTotalBytes) {
-          continue;
-        }
-
-        candidatesByLower.set(norm.toLowerCase(), {
-          path: norm,
-          full,
-          size,
-        });
+        const priority = isMainPriorityRel(norm.toLowerCase()) ? 0 : 1;
+        considerFile(full, norm, priority, stat);
       }
     }
 
     walk(root, 0);
 
-    const sorted = Array.from(candidatesByLower.values()).sort((a, b) =>
-      a.path.localeCompare(b.path),
+    // Step C: sort main artifacts first, then alphabetically, and enforce count/byte limits.
+    const sorted = Array.from(candidatesByLower.values()).sort(
+      (a, b) => a.priority - b.priority || a.path.localeCompare(b.path),
     );
     const files = [];
     const transferables = [];
     let totalBytes = 0;
 
     for (const item of sorted) {
-      if (files.length >= maxFiles) break;
-      if (totalBytes + item.size > maxTotalBytes) continue;
+      if (files.length >= maxFiles) {
+        truncated = true;
+        break;
+      }
+      if (totalBytes + item.size > maxTotalBytes) {
+        truncated = true;
+        continue;
+      }
 
       let raw;
       try {
         raw = FS.readFile(item.full, { encoding: 'binary' });
       } catch {
+        truncated = true;
         continue;
       }
       if (!raw || typeof raw.byteLength !== 'number') {
+        truncated = true;
         continue;
       }
       if (totalBytes + raw.byteLength > maxTotalBytes) {
+        truncated = true;
         continue;
       }
 
@@ -146,7 +264,10 @@
           : ArrayBuffer.isView(raw)
             ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
             : null;
-      if (!view) continue;
+      if (!view) {
+        truncated = true;
+        continue;
+      }
 
       const owned = new Uint8Array(view.byteLength);
       owned.set(view);
@@ -155,7 +276,7 @@
       transferables.push(owned.buffer);
     }
 
-    return { files, transferables };
+    return { files, transferables, truncated };
   }
 
   const prevOnMessage = typeof self.onmessage === 'function' ? self.onmessage : null;
@@ -165,8 +286,11 @@
       const req = data.difftexr_read_aux_files;
       const requestId = req && req.requestId !== undefined ? req.requestId : null;
       try {
-        const { files, transferables } = await readBoundedAuxFiles(req);
-        self.postMessage({ requestId, difftexr_aux_files: files }, transferables);
+        const { files, transferables, truncated } = await readBoundedAuxFiles(req);
+        self.postMessage(
+          { requestId, difftexr_aux_files: files, truncated: Boolean(truncated) },
+          transferables,
+        );
       } catch (err) {
         self.postMessage({
           requestId,

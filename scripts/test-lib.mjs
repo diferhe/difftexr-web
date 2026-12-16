@@ -2242,3 +2242,239 @@ test('Live Preview review fixes: style/order fingerprints, bounded merge, MEMFS 
   await mockWorkerGlobal.onmessage({ data: { ping: 'other-message' } });
   assert.equal(forwarded?.ping, 'other-message');
 });
+
+test('Live Preview turn-8 fixes: main-job aux priority, bounded walk/truncated flag, wide-line idempotence, and failureKind labels', async () => {
+  // 1. Widened rerun pattern detects missing .toc/.lof/.lot/.aux/.out
+  assert.equal(logIndicatesRerunOrUnresolved('No file diff.toc.'), true);
+  assert.equal(logIndicatesRerunOrUnresolved('No file diff.lof.'), true);
+
+  // 2. mergeUpdatedAuxCache prioritizes mainTexPath artifacts and reports truncated: true
+  const manyChapters = Array.from({ length: 32 }, (_, idx) => ({
+    path: `ch${String(idx + 1).padStart(2, '0')}.aux`,
+    bytes: encoder.encode('ch'),
+  }));
+  const prioritized = mergeUpdatedAuxCache(
+    [],
+    [
+      ...manyChapters,
+      { path: 'zmain.aux', bytes: encoder.encode('main-aux') },
+      { path: 'zmain.toc', bytes: encoder.encode('main-toc') },
+    ],
+    false,
+    32,
+    1024 * 1024,
+    'zmain.tex',
+  );
+  assert.equal(prioritized.truncated, true);
+  assert.equal(prioritized.nextCache.length, 32);
+  assert.equal(prioritized.nextCache.some((f) => f.path === 'zmain.aux'), true);
+  assert.equal(prioritized.nextCache.some((f) => f.path === 'zmain.toc'), true);
+
+  // 3. computeGentleScrollTarget is idempotent for wide targets (no left/right ping-pong)
+  const overlapWide = computeGentleScrollTarget({
+    scrollTop: 100,
+    scrollLeft: 264,
+    clientHeight: 600,
+    clientWidth: 400,
+    scrollWidth: 1200,
+    boxTopInVp: 40,
+    boxHeight: 16,
+    boxLeftInVp: -120,
+    boxWidth: 600,
+  });
+  assert.equal(overlapWide.changed, false);
+  assert.equal(overlapWide.left, 264);
+
+  const offscreenWideStep1 = computeGentleScrollTarget({
+    scrollTop: 100,
+    scrollLeft: 0,
+    clientHeight: 600,
+    clientWidth: 400,
+    scrollWidth: 1200,
+    boxTopInVp: 40,
+    boxHeight: 16,
+    boxLeftInVp: 450,
+    boxWidth: 600,
+  });
+  assert.equal(offscreenWideStep1.changed, true);
+  assert.equal(offscreenWideStep1.left, 426);
+
+  const offscreenWideStep2 = computeGentleScrollTarget({
+    scrollTop: 100,
+    scrollLeft: offscreenWideStep1.left,
+    clientHeight: 600,
+    clientWidth: 400,
+    scrollWidth: 1200,
+    boxTopInVp: 40,
+    boxHeight: 16,
+    boxLeftInVp: 450 - offscreenWideStep1.left,
+    boxWidth: 600,
+  });
+  assert.equal(offscreenWideStep2.changed, false);
+  assert.equal(offscreenWideStep2.left, 426);
+
+  // 4. classifyLiveCompileError respects failureKind and avoids labeling worker exceptions as Syntax error
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'Worker RuntimeError: memory access out of bounds',
+      diagnostics: [{ severity: 'error', message: 'Worker RuntimeError: memory access out of bounds' }],
+      rawLog: 'Worker RuntimeError: memory access out of bounds',
+      origin: 'live-draft',
+      failureKind: 'worker',
+    }),
+    '⚠ Preview error',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'Worker RuntimeError',
+      diagnostics: [{ severity: 'error', message: 'Worker RuntimeError' }],
+      rawLog: 'Worker RuntimeError',
+      origin: 'live-finalize',
+      failureKind: 'worker',
+    }),
+    '⚠ Finalize failed',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'TeX timed out',
+      diagnostics: [],
+      rawLog: '',
+      origin: 'live-draft',
+      failureKind: 'timeout',
+    }),
+    '⚠ Compile timed out',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'Bib failure',
+      diagnostics: [],
+      rawLog: '',
+      origin: 'live-draft',
+      failureKind: 'bib',
+    }),
+    '⚠ Bibliography error',
+  );
+  assert.equal(
+    classifyLiveCompileError({
+      errorMessage: 'Undefined control sequence',
+      diagnostics: [{ severity: 'error', message: 'Undefined control sequence' }],
+      rawLog: '! Undefined control sequence.',
+      origin: 'live-draft',
+      failureKind: 'tex',
+    }),
+    '⚠ Syntax error',
+  );
+
+  // 5. busytex-aux-capture.js: (a) 32 chapters + diff.aux + diff.toc prioritizes diff.* & sets truncated
+  const captureScriptPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../public/busytex-aux-capture.js',
+  );
+  const captureScriptSrc = readFileSync(captureScriptPath, 'utf8');
+
+  const chEntries = Array.from({ length: 32 }, (_, idx) => `a_ch${String(idx + 1).padStart(2, '0')}.aux`);
+  const allNames = [...chEntries, 'z_diff.aux', 'z_diff.toc'];
+  const postedA = [];
+  const mockA = {
+    pipeline: {
+      project_dir: '/proj',
+      Module: Promise.resolve({
+        FS: {
+          analyzePath: (p) => ({ exists: p === '/proj' || allNames.some((n) => p === `/proj/${n}`) }),
+          readdir: () => allNames,
+          lstat: (p) => {
+            const name = p.slice('/proj/'.length);
+            if (!allNames.includes(name)) throw new Error('ENOENT');
+            return { mode: 0o100644, size: 4 };
+          },
+          stat: (p) => mockA.pipeline.Module.then(() => null),
+          isDir: (m) => (m & 0o170000) === 0o040000,
+          isLink: () => false,
+          isFile: (m) => (m & 0o170000) === 0o100000,
+          readFile: (p) => encoder.encode(p.endsWith('.toc') ? 'toc!' : 'aux!'),
+        },
+        PATH: {
+          join: (a, b) => (a.endsWith('/') ? `${a}${b}` : `${a}/${b}`),
+        },
+      }),
+    },
+    onmessage: null,
+    postMessage: (msg) => {
+      postedA.push(msg);
+    },
+  };
+  mockA.self = mockA;
+  runInNewContext(captureScriptSrc, mockA);
+  await mockA.onmessage({
+    data: {
+      difftexr_read_aux_files: {
+        requestId: 1,
+        maxFiles: 32,
+        maxTotalBytes: 4 * 1024 * 1024,
+        mainTexPath: 'z_diff.tex',
+      },
+    },
+  });
+  assert.equal(postedA.length, 1);
+  assert.equal(postedA[0].truncated, true);
+  assert.equal(postedA[0].difftexr_aux_files.length, 32);
+  const pathsA = Array.from(postedA[0].difftexr_aux_files, (f) => String(f.path));
+  assert.equal(pathsA.includes('z_diff.aux'), true);
+  assert.equal(pathsA.includes('z_diff.toc'), true);
+
+  // (b) 20,000-entry directory performs strictly bounded stats & sets truncated: true
+  const hugeEntries = Array.from({ length: 20_000 }, (_, i) => `f_${String(i).padStart(5, '0')}.aux`);
+  let lstatCalls = 0;
+  let readCalls = 0;
+  const postedB = [];
+  const mockB = {
+    pipeline: {
+      project_dir: '/proj',
+      Module: Promise.resolve({
+        FS: {
+          analyzePath: (p) => ({ exists: p === '/proj' }),
+          readdir: () => hugeEntries,
+          lstat: (p) => {
+            lstatCalls += 1;
+            if (p.endsWith('main.aux')) return { mode: 0o100644, size: 5 };
+            if (p.startsWith('/proj/f_')) return { mode: 0o100644, size: 5 };
+            throw new Error('ENOENT');
+          },
+          isDir: () => false,
+          isLink: () => false,
+          isFile: () => true,
+          readFile: () => {
+            readCalls += 1;
+            return new Uint8Array([1, 2, 3, 4, 5]);
+          },
+        },
+        PATH: {
+          join: (a, b) => (a.endsWith('/') ? `${a}${b}` : `${a}/${b}`),
+        },
+      }),
+    },
+    onmessage: null,
+    postMessage: (msg) => {
+      postedB.push(msg);
+    },
+  };
+  mockB.self = mockB;
+  runInNewContext(captureScriptSrc, mockB);
+  await mockB.onmessage({
+    data: {
+      difftexr_read_aux_files: {
+        requestId: 2,
+        maxFiles: 32,
+        maxTotalBytes: 4 * 1024 * 1024,
+        mainTexPath: 'main.tex',
+      },
+    },
+  });
+  assert.equal(postedB.length, 1);
+  assert.equal(postedB[0].truncated, true);
+  assert.equal(postedB[0].difftexr_aux_files.length, 32);
+  assert.ok(lstatCalls <= 525, `Expected bounded lstat calls <= 525, got ${lstatCalls}`);
+  assert.equal(readCalls, 32);
+  const pathsB = Array.from(postedB[0].difftexr_aux_files, (f) => String(f.path));
+  assert.equal(pathsB.includes('main.aux'), true);
+});

@@ -100,6 +100,7 @@
   let loadSeq = 0;
   let jumpSeq = 0;
   let gentleFollowSeq = 0;
+  let userScrollGen = 0;
   let unmounted = false;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSyncTarget: {
@@ -124,6 +125,7 @@
     offsetRatio: number;
     scrollLeft: number;
     atOrigin?: boolean;
+    userScrollGen: number;
     expiresAt: number;
   } | null = null;
 
@@ -348,6 +350,7 @@
               reloadScrollAnchor &&
               Date.now() < reloadScrollAnchor.expiresAt &&
               reloadScrollAnchor.loadSeq === docVersion &&
+              reloadScrollAnchor.userScrollGen === userScrollGen &&
               !activeSyncAnchor &&
               visible &&
               pageNum <= reloadScrollAnchor.page
@@ -358,6 +361,7 @@
                   !unmounted &&
                   reloadScrollAnchor === anchor &&
                   docVersion === anchor.loadSeq &&
+                  anchor.userScrollGen === userScrollGen &&
                   !activeSyncAnchor &&
                   visible
                 ) {
@@ -445,16 +449,19 @@
   }
 
   function computeCurrentlyVisiblePages(numPages: number): number[] {
-    if (!viewportEl || pageCount <= 0 || numPages <= 0) return [1];
+    if (!visible || !viewportEl || pageCount <= 0 || numPages <= 0) return [1];
     const vpRect = viewportEl.getBoundingClientRect();
+    if (vpRect.width <= 0 || vpRect.height <= 0) return [1];
     const limit = Math.min(pageCount, numPages);
     const visiblePages: number[] = [];
     for (let p = 1; p <= limit; p++) {
       const frame = frameEls[p];
       if (!frame) continue;
       const r = frame.getBoundingClientRect();
+      if (r.width <= 0 && r.height <= 0) continue;
       if (r.bottom >= vpRect.top - 400 && r.top <= vpRect.bottom + 400) {
         visiblePages.push(p);
+        if (visiblePages.length >= 8) break;
       }
     }
     return visiblePages.length > 0 ? visiblePages : [1];
@@ -464,16 +471,18 @@
     maxPage: number,
   ): { page: number; offsetRatio: number; scrollLeft: number; atOrigin: boolean } | null {
     const vp = viewportEl;
-    if (!vp || pageCount <= 0 || maxPage <= 0) return null;
+    if (!visible || !vp || pageCount <= 0 || maxPage <= 0) return null;
+    const vpRect = vp.getBoundingClientRect();
+    if (vpRect.width <= 0 || vpRect.height <= 0) return null;
     if (vp.scrollTop <= 1 && vp.scrollLeft <= 1) {
       return { page: 1, offsetRatio: 0, scrollLeft: 0, atOrigin: true };
     }
-    const vpRect = vp.getBoundingClientRect();
     const limit = Math.min(pageCount, maxPage);
     for (let p = 1; p <= limit; p++) {
       const frame = frameEls[p];
       if (!frame) continue;
       const r = frame.getBoundingClientRect();
+      if (r.width <= 0 && r.height <= 0) continue;
       if (r.bottom > vpRect.top) {
         const height = r.height > 0 ? r.height : 1;
         const offsetPx = Math.max(0, Math.min(height, vpRect.top - r.top));
@@ -559,6 +568,7 @@
       activeLoadHandle = loadHandle;
 
       void (async () => {
+        const startUserScrollGen = userScrollGen;
         let loadedDoc: PDFDocumentProxy | null = null;
         let transferredOwnership = false;
         try {
@@ -570,8 +580,7 @@
             return;
           }
 
-          const preservedVisible = computeCurrentlyVisiblePages(loadedDoc.numPages);
-          const anchor = captureViewportAnchor(loadedDoc.numPages);
+          const preservedVisible = visible ? computeCurrentlyVisiblePages(loadedDoc.numPages) : [1];
           const prevSizes = pageBaseSizes;
           const prevViewports = pageBaseViewports;
 
@@ -582,20 +591,27 @@
 
           const preMeasured = new Map<number, PageViewport>();
           preMeasured.set(1, firstViewport);
-          for (const p of preservedVisible) {
-            if (p === 1 || p < 1 || p > loadedDoc.numPages) continue;
-            try {
-              const vp = await getPdfPageViewport(loadedDoc, p);
-              if (unmounted || myLoadSeq !== loadSeq) {
-                return;
+          if (visible) {
+            for (const p of preservedVisible) {
+              if (p === 1 || p < 1 || p > loadedDoc.numPages) continue;
+              try {
+                const vp = await getPdfPageViewport(loadedDoc, p);
+                if (unmounted || myLoadSeq !== loadSeq) {
+                  return;
+                }
+                if (vp.width > 0 && vp.height > 0) {
+                  preMeasured.set(p, vp);
+                }
+              } catch {
+                // Fall back to preserved or default viewport when pre-measurement fails
               }
-              if (vp.width > 0 && vp.height > 0) {
-                preMeasured.set(p, vp);
-              }
-            } catch {
-              // Fall back to preserved or default viewport when pre-measurement fails
             }
           }
+
+          const anchor =
+            visible && userScrollGen === startUserScrollGen
+              ? captureViewportAnchor(loadedDoc.numPages)
+              : null;
 
           disconnectPageObserver();
           cancelAllInFlightRenders();
@@ -656,10 +672,11 @@
                 gentle: queued.gentle,
               });
             }
-          } else if (anchor && !activeSyncAnchor && visible) {
+          } else if (anchor && !activeSyncAnchor && visible && userScrollGen === startUserScrollGen) {
             const storedAnchor = {
               loadSeq: myLoadSeq,
               ...anchor,
+              userScrollGen: startUserScrollGen,
               expiresAt: Date.now() + 2500,
             };
             reloadScrollAnchor = storedAnchor;
@@ -669,6 +686,7 @@
               myLoadSeq === loadSeq &&
               docVersion === myLoadSeq &&
               reloadScrollAnchor === storedAnchor &&
+              userScrollGen === storedAnchor.userScrollGen &&
               !activeSyncAnchor &&
               visible
             ) {
@@ -766,6 +784,7 @@
     });
 
     const onViewportInteract = () => {
+      userScrollGen += 1;
       reloadScrollAnchor = null;
     };
 
@@ -779,6 +798,7 @@
         e.key === 'End' ||
         e.key === ' '
       ) {
+        userScrollGen += 1;
         reloadScrollAnchor = null;
       }
     };
@@ -787,6 +807,7 @@
       resizeObserver.observe(viewportEl);
       viewportEl.addEventListener('wheel', onViewportInteract, { passive: true });
       viewportEl.addEventListener('pointerdown', onViewportInteract);
+      viewportEl.addEventListener('touchstart', onViewportInteract, { passive: true });
       viewportEl.addEventListener('keydown', onViewportKeyDown);
     }
 
@@ -797,6 +818,7 @@
       }
       viewportEl?.removeEventListener('wheel', onViewportInteract);
       viewportEl?.removeEventListener('pointerdown', onViewportInteract);
+      viewportEl?.removeEventListener('touchstart', onViewportInteract);
       viewportEl?.removeEventListener('keydown', onViewportKeyDown);
       resizeObserver.disconnect();
       disconnectPageObserver();

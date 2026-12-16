@@ -1,5 +1,5 @@
 import { extractCitedKeys } from './bib-merge.ts';
-import type { BibBackend, EngineKind } from './types';
+import type { BibBackend, CompileResult, EngineKind } from './types';
 
 export const LIVE_DIFF_DEBOUNCE_MS = 90;
 export const LIVE_DRAFT_COMPILE_DEBOUNCE_MS = 180;
@@ -21,7 +21,7 @@ const RERUN_PATTERNS: ReadonlyArray<RegExp> = [
   /There were undefined references/i,
   /There were undefined citations/i,
   /Citation [`'"]?[^\n`'"\]]+[`'"]?(?: on page \d+)? undefined/i,
-  /No file [^\s)]+\.bbl\b/i,
+  /No file [^\s)]+\.(?:bbl|toc|lof|lot|aux|out)\b/i,
   /Package biblatex Warning: Please \(re\)run/i,
   /Table widths have changed/i,
   /Rerun LaTeX/i,
@@ -89,23 +89,68 @@ function stripTexLineComments(texSource: string): string {
   return out.join('\n');
 }
 
+function getMainStemInfo(mainTexPath?: string): { stem: string; baseStem: string } | null {
+  if (!mainTexPath) return null;
+  const norm = normalizeAuxRelPath(mainTexPath);
+  if (!norm) return null;
+  const stem = norm.replace(/\.(?:tex|ltx)$/i, '').toLowerCase();
+  if (!stem) return null;
+  const slashIdx = stem.lastIndexOf('/');
+  const baseStem = slashIdx === -1 ? stem : stem.slice(slashIdx + 1);
+  return { stem, baseStem: baseStem || stem };
+}
+
+function getAuxPriority(
+  pathLower: string,
+  mainInfo: { stem: string; baseStem: string } | null,
+): number {
+  if (!mainInfo) return 1;
+  const matchesStem = (s: string) =>
+    pathLower.startsWith(`${s}.`) && pathLower.indexOf('/', s.length) === -1;
+  if (matchesStem(mainInfo.stem)) return 0;
+  if (mainInfo.baseStem !== mainInfo.stem && matchesStem(mainInfo.baseStem)) return 0;
+  return 1;
+}
+
+function sortAuxCandidates(
+  entries: ReadonlyArray<CachedAuxFile>,
+  mainTexPath?: string,
+): CachedAuxFile[] {
+  const mainInfo = getMainStemInfo(mainTexPath);
+  return [...entries].sort((a, b) => {
+    const pa = getAuxPriority(a.path.toLowerCase(), mainInfo);
+    const pb = getAuxPriority(b.path.toLowerCase(), mainInfo);
+    return pa - pb || a.path.localeCompare(b.path);
+  });
+}
+
 function capCacheableAuxEntries(
   sorted: ReadonlyArray<CachedAuxFile>,
   maxFiles: number,
   maxTotalBytes: number,
-): CachedAuxFile[] {
-  if (maxFiles <= 0 || maxTotalBytes <= 0 || sorted.length === 0) {
-    return [];
+): { accepted: CachedAuxFile[]; truncated: boolean } {
+  if (sorted.length === 0) {
+    return { accepted: [], truncated: false };
+  }
+  if (maxFiles <= 0 || maxTotalBytes <= 0) {
+    return { accepted: [], truncated: true };
   }
   const accepted: CachedAuxFile[] = [];
   let totalBytes = 0;
+  let truncated = false;
   for (const item of sorted) {
-    if (accepted.length >= maxFiles) break;
-    if (totalBytes + item.bytes.byteLength > maxTotalBytes) continue;
+    if (accepted.length >= maxFiles) {
+      truncated = true;
+      break;
+    }
+    if (totalBytes + item.bytes.byteLength > maxTotalBytes) {
+      truncated = true;
+      continue;
+    }
     totalBytes += item.bytes.byteLength;
     accepted.push(item);
   }
-  return accepted;
+  return { accepted, truncated };
 }
 
 function recordPathAndAncestors(
@@ -148,12 +193,13 @@ export function isCacheableAuxPath(path: string): boolean {
 
 /**
  * Extract, normalize, clone, and size-bound cacheable `.aux`/`.bbl`/`.toc`/etc. files
- * produced inside BusyTeX's MEMFS working directory.
+ * produced inside BusyTeX's MEMFS working directory, prioritizing the main job's files.
  */
 export function extractCacheableAuxFiles(
   files: ReadonlyArray<{ path: string; content: string | Uint8Array }>,
   maxFiles = MAX_AUX_CACHE_FILES,
   maxTotalBytes = MAX_AUX_CACHE_TOTAL_BYTES,
+  mainTexPath?: string,
 ): CachedAuxFile[] {
   if (!files || files.length === 0 || maxFiles <= 0 || maxTotalBytes <= 0) {
     return [];
@@ -169,8 +215,8 @@ export function extractCacheableAuxFiles(
     });
   }
 
-  const sorted = Array.from(deduped.values()).sort((a, b) => a.path.localeCompare(b.path));
-  return capCacheableAuxEntries(sorted, maxFiles, maxTotalBytes);
+  const sorted = sortAuxCandidates(Array.from(deduped.values()), mainTexPath);
+  return capCacheableAuxEntries(sorted, maxFiles, maxTotalBytes).accepted;
 }
 
 /**
@@ -223,7 +269,8 @@ export function mergeUpdatedAuxCache(
   wasDraft: boolean,
   maxFiles = MAX_AUX_CACHE_FILES,
   maxTotalBytes = MAX_AUX_CACHE_TOTAL_BYTES,
-): { nextCache: CachedAuxFile[]; auxChanged: boolean } {
+  mainTexPath?: string,
+): { nextCache: CachedAuxFile[]; auxChanged: boolean; truncated: boolean } {
   const nextByLower = new Map<string, CachedAuxFile>();
   for (const item of freshFiles) {
     const norm = normalizeAuxRelPath(item.path);
@@ -247,8 +294,12 @@ export function mergeUpdatedAuxCache(
     }
   }
 
-  const sorted = Array.from(nextByLower.values()).sort((a, b) => a.path.localeCompare(b.path));
-  const nextCache = capCacheableAuxEntries(sorted, maxFiles, maxTotalBytes);
+  const sorted = sortAuxCandidates(Array.from(nextByLower.values()), mainTexPath);
+  const { accepted: nextCache, truncated } = capCacheableAuxEntries(
+    sorted,
+    maxFiles,
+    maxTotalBytes,
+  );
 
   const prevNonBbl = new Map<string, Uint8Array>();
   for (const prev of prevCache) {
@@ -275,7 +326,7 @@ export function mergeUpdatedAuxCache(
     }
   }
 
-  return { nextCache, auxChanged };
+  return { nextCache, auxChanged, truncated };
 }
 
 /**
@@ -431,15 +482,18 @@ function computeAxisScrollTarget(
 ): number {
   if (clientExtent <= 0) return scrollPos;
   const effectiveExtent = Math.max(8, boxExtent);
-  const isVisible =
-    (boxStartInVp >= 0 && boxStartInVp + effectiveExtent <= clientExtent) ||
-    (effectiveExtent >= clientExtent &&
-      boxStartInVp <= 0 &&
-      boxStartInVp + effectiveExtent >= clientExtent);
+  const margin = Math.min(24, clientExtent * 0.1);
+  if (effectiveExtent >= clientExtent) {
+    // Keep wide/tall targets steady while overlapping so repeated anchors never ping-pong.
+    if (boxStartInVp < clientExtent && boxStartInVp + effectiveExtent > 0) {
+      return scrollPos;
+    }
+    return Math.max(0, scrollPos + boxStartInVp - margin);
+  }
+  const isVisible = boxStartInVp >= 0 && boxStartInVp + effectiveExtent <= clientExtent;
   if (isVisible) {
     return scrollPos;
   }
-  const margin = Math.min(24, clientExtent * 0.1);
   if (boxStartInVp < 0) {
     return Math.max(0, scrollPos + boxStartInVp - margin);
   }
@@ -494,12 +548,14 @@ export function classifyLiveCompileError(params: {
   rawLog: string;
   origin: 'manual' | 'auto' | 'live-draft' | 'live-finalize';
   fromException?: boolean;
+  failureKind?: CompileResult['failureKind'];
 }): string {
-  const { errorMessage, diagnostics, rawLog, origin, fromException = false } = params;
-  if (/\btim(?:ed out|eout)\b/i.test(errorMessage)) {
+  const { errorMessage, diagnostics, rawLog, origin, fromException = false, failureKind } = params;
+  if (failureKind === 'timeout' || /\btim(?:ed out|eout)\b/i.test(errorMessage)) {
     return '⚠ Compile timed out';
   }
   if (
+    failureKind === 'bib' ||
     /\b(?:bibtex|biber|biblatex)\b/i.test(errorMessage) ||
     diagnostics.some(
       (d) => d.severity === 'error' && /\b(?:bibtex|biber|biblatex)\b/i.test(d.message),
@@ -507,9 +563,13 @@ export function classifyLiveCompileError(params: {
   ) {
     return '⚠ Bibliography error';
   }
+  if (failureKind === 'worker' || fromException) {
+    return origin === 'live-finalize' ? '⚠ Finalize failed' : '⚠ Preview error';
+  }
   if (
-    !fromException &&
-    (diagnostics.some((d) => d.severity === 'error') || /^!\s+/m.test(rawLog))
+    failureKind === 'tex' ||
+    (failureKind === undefined &&
+      (diagnostics.some((d) => d.severity === 'error') || /^!\s+/m.test(rawLog)))
   ) {
     return '⚠ Syntax error';
   }

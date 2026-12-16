@@ -451,7 +451,7 @@
   let newEditGen = 0;
   let initInFlight = false;
   let unmounted = false;
-  let pendingCompileAfterInit: CompileOrigin | null = null;
+  let pendingCompileAfterInit: { origin: CompileOrigin; cancelEpoch: number } | null = null;
   let inFlightCompileMeta: {
     revision: number;
     engine: EngineKind;
@@ -461,7 +461,12 @@
     auxGen: number;
   } | null = null;
   let activeDiffEntry: { seq: number; revision: number; promise: Promise<boolean> } | null = null;
-  let auxCache: { scopeKey: string; files: CachedAuxFile[]; bibFingerprint: string } | null = null;
+  let auxCache: {
+    scopeKey: string;
+    files: CachedAuxFile[];
+    bibFingerprint: string;
+    truncated: boolean;
+  } | null = null;
   let lastFullBibFingerprint: string | null = null;
   let pendingFinalizeScopeKey: string | null = null;
 
@@ -638,9 +643,7 @@
     abortPendingSyncTex();
     clearSyncFeedback();
     cancelEpoch += 1;
-    if (pendingCompileAfterInit !== 'manual') {
-      pendingCompileAfterInit = null;
-    }
+    pendingCompileAfterInit = null;
     projectGeneration += 1;
     invalidateAuxCache();
     isDraftPdf = false;
@@ -674,10 +677,13 @@
     | { kind: 'auto-debounced'; delayMs: number }
     | { kind: 'live-draft'; delayMs: number };
 
-  function runDiffNow(compilePolicy: PostDiffCompilePolicy): Promise<boolean> {
+  function runDiffNow(
+    compilePolicy: PostDiffCompilePolicy,
+    expectedCancelEpoch = cancelEpoch,
+  ): Promise<boolean> {
     clearDiffTimer();
     const targetRevision = sourceRevision;
-    const startCancelEpoch = cancelEpoch;
+    const startCancelEpoch = expectedCancelEpoch;
     const mySeq = ++diffSeq;
     isDiffing = true;
 
@@ -756,13 +762,16 @@
 
   function scheduleDiff(delayMs: number, compilePolicy: PostDiffCompilePolicy): void {
     clearDiffTimer();
+    const scheduledCancelEpoch = cancelEpoch;
     if (delayMs <= 0) {
-      void runDiffNow(compilePolicy);
+      void runDiffNow(compilePolicy, scheduledCancelEpoch);
       return;
     }
     diffTimer = setTimeout(() => {
       diffTimer = undefined;
-      void runDiffNow(compilePolicy);
+      const effectivePolicy =
+        scheduledCancelEpoch === cancelEpoch ? compilePolicy : ({ kind: 'none' } as const);
+      void runDiffNow(effectivePolicy, scheduledCancelEpoch);
     }, delayMs);
   }
 
@@ -966,7 +975,11 @@
 
     if (!texReady) {
       pendingCompileAfterInit =
-        effectiveOrigin === 'manual' ? 'manual' : (pendingCompileAfterInit ?? effectiveOrigin);
+        effectiveOrigin === 'manual'
+          ? { origin: 'manual', cancelEpoch }
+          : pendingCompileAfterInit?.cancelEpoch === cancelEpoch
+            ? pendingCompileAfterInit
+            : { origin: effectiveOrigin, cancelEpoch };
       if (!initInFlight) {
         void initBusyTex();
       }
@@ -986,6 +999,7 @@
     );
     const useDraft = effectiveOrigin === 'live-draft' && livePreview && hasWarmAux;
     const draftInputAux = useDraft && auxCache ? auxCache.files : [];
+    const draftUsedPartialAux = Boolean(useDraft && auxCache?.truncated);
     if (
       effectiveOrigin !== 'manual' &&
       isCompiling &&
@@ -1065,17 +1079,42 @@
           const sameCacheScope =
             startProjectGen === projectGeneration && startAuxGen === auxGeneration;
           let auxChangedFromInput = false;
+          let intermediateTruncated = Boolean(res.auxTruncated || (res.isDraft && draftUsedPartialAux));
           if (res.auxFiles && sameCacheScope) {
             const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
-            const merged = mergeUpdatedAuxCache(prevFiles, res.auxFiles, Boolean(res.isDraft));
+            const merged = mergeUpdatedAuxCache(
+              prevFiles,
+              res.auxFiles,
+              Boolean(res.isDraft),
+              undefined,
+              undefined,
+              mainTexPath,
+            );
+            const draftCompare = res.isDraft
+              ? mergeUpdatedAuxCache(
+                  draftInputAux,
+                  res.auxFiles,
+                  true,
+                  undefined,
+                  undefined,
+                  mainTexPath,
+                )
+              : merged;
+            auxChangedFromInput = draftCompare.auxChanged;
+            intermediateTruncated = Boolean(
+              intermediateTruncated || merged.truncated || draftCompare.truncated,
+            );
             auxCache = {
               scopeKey,
               files: merged.nextCache,
               bibFingerprint: bibFp,
+              truncated: Boolean(res.auxTruncated || merged.truncated || (res.isDraft && draftUsedPartialAux)),
             };
-            auxChangedFromInput = res.isDraft
-              ? mergeUpdatedAuxCache(draftInputAux, res.auxFiles, true).auxChanged
-              : merged.auxChanged;
+          } else if (sameCacheScope && res.auxTruncated && auxCache && auxCache.scopeKey === scopeKey) {
+            auxCache = {
+              ...auxCache,
+              truncated: true,
+            };
           }
           const bibChangedSinceFull =
             lastFullBibFingerprint === null || lastFullBibFingerprint !== bibFp;
@@ -1085,6 +1124,7 @@
               intermediateNeedsFinalize = Boolean(
                 pendingFinalizeScopeKey === scopeKey ||
                   !res.auxFiles ||
+                  intermediateTruncated ||
                   auxChangedFromInput ||
                   logIndicatesRerunOrUnresolved(res.log) ||
                   bibChangedSinceFull,
@@ -1130,19 +1170,42 @@
         const sameCacheScope =
           startProjectGen === projectGeneration && startAuxGen === auxGeneration;
         let auxChanged = false;
+        let latestTruncated = Boolean(res.auxTruncated || (res.isDraft && draftUsedPartialAux));
         if (res.auxFiles && sameCacheScope) {
           const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
-          const merged = mergeUpdatedAuxCache(prevFiles, res.auxFiles, Boolean(res.isDraft));
+          const merged = mergeUpdatedAuxCache(
+            prevFiles,
+            res.auxFiles,
+            Boolean(res.isDraft),
+            undefined,
+            undefined,
+            mainTexPath,
+          );
+          const draftCompare = res.isDraft
+            ? mergeUpdatedAuxCache(
+                draftInputAux,
+                res.auxFiles,
+                true,
+                undefined,
+                undefined,
+                mainTexPath,
+              )
+            : merged;
+          auxChanged = draftCompare.auxChanged;
+          latestTruncated = Boolean(latestTruncated || merged.truncated || draftCompare.truncated);
           auxCache = {
             scopeKey,
             files: merged.nextCache,
             bibFingerprint: bibFp,
+            truncated: Boolean(res.auxTruncated || merged.truncated || (res.isDraft && draftUsedPartialAux)),
           };
-          auxChanged = res.isDraft
-            ? mergeUpdatedAuxCache(draftInputAux, res.auxFiles, true).auxChanged
-            : merged.auxChanged;
         } else if (!res.isDraft && sameCacheScope && !res.auxFiles) {
           auxCache = null;
+        } else if (sameCacheScope && res.auxTruncated && auxCache && auxCache.scopeKey === scopeKey) {
+          auxCache = {
+            ...auxCache,
+            truncated: true,
+          };
         }
 
         const bibChangedSinceFull =
@@ -1151,6 +1214,7 @@
           res.isDraft &&
             (pendingFinalizeScopeKey === scopeKey ||
               !res.auxFiles ||
+              latestTruncated ||
               logIndicatesRerunOrUnresolved(res.log) ||
               auxChanged ||
               bibChangedSinceFull),
@@ -1219,6 +1283,7 @@
           diagnostics: res.diagnostics,
           rawLog: res.log,
           origin: effectiveOrigin,
+          failureKind: res.failureKind,
         });
         if (
           (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
@@ -1250,6 +1315,7 @@
         rawLog: '',
         origin: effectiveOrigin,
         fromException: true,
+        failureKind: 'worker',
       });
       if (
         (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
@@ -1281,7 +1347,6 @@
   async function initBusyTex(): Promise<void> {
     if (initInFlight) return;
     initInFlight = true;
-    const startCancelEpoch = cancelEpoch;
     try {
       await texCompiler.init((stage, detail) => {
         if (unmounted) return;
@@ -1299,13 +1364,13 @@
 
       const pending = pendingCompileAfterInit;
       pendingCompileAfterInit = null;
-      if (startCancelEpoch !== cancelEpoch) {
+      if (!pending || pending.cancelEpoch !== cancelEpoch) {
         return;
       }
-      if (pending === 'manual') {
+      if (pending.origin === 'manual') {
         void runCompileNow('manual');
-      } else if (pending && autoCompile) {
-        void runCompileNow(pending);
+      } else if (autoCompile) {
+        void runCompileNow(pending.origin);
       }
     } catch (err) {
       initInFlight = false;
@@ -1801,7 +1866,9 @@
       if (isTransientLiveError && compileError) {
         isTransientLiveError = false;
       }
-      if (pendingCompileAfterInit !== 'manual') {
+      if (pendingCompileAfterInit?.origin === 'manual') {
+        pendingCompileAfterInit = { origin: 'manual', cancelEpoch };
+      } else {
         pendingCompileAfterInit = null;
       }
     }

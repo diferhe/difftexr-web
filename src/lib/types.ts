@@ -118,6 +118,8 @@ export interface CompileResult {
   isDraft?: boolean;
   usedCachedAux?: boolean;
   auxFiles?: Array<{ path: string; bytes: Uint8Array }>;
+  auxTruncated?: boolean;
+  failureKind?: 'tex' | 'bib' | 'timeout' | 'worker' | 'cancelled';
 }
 
 export interface DemoPreset {

@@ -726,6 +726,7 @@ function makeAbortResult(message: string, compileMs = 0): CompileResult {
     diagnostics: [],
     compileMs,
     errorMessage: message,
+    failureKind: 'cancelled',
   };
 }
 
@@ -883,29 +884,29 @@ export class TexCompiler {
     worker: Worker,
     gen: number,
     abortPromise: Promise<never>,
-  ): Promise<boolean> {
+  ): Promise<{ ok: boolean; timedOut: boolean }> {
     if (this.auxCaptureInstalledGen === gen) {
-      return true;
+      return { ok: true, timedOut: false };
     }
     if (gen !== this.runnerGeneration) {
-      return false;
+      return { ok: false, timedOut: false };
     }
 
     const scriptUrl = resolveAuxCaptureScriptUrl();
-    const installPromise = new Promise<boolean>((resolve) => {
+    const installPromise = new Promise<{ ok: boolean; timedOut: boolean }>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
 
       const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
         if (!data) return;
         if (data.shell_handler_script_loaded === scriptUrl) {
-          settle(true);
+          settle({ ok: true, timedOut: false });
         } else if (typeof data.exception === 'string') {
-          settle(false);
+          settle({ ok: false, timedOut: false });
         }
       };
 
-      const settle = (ok: boolean) => {
+      const settle = (res: { ok: boolean; timedOut: boolean }) => {
         if (settled) return;
         settled = true;
         if (timer !== null) {
@@ -915,95 +916,116 @@ export class TexCompiler {
         if (worker.onmessage === onMessage) {
           worker.onmessage = null;
         }
-        resolve(ok);
+        resolve(res);
       };
 
-      timer = setTimeout(() => settle(false), AUX_CAPTURE_TIMEOUT_MS);
+      timer = setTimeout(() => settle({ ok: false, timedOut: true }), AUX_CAPTURE_TIMEOUT_MS);
       worker.onmessage = onMessage;
       try {
         worker.postMessage({ load_shell_handler_script: scriptUrl });
       } catch {
-        settle(false);
+        settle({ ok: false, timedOut: false });
       }
     });
 
-    const ok = await Promise.race([installPromise, abortPromise]);
-    if (ok && gen === this.runnerGeneration) {
+    const res = await Promise.race([installPromise, abortPromise]);
+    if (res.ok && gen === this.runnerGeneration) {
       this.auxCaptureInstalledGen = gen;
-      return true;
+      return { ok: true, timedOut: false };
     }
-    return false;
+    return res;
   }
 
   private async captureBoundedAuxFiles(
     gen: number,
+    mainTexPath: string,
     abortPromise: Promise<never>,
-  ): Promise<CachedAuxFile[] | undefined> {
+  ): Promise<{ files?: CachedAuxFile[]; truncated: boolean; timedOut: boolean }> {
     const worker =
       (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
     if (!worker || gen !== this.runnerGeneration) {
-      return undefined;
+      return { truncated: true, timedOut: false };
     }
 
-    const installed = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
-    if (!installed || gen !== this.runnerGeneration) {
-      return undefined;
+    const installRes = await this.ensureAuxCaptureInstalled(worker, gen, abortPromise);
+    if (!installRes.ok || gen !== this.runnerGeneration) {
+      return { truncated: true, timedOut: installRes.timedOut };
     }
 
     const requestId = ++this.auxCaptureRequestSeq;
-    const readPromise = new Promise<Array<{ path: string; bytes: Uint8Array }> | undefined>(
-      (resolve) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | null = null;
+    const readPromise = new Promise<{
+      files?: Array<{ path: string; bytes: Uint8Array }>;
+      truncated: boolean;
+      timedOut: boolean;
+    }>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
 
-        const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
-          if (!data || data.requestId !== requestId) return;
-          if (Array.isArray(data.difftexr_aux_files)) {
-            settle(data.difftexr_aux_files as Array<{ path: string; bytes: Uint8Array }>);
-          } else if (data.difftexr_aux_error !== undefined || data.exception !== undefined) {
-            settle(undefined);
-          }
-        };
-
-        const settle = (files: Array<{ path: string; bytes: Uint8Array }> | undefined) => {
-          if (settled) return;
-          settled = true;
-          if (timer !== null) {
-            clearTimeout(timer);
-            timer = null;
-          }
-          if (worker.onmessage === onMessage) {
-            worker.onmessage = null;
-          }
-          resolve(files);
-        };
-
-        timer = setTimeout(() => settle(undefined), AUX_CAPTURE_TIMEOUT_MS);
-        worker.onmessage = onMessage;
-        try {
-          worker.postMessage({
-            difftexr_read_aux_files: {
-              requestId,
-              maxFiles: MAX_AUX_CACHE_FILES,
-              maxTotalBytes: MAX_AUX_CACHE_TOTAL_BYTES,
-            },
+      const onMessage = ({ data }: MessageEvent<Record<string, unknown>>) => {
+        if (!data || data.requestId !== requestId) return;
+        if (Array.isArray(data.difftexr_aux_files)) {
+          settle({
+            files: data.difftexr_aux_files as Array<{ path: string; bytes: Uint8Array }>,
+            truncated: Boolean(data.truncated),
+            timedOut: false,
           });
-        } catch {
-          settle(undefined);
+        } else if (data.difftexr_aux_error !== undefined || data.exception !== undefined) {
+          settle({ truncated: true, timedOut: false });
         }
-      },
-    );
+      };
 
-    const rawFiles = await Promise.race([readPromise, abortPromise]);
-    if (gen !== this.runnerGeneration || !rawFiles) {
-      return undefined;
+      const settle = (res: {
+        files?: Array<{ path: string; bytes: Uint8Array }>;
+        truncated: boolean;
+        timedOut: boolean;
+      }) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (worker.onmessage === onMessage) {
+          worker.onmessage = null;
+        }
+        resolve(res);
+      };
+
+      timer = setTimeout(() => settle({ truncated: true, timedOut: true }), AUX_CAPTURE_TIMEOUT_MS);
+      worker.onmessage = onMessage;
+      try {
+        worker.postMessage({
+          difftexr_read_aux_files: {
+            requestId,
+            maxFiles: MAX_AUX_CACHE_FILES,
+            maxTotalBytes: MAX_AUX_CACHE_TOTAL_BYTES,
+            mainTexPath,
+          },
+        });
+      } catch {
+        settle({ truncated: true, timedOut: false });
+      }
+    });
+
+    const readRes = await Promise.race([readPromise, abortPromise]);
+    if (gen !== this.runnerGeneration) {
+      return { truncated: true, timedOut: readRes.timedOut };
+    }
+    if (readRes.timedOut || !readRes.files) {
+      return { truncated: true, timedOut: readRes.timedOut };
     }
 
-    return extractCacheableAuxFiles(
-      rawFiles.map((f) => ({ path: f.path, content: f.bytes })),
+    const validated = extractCacheableAuxFiles(
+      readRes.files.map((f) => ({ path: f.path, content: f.bytes })),
       MAX_AUX_CACHE_FILES,
       MAX_AUX_CACHE_TOTAL_BYTES,
+      mainTexPath,
     );
+    return {
+      files: validated,
+      truncated: Boolean(readRes.truncated) || validated.length < readRes.files.length,
+      timedOut: false,
+    };
   }
 
   private async drainQueue(): Promise<void> {
@@ -1104,6 +1126,7 @@ export class TexCompiler {
             errorMessage: collisionError,
             isDraft: false,
             usedCachedAux: false,
+            failureKind: 'bib',
           };
         }
         additionalFiles = filtered.additionalFiles;
@@ -1178,18 +1201,36 @@ export class TexCompiler {
       }
 
       let auxFiles: CachedAuxFile[] | undefined;
+      let auxTruncated = false;
+      let retiredForAuxTimeout = false;
       if (success && opts.captureAux && this.runner?.isInitialized()) {
         try {
-          auxFiles = await this.captureBoundedAuxFiles(gen, abortPromise);
+          const captureRes = await this.captureBoundedAuxFiles(gen, mainTexPath, abortPromise);
+          if (captureRes.timedOut) {
+            retiredForAuxTimeout = true;
+            auxFiles = undefined;
+            auxTruncated = true;
+            if (gen === this.runnerGeneration) {
+              this.terminateRunner();
+              this.emitStatus(
+                'idle',
+                'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
+              );
+            }
+          } else {
+            auxFiles = captureRes.files;
+            auxTruncated = captureRes.truncated;
+          }
         } catch (auxErr) {
           if (auxErr instanceof CompileAbortedError && auxErr.isCancellation) {
             throw auxErr;
           }
           auxFiles = undefined;
+          auxTruncated = true;
         }
       }
 
-      if (gen !== this.runnerGeneration) {
+      if (!retiredForAuxTimeout && gen !== this.runnerGeneration) {
         return makeAbortResult('Compilation cancelled', performance.now() - start);
       }
 
@@ -1211,9 +1252,20 @@ export class TexCompiler {
       const bibDiagnostics = parseBibDiagnostics(rawResult.logs, success, diagContext);
       const diagnostics = [...texDiagnostics, ...bibDiagnostics];
 
-      this.emitStatus('ready', 'TeX engine ready');
+      if (!retiredForAuxTimeout) {
+        this.emitStatus('ready', 'TeX engine ready');
+      }
 
       const firstError = diagnostics.find((d) => d.severity === 'error')?.message;
+      const hasBibErr = bibDiagnostics.some((d) => d.severity === 'error');
+      const hasTexErr = texDiagnostics.some((d) => d.severity === 'error') || /^!\s+/m.test(rawLog);
+      const failureKind: CompileResult['failureKind'] = success
+        ? undefined
+        : hasBibErr
+          ? 'bib'
+          : hasTexErr
+            ? 'tex'
+            : 'worker';
 
       return {
         success,
@@ -1229,6 +1281,8 @@ export class TexCompiler {
         isDraft,
         usedCachedAux,
         auxFiles,
+        auxTruncated: opts.captureAux ? auxTruncated : false,
+        failureKind,
       };
     } catch (err) {
       const compileMs = performance.now() - start;
@@ -1238,6 +1292,10 @@ export class TexCompiler {
       }
 
       const msg = err instanceof Error ? err.message : String(err);
+      const failureKind: CompileResult['failureKind'] =
+        (err instanceof CompileAbortedError && !err.isCancellation) || /\btim(?:ed out|eout)\b/i.test(msg)
+          ? 'timeout'
+          : 'worker';
 
       // Any timeout or unexpected worker exception leaves the worker in an unknown state;
       // terminate and discard it so the next compilation recovers cleanly.
@@ -1261,6 +1319,7 @@ export class TexCompiler {
         ],
         compileMs,
         errorMessage: msg,
+        failureKind,
       };
     } finally {
       rewriteAc.abort();
