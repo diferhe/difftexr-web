@@ -383,8 +383,8 @@ fn split_main_file(raw: &str, label: &str) -> Result<(String, String, String), S
     }
 }
 
-/// In-memory [`Files`] implementation rooted at `mainFile`'s parent directory,
-/// backed by project-relative normalized POSIX paths.
+/// In-memory [`Files`] implementation rooted at the parent directory of `mainFile`,
+/// storing normalized relative POSIX paths.
 struct MemoryFiles {
     root: String,
     files: HashMap<String, Vec<u8>>,
@@ -627,11 +627,11 @@ pub fn run_diff_inner(
     })
 }
 
-/// Chooses a TeX-safe directory name (relative to `new_main_dir`) for copied
-/// old images that does not collide case-insensitively with any existing file
-/// path, directory prefix, or ancestor file under `new_main_dir` in `new_files`,
-/// nor with `output_name`. Uses only ASCII alphanumerics and hyphens so
-/// `difftexr::graphics::usable_directory` always accepts it (no `_`).
+/// Chooses a TeX-safe directory name under `new_main_dir` for copied old images.
+/// The name does not collide (ignoring ASCII case) with `output_name` or with any
+/// file, directory prefix, or ancestor path in `new_files`. It uses only ASCII
+/// letters, digits, and hyphens (no `_`) so that `difftexr::graphics::usable_directory`
+/// accepts it.
 fn choose_old_images_dir(
     new_files: &MemoryFiles,
     new_main_dir: &str,
@@ -1559,7 +1559,7 @@ mod tests {
             run_project_diff_inner(&big_project, &small, &DiffOptions::default()).unwrap_err();
         assert!(err.contains("exceeds maximum total size"), "{err}");
 
-        // 2. Project file count budget (> 2000 files)
+        // 2. Project file count limit (> 500 files)
         let many_files = ProjectInput {
             main_file: "f0.tex".to_owned(),
             files: (0..=MAX_PROJECT_FILES)

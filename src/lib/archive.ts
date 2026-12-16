@@ -248,9 +248,9 @@ function containsNulByte(bytes: Uint8Array): boolean {
 }
 
 /**
- * Convert raw bytes into a `ProjectFile` using strict UTF-8 and NUL validation for text files.
- * Known text extensions (`.tex`, `.bib`, `.bbl`, `.sty`, etc.) reject NUL bytes and invalid UTF-8
- * with an explicit error instead of silently corrupting source text.
+ * Convert raw bytes into a `ProjectFile` and validate text files as strict UTF-8 without NUL bytes.
+ * For known text extensions (`.tex`, `.bib`, `.bbl`, `.sty`, etc.), throw an error on NUL bytes
+ * or invalid UTF-8 rather than decoding with replacement characters.
  */
 export function createProjectFileFromBytes(path: string, bytes: Uint8Array): ProjectFile {
   const normalizedPath = normalizeProjectPath(path);
@@ -328,10 +328,9 @@ function assertNoPathPrefixCollisions(paths: string[]): void {
 }
 
 /**
- * Validate a project's file list against shared resource and path budgets
- * (`PROJECT_LIMITS`): file count, per-file size, total project bytes,
- * canonical path rules (length, depth, control chars, traversal), duplicate paths,
- * and file/directory prefix collisions.
+ * Validate a project's files against the limits in `PROJECT_LIMITS`: file count,
+ * per-file size, total size, path rules (length, depth, control characters, and traversal),
+ * duplicate paths, and conflicts between file and directory names.
  */
 export function validateProjectLimits(files: ReadonlyArray<ProjectFile>): void {
   if (files.length > PROJECT_LIMITS.MAX_PROJECT_FILES) {
@@ -790,9 +789,9 @@ export function parseTar(tarBytes: Uint8Array): RawArchiveEntry[] {
       continue;
     }
 
-    // Only decode fixed-width fallback header name/prefix when no PAX or GNU LongLink
+    // Decode the 100-byte header name and prefix only when no PAX or GNU LongLink
     // override is active, because GNU tar truncates fixed-width names at 100 bytes
-    // which can split a multi-byte UTF-8 character across byte 100.
+    // and can split a multi-byte UTF-8 character across byte 100.
     let fullPath: string;
     if (nextPaxPath !== null) {
       fullPath = nextPaxPath;
@@ -924,8 +923,8 @@ function unzipBounded(raw: Uint8Array, fileName: string): RawArchiveEntry[] {
           if (fileCount > MAX_ARCHIVE_FILES) {
             throw new Error(`ZIP archive exceeds maximum file count of ${MAX_ARCHIVE_FILES}`);
           }
-          // Stored ZIP entries (compression === 0) slice info.size directly in fflate,
-          // ignoring info.originalSize; reject mismatched headers before allocation.
+          // For stored ZIP entries (compression === 0), fflate slices info.size bytes and
+          // ignores info.originalSize. Reject mismatched headers before allocating memory.
           if (info.compression === 0 && info.size !== info.originalSize) {
             throw new Error(
               `Invalid stored ZIP entry "${normalized}": compressed size (${info.size}) does not match uncompressed size (${info.originalSize})`,

@@ -199,9 +199,9 @@
       <div class="fragment-notice-text">
         <strong>Fragment mode:</strong>
         <code>{mainFileName}</code> has no <code>\begin&#123;document&#125;</code>, so
-        <code>difftexr</code> emits marked-up fragment text without preamble definitions. For the
-        live PDF preview, it is automatically wrapped in a minimal <code>article</code> preamble
-        ({wrapperHeaderLines} header lines) defining the <code>\DIF…</code> macros.
+        <code>difftexr</code> outputs the marked-up fragment without a preamble. For the live PDF
+        preview, it wraps the fragment in a minimal <code>article</code> preamble that defines the
+        <code>\DIF…</code> macros ({wrapperHeaderLines} header lines).
       </div>
       <button
         type="button"

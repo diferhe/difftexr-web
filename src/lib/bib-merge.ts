@@ -333,11 +333,11 @@ function basenameOfPath(path: string): string {
 }
 
 /**
- * Deterministically resolve each explicit `\bibliography{...}` and `\addbibresource[...]{...}`
- * reference in comment-stripped `texSources` to canonical normalized `.bib` paths in `newBibPaths`:
- * 1. Exact case-insensitive match under `mainDir`
- * 2. Exact case-insensitive match at project root
- * 3. Unambiguous single case-insensitive basename match
+ * Resolve each explicit `\bibliography{...}` and `\addbibresource[...]{...}` command in
+ * `texSources` (after stripping `%` comments) to a normalized `.bib` path in `newBibPaths`:
+ * 1. Exact path match (or unique case-insensitive match) under `mainDir`
+ * 2. Exact path match (or unique case-insensitive match) at the project root
+ * 3. Unique basename match (exact case first, then case-insensitive)
  */
 function resolveActiveBibPaths(
   texSources: string | ReadonlyArray<string>,
@@ -489,10 +489,10 @@ export function resolveActiveBibPathsForTree(
 }
 
 /**
- * Filter staged `additionalFiles` `.bib` entries to the active referenced databases (when
- * explicit `\bibliography`/`\addbibresource` directives are present) and detect any
- * remaining active `.bib` files that share a case-insensitive basename (which collide
- * when BusyTeX's Biber adapter stages `.bib` files by basename).
+ * Keep only the active `.bib` files in `additionalFiles` when explicit `\bibliography` or
+ * `\addbibresource` commands are present. Also report any remaining active `.bib` files that
+ * share a case-insensitive basename, because BusyTeX's Biber worker stages `.bib` inputs by
+ * basename and would overwrite one with the other.
  */
 export function filterAdditionalBibFiles(
   additionalFiles: ReadonlyArray<{ path: string; content: string | Uint8Array }>,
@@ -555,19 +555,17 @@ export function filterAdditionalBibFiles(
 }
 
 /**
- * Ephemerally supplement `newProject`'s `.bib` files with missing citation entries (and
- * their referenced `@string` definitions) from `oldProject`'s `.bib` files so removed
- * citations resolve cleanly during diff compilation.
+ * Supplement `newProject`'s `.bib` files in memory with missing entries (and any `@string`
+ * definitions that they use) from `oldProject`, so that removed citations still resolve when
+ * compiling the diff. Does not mutate `newProject`.
  *
- * - When `texSources` is provided, only keys actually cited in those LaTeX source(s)
- *   are supplemented (preventing `\nocite{*}` from pulling in uncited old entries).
- * - Deduplicates against the active bibliography database set (resolved per reference
- *   from explicit `\bibliography`/`\addbibresource` commands when present) so moving a key
- *   from `a.bib` to `b.bib` never duplicates it back into `a.bib`, while unrelated `.bib`
- *   files (even with the same basename in another directory) do not suppress supplementation
- *   or receive removed-database fallback entries.
- * - Always lets `newProject` entries and `@string` definitions take precedence without
- *   mutating `newProject`.
+ * - When `texSources` is given, only keys cited in those sources are added, so `\nocite{*}`
+ *   does not pull in uncited old entries.
+ * - Deduplication checks the active `.bib` files resolved from `\bibliography` and
+ *   `\addbibresource` commands. Moving a key from `a.bib` to `b.bib` does not duplicate it
+ *   back into `a.bib`, and unrelated `.bib` files in other directories do not block
+ *   supplementation or receive entries from deleted `.bib` files.
+ * - Entries and `@string` definitions from `newProject` always take precedence.
  */
 export function supplementBibFiles(
   oldProject: ProjectTree,
@@ -666,8 +664,8 @@ export function supplementBibFiles(
     }
   }
 
-  // Pass 2: if citedKeys is active and some cited keys came from removed/renamed old .bib files,
-  // supplement them into a TeX-referenced active database (never blindly into an unrelated database).
+  // Pass 2: if cited keys came from a removed or renamed old .bib file, add them to an
+  // active .bib file referenced by the document rather than an unrelated file.
   if (citedKeys !== null) {
     const targetDb = newParsed.find((item) => item.isActive) ?? null;
     if (targetDb) {

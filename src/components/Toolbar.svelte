@@ -383,7 +383,7 @@
 
       <label
         class="auto-toggle flatten-toggle"
-        title="Inline \input and \include subfiles before diffing (--flatten)"
+        title="Inline files included with \input, \include, and \subfile before comparing (--flatten)"
       >
         <input
           type="checkbox"

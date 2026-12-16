@@ -82,8 +82,8 @@
         path: f.path,
         kind: f.kind,
         text: f.text,
-        // ProjectFile.bytes are treated as immutable (replaced on upload, cloned only at worker dispatch),
-        // avoiding megabytes of redundant buffer copies on every keystroke or option change.
+        // ProjectFile.bytes is treated as immutable (replaced on upload and cloned only when sent
+        // to a worker) to avoid copying large buffers on every keystroke or option change.
         bytes: f.bytes,
       })),
     };
@@ -715,7 +715,7 @@
       isCompiling = false;
       inFlightCompileKey = null;
 
-      // Discard stale completion if source/options moved while BusyTeX was compiling
+      // Discard stale results if the source or options changed while BusyTeX was compiling.
       if (targetRevision !== sourceRevision) {
         return;
       }

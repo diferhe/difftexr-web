@@ -182,10 +182,10 @@ export function collectReachableTexSources(
 }
 
 /**
- * Determine explicit `{ bibtex, biber }` booleans from comment-stripped `texSource`
- * (plus any reachable `\input`/`\include`/`\subfile` text files from `additionalFiles`
- * for unflattened multi-file builds) and an optional explicit `bibBackend` override,
- * avoiding BusyTeX's raw substring scan over unrelated project files and comments.
+ * Choose explicit `{ bibtex, biber }` flags from `texSource`, any reachable `\input`,
+ * `\include`, or `\subfile` files in `additionalFiles`, and an optional `bibBackend`
+ * override. Comments are stripped first so that BusyTeX does not scan commented-out
+ * commands or unrelated project files.
  */
 export function detectBibBackend(
   texSource: string,
@@ -235,8 +235,8 @@ export function detectBibBackend(
 }
 
 /**
- * Resolve the absolute URL to `<BASE_URL>/core/busytex` without a trailing slash,
- * so Web Workers and relative subpaths (`base: './'`) resolve assets reliably.
+ * Resolve the absolute URL for `<BASE_URL>/core/busytex` without a trailing slash,
+ * so that Web Workers find assets under relative base paths (`base: './'`).
  */
 function resolveBusyTexBaseUrl(): string {
   const base = import.meta.env.BASE_URL || './';
@@ -677,7 +677,7 @@ function normalizeAdditionalFiles(
     if (!cleanPath || cleanPath.startsWith('/') || cleanPath === normalizedMain) continue;
     deduped.set(cleanPath, {
       path: cleanPath,
-      // Clone binary arrays so posting to the BusyTeX worker never neuters caller buffers.
+      // Clone binary arrays so that posting to the BusyTeX worker never detaches the caller's buffers.
       content: file.content instanceof Uint8Array ? new Uint8Array(file.content) : file.content,
     });
   }

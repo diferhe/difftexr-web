@@ -227,7 +227,8 @@ citation and cross-reference automatically.
   {
     id: 'graphics-figures',
     name: 'Graphics & Figures',
-    description: 'Content-hashed image diffing: changed plot framed side-by-side, unchanged diagram untouched.',
+    description:
+      'Compares images by content: shows the changed plot side by side and leaves the unchanged diagram unframed.',
     defaultOptions: {
       graphicsMarkup: 'both',
     },
@@ -604,7 +605,8 @@ Full thesis & 4200 & 38.5 \\
   {
     id: 'latex-fragment',
     name: 'LaTeX Fragment',
-    description: 'Bare fragment without \\begin{document}; auto-wrapped for PDF preview.',
+    description:
+      'A fragment without \\begin{document}, wrapped automatically for the PDF preview.',
     oldProject: singleFileProject(
       'fragment.tex',
       String.raw`\section*{Experimental Notes}

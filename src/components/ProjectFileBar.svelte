@@ -78,7 +78,7 @@
             <span
               class="main-badge mono"
               data-testid={`${testId}-main-badge`}
-              title="Main entrypoint .tex file"
+              title="Main .tex file"
             >
               main
             </span>

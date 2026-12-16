@@ -45,7 +45,7 @@ function encodeProjectForWorker(project: ProjectTree): {
     if (file.kind === 'text') {
       bytes = utf8Encoder.encode(file.text ?? '');
     } else {
-      // Clone binary bytes only when actually dispatching so UI ProjectTree buffers are never neutered.
+      // Clone binary buffers only when sending them to the worker so that the UI's ProjectTree buffers are not detached.
       bytes = file.bytes ? new Uint8Array(file.bytes) : new Uint8Array();
     }
     transferables.push(bytes.buffer);
@@ -168,7 +168,7 @@ export class DiffClient {
     }
 
     const id = this.nextId++;
-    // Execution-start deadline: timer starts when this job actually begins running.
+    // Start the timeout when this job begins running rather than when it is queued.
     const timer = setTimeout(() => {
       if (this.activeDiff?.id !== id) return;
       const err = new Error(`difftexr worker timed out after ${job.timeoutMs} ms`);

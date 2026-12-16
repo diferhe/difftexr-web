@@ -129,7 +129,7 @@
       if (p < minNear) minNear = p;
       if (p > maxNear) maxNear = p;
     }
-    // Keep a 1-page hysteresis margin around nearPages to avoid scroll-edge thrashing
+    // Keep one extra page on each side of nearPages to avoid repeated re-renders at scroll edges.
     const keepMin = minNear - 1;
     const keepMax = maxNear + 1;
     for (let p = 1; p <= pageCount; p++) {
@@ -641,7 +641,7 @@
             </div>
             <h3>
               {#if busyTexStage === 'loading' || busyTexStage === 'idle'}
-                Initializing WebAssembly TeX Live Engine
+                Starting TeX Live in WebAssembly
               {:else}
                 Typesetting Marked-Up Diff…
               {/if}
@@ -650,8 +650,8 @@
               {busyTexDetail || 'Preparing BusyTeX worker and TeX Live packages…'}
             </p>
             <p class="status-hint">
-              <code>difftexr</code> already computed the LaTeX diff in WebAssembly — inspect the
-              <strong>Diff Source</strong> tab anytime while BusyTeX finishes loading.
+              <code>difftexr</code> has already computed the LaTeX diff in WebAssembly. You can
+              inspect the <strong>Diff Source</strong> tab while BusyTeX finishes loading.
             </p>
           </div>
         {/if}

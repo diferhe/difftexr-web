@@ -471,7 +471,7 @@
       editorLoadedPath = '';
       localBinaryError = null;
     } else {
-      // Prune deleted or converted-to-binary files so recreated paths start with clean history
+      // Remove cached states for deleted or binary files so that recreated paths start with a clean history.
       const validTextPaths = new Set(
         files.filter((f) => f.kind === 'text').map((f) => f.path),
       );
@@ -528,7 +528,7 @@
     }
   });
 
-  // Manage object URL for raster image asset previews with strict revocation cleanup
+  // Create an object URL to preview raster images and revoke it on cleanup.
   $effect(() => {
     const file = activeFile;
     if (!file || file.kind !== 'binary' || !file.bytes || !isRasterImagePath(file.path)) {
@@ -919,7 +919,7 @@
         type="button"
         class="ctrl-btn compact"
         data-testid={`${testId}-folder-btn`}
-        title="Select a project folder containing .tex, .bib, and figure subdirectories"
+        title="Select a project folder with .tex, .bib, and figure files"
         onclick={() => folderInputEl?.click()}
       >
         Folder

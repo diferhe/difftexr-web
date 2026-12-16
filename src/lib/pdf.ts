@@ -117,9 +117,9 @@ export function renderPdfPage(
       canvas.style.width = `${viewport.width}px`;
       canvas.style.height = `${viewport.height}px`;
 
-      // Guard before calling page.render() because pdfjs-dist v5 registers `canvas`
-      // in InternalRenderTask.#canvasInUse before calling getContext('2d'), which
-      // would otherwise poison the canvas for subsequent retries if getContext returns null.
+      // Check getContext('2d') before calling page.render(). pdfjs-dist v5 registers `canvas`
+      // in InternalRenderTask.#canvasInUse before requesting a context, so a null context would
+      // leave the canvas stuck as busy on later retries.
       if (!canvas.getContext('2d', { alpha: false })) {
         throw new Error('Unable to acquire 2D canvas context for PDF rendering');
       }
