@@ -33,6 +33,8 @@ import {
   inverseSync,
   normalizeSyncTexInputPath,
   parseSyncTex,
+  syncTexRectToViewportRect,
+  viewportPointToSyncTexPoint,
 } from '../src/lib/synctex.ts';
 import { DEMO_PRESETS } from '../src/lib/examples.ts';
 
@@ -1089,12 +1091,13 @@ test('SyncTeX: decodeSyncTexPayload, path normalization, = coords, forward & inv
     '{1',
     `[1,1:${pt(72)},${pt(700)}:${pt(468)},${pt(640)},0`, // outer page vbox should be bypassed when finer hbox exists
     `(1,12,4:${pt(72)},${pt(120)}:${pt(180)},${pt(10)},${pt(2)}`,
-    `x1,12:=${pt(140)}`, // horizontal coordinate '=' reuses 72pt
-    `k1,12:=${pt(140)}:${pt(20)}`, // kern ending at '='
+    `x1,12:${pt(140)},=`, // vertical '=' reuses 120pt
+    `k1,12:${pt(160)},=:${pt(20)}`, // vertical '=' reuses 120pt
+    `x1,12:=,${pt(120)}`, // horizontal '=' reuses 160pt
     ')',
     `]`,
     `(2,5:${pt(72)},${pt(180)}:${pt(200)},${pt(11)},${pt(3)}`,
-    `g2,5:${pt(280)},=`, // vertical coordinate '=' reuses 180pt
+    `g2,5:${pt(280)},=`, // vertical '=' reuses 180pt
     ')',
     `h3,10:${pt(72)},${pt(150)}:${pt(300)},${pt(10)},0`, // TeX Live class record should be ignored
     '}1',
@@ -1108,15 +1111,23 @@ test('SyncTeX: decodeSyncTexPayload, path normalization, = coords, forward & inv
     'Count:10',
   ].join('\n');
 
-  // 1. Decompression handles plain text, gzipped .synctex.gz, and invalid buffers safely
+  // 1. Decompression handles plain text, gzipped .synctex.gz, strict SyncTeX Version:1, and byte budget
   const gzBytes = gzipSync(encoder.encode(sample));
   assert.equal(decodeSyncTexPayload(gzBytes), sample);
   assert.equal(decodeSyncTexPayload(encoder.encode(sample)), sample);
   assert.equal(decodeSyncTexPayload(new Uint8Array([1, 2, 3])), null);
+  assert.equal(decodeSyncTexPayload(encoder.encode(sample.replace('SyncTeX Version:1', 'SyncTeX Version:2'))), null);
+  assert.equal(decodeSyncTexPayload(gzBytes, 32), null);
+  assert.equal(parseSyncTex(sample.replace('SyncTeX Version:1', 'SyncTeX Version:2'), 'paper'), null);
+  assert.equal(parseSyncTex(sample, 'paper', 2), null);
 
-  // 2. Path normalization
+  // 2. Path normalization rejects traversal above project root while keeping valid siblings
   assert.equal(normalizeSyncTexInputPath('/home/web_user/project_dir/paper/./diff.tex'), 'paper/diff.tex');
   assert.equal(normalizeSyncTexInputPath('/work/sections/../main.tex'), 'main.tex');
+  assert.equal(normalizeSyncTexInputPath('/home/web_user/project_dir/paper/../sections/intro.tex'), 'sections/intro.tex');
+  assert.equal(normalizeSyncTexInputPath('/home/web_user/project_dir/paper/../../shared/chapter.tex'), null);
+  assert.equal(normalizeSyncTexInputPath('../shared/chapter.tex', 'paper'), 'shared/chapter.tex');
+  assert.equal(normalizeSyncTexInputPath('../../shared/chapter.tex', 'paper'), null);
   assert.equal(normalizeSyncTexInputPath('/texlive/texmf-dist/tex/latex/base/article.cls'), null);
 
   // 3. Parse index & forwardSync
@@ -1146,8 +1157,8 @@ test('SyncTeX: decodeSyncTexPayload, path normalization, = coords, forward & inv
   assert.equal(fwdMerge.rects.length, 1);
   assert.ok(fwdMerge.rects[0].width >= 200);
 
-  // 4. InverseSync: inside hbox (not outer page vbox), margin click fallback, system file ignored
-  const invExact = inverseSync(idx, 1, 282, 178);
+  // 4. InverseSync: inside word/glue span (not outer page vbox), margin click fallback, system file ignored
+  const invExact = inverseSync(idx, 1, 200, 178);
   assert.ok(invExact !== null);
   assert.equal(invExact.file, 'paper/sections/intro.tex');
   assert.equal(invExact.line, 5);
@@ -1161,4 +1172,177 @@ test('SyncTeX: decodeSyncTexPayload, path normalization, = coords, forward & inv
   // Click strictly on TeX Live package record (y=146 where no user node hits) ignores system file
   const invSys = inverseSync(idx, 1, 150, 146);
   assert.ok(invSys === null || invSys.file !== 'article.cls');
+});
+
+test('SyncTeX: interleaved Input records between pages, XeLaTeX magnification offsets, and Post scriptum', () => {
+  const SP = 65781.76;
+  const pt = (v) => Math.round(v * SP);
+
+  const sample = [
+    'SyncTeX Version:1',
+    'Input:1:/home/web_user/project_dir/paper/main.tex',
+    'Output:xdv',
+    'Magnification:1000',
+    'Unit:1',
+    `X Offset:${pt(72)}`,
+    `Y Offset:${pt(72)}`,
+    'Content:',
+    '!1',
+    '{1',
+    `(1,3:${pt(60)},${pt(60)}:${pt(200)},${pt(10)},${pt(2)}`,
+    `x1,3:${pt(120)},=`,
+    ')',
+    '}1',
+    // Input declared between page 1 and page 2 (as emitted for unflattened \input after \newpage)
+    'Input:2:/home/web_user/project_dir/paper/../sections/intro.tex',
+    '{2',
+    `(2,4:${pt(60)},${pt(80)}:${pt(180)},${pt(10)},${pt(2)}`,
+    `x2,4:${pt(150)},=`,
+    ')',
+    '}2',
+    'Postamble:',
+    'Count:5',
+    'Post scriptum:',
+    // \mag=1200 applies only to body distances, NOT again to the 72pt true-inch offset
+    'Magnification:1200',
+  ].join('\n');
+
+  const idx = parseSyncTex(sample, 'paper');
+  assert.ok(idx !== null);
+  assert.equal(idx.files.has('sections/intro.tex'), true);
+
+  // Page 2 node: left = 60 * 1.2 + 72 = 144pt, x = 150 * 1.2 + 72 = 252pt, baseline = 80 * 1.2 + 72 = 168pt
+  const fwdIntro = forwardSync(idx, 'sections/intro.tex', 4);
+  assert.ok(fwdIntro !== null);
+  assert.equal(fwdIntro.page, 2);
+  assert.ok(Math.abs(fwdIntro.rects[0].left - 144) < 4, `left=${fwdIntro.rects[0].left}`);
+  assert.ok(Math.abs(fwdIntro.rects[0].width - (252 - 144)) < 10, `width=${fwdIntro.rects[0].width}`);
+
+  const invIntro = inverseSync(idx, 2, 200, 162);
+  assert.ok(invIntro !== null);
+  assert.equal(invIntro.file, 'sections/intro.tex');
+  assert.equal(invIntro.line, 4);
+});
+
+test('SyncTeX: real pdflatex paragraph spans avoid closing \\end{document} line and fill line highlights', () => {
+  const sample = [
+    'SyncTeX Version:1',
+    'Input:1:/home/web_user/project_dir/doc.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!1',
+    '{1',
+    '[1,4:4736286,46220574:26673152,41484288,0',
+    '(1,4:8799518,8865054:22609920,455111,127431',
+    'h1,2:8799518,8865054:983040,0,0',
+    'x1,2:11162458,8865054',
+    'g1,2:11380911,8865054',
+    'x1,2:12400362,8865054',
+    'g1,2:12618815,8865054',
+    'x1,2:21717411,8865054',
+    'g1,3:21935864,8865054',
+    'x1,3:22955315,8865054',
+    'g1,3:23173768,8865054',
+    'x1,3:27586532,8865054',
+    'k1,4:31409438,8865054:3822906',
+    'g1,4:31409438,8865054',
+    ')',
+    ']',
+    '}1',
+    'Postamble:',
+  ].join('\n');
+
+  const idx = parseSyncTex(sample, '');
+  assert.ok(idx !== null);
+
+  // Midpoint inside "paragraph" word on line 2 (around x=250pt, y=132pt): must resolve to line 2, not line 4
+  const clickWordLine2 = inverseSync(idx, 1, 250, 132);
+  assert.ok(clickWordLine2 !== null);
+  assert.equal(clickWordLine2.line, 2);
+
+  // Midpoint inside line 3 words (around x=380pt, y=132pt): must resolve to line 3, not line 4
+  const clickWordLine3 = inverseSync(idx, 1, 380, 132);
+  assert.ok(clickWordLine3 !== null);
+  assert.equal(clickWordLine3.line, 3);
+
+  // Blank trailing right margin in \parfillskip (around x=445pt, y=132pt): must resolve to line 3 text margin, not line 4
+  const clickTrailingMargin = inverseSync(idx, 1, 445, 132);
+  assert.ok(clickTrailingMargin !== null);
+  assert.equal(clickTrailingMargin.line, 3);
+
+  // Forward sync on line 3 produces contiguous span without splitting words into tiny isolated stubs
+  const fwdLine3 = forwardSync(idx, 'doc.tex', 3);
+  assert.ok(fwdLine3 !== null);
+  assert.equal(fwdLine3.rects.length, 1);
+  assert.ok(fwdLine3.rects[0].width > 80, `expected full line 3 span, got width=${fwdLine3.rects[0].width}`);
+});
+
+test('SyncTeX: viewport coordinate transforms across all rotations and nonzero CropBox origins', () => {
+  function makeTestViewport(viewBox, scale, rotation) {
+    const cx = (viewBox[2] + viewBox[0]) / 2;
+    const cy = (viewBox[3] + viewBox[1]) / 2;
+    let a = 1;
+    let b = 0;
+    let c = 0;
+    let d = -1;
+    if (rotation === 90) {
+      a = 0;
+      b = 1;
+      c = 1;
+      d = 0;
+    } else if (rotation === 180) {
+      a = -1;
+      b = 0;
+      c = 0;
+      d = 1;
+    } else if (rotation === 270) {
+      a = 0;
+      b = -1;
+      c = -1;
+      d = 0;
+    }
+    const ox = (a === 0 ? Math.abs(cy - viewBox[1]) : Math.abs(cx - viewBox[0])) * scale;
+    const oy = (a === 0 ? Math.abs(cx - viewBox[0]) : Math.abs(cy - viewBox[1])) * scale;
+    const m = [
+      a * scale,
+      b * scale,
+      c * scale,
+      d * scale,
+      ox - a * scale * cx - c * scale * cy,
+      oy - b * scale * cx - d * scale * cy,
+    ];
+    const apply = (x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+    const det = m[0] * m[3] - m[1] * m[2];
+    return {
+      viewBox,
+      convertToViewportRectangle([x1, y1, x2, y2]) {
+        const [vx1, vy1] = apply(x1, y1);
+        const [vx2, vy2] = apply(x2, y2);
+        return [vx1, vy1, vx2, vy2];
+      },
+      convertToPdfPoint(vx, vy) {
+        const dx = vx - m[4];
+        const dy = vy - m[5];
+        return [(dx * m[3] - dy * m[2]) / det, (dy * m[0] - dx * m[1]) / det];
+      },
+    };
+  }
+
+  const orig = { left: 160, top: 145, width: 92, height: 14 };
+  for (const rotation of [0, 90, 180, 270]) {
+    const vp = makeTestViewport([50, 60, 612, 792], 1.5, rotation);
+    const vRect = syncTexRectToViewportRect(orig, vp);
+    assert.ok(vRect.width > 0 && vRect.height > 0);
+    const center = viewportPointToSyncTexPoint(
+      vRect.left + vRect.width / 2,
+      vRect.top + vRect.height / 2,
+      vp,
+    );
+    assert.ok(Math.abs(center.xPt - (orig.left + orig.width / 2)) < 0.001);
+    assert.ok(Math.abs(center.yPt - (orig.top + orig.height / 2)) < 0.001);
+  }
 });

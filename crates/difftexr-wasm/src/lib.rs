@@ -830,26 +830,28 @@ pub fn rewrite_log_inner(raw_log: &str, line_map_text: &str) -> String {
     }
 }
 
-fn collapse_work_path(rel_under_work: &str) -> String {
+fn collapse_work_path(rel_under_work: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for seg in rel_under_work.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop()?;
             }
             other => parts.push(other),
         }
     }
     if parts.is_empty() {
-        "/work".to_owned()
+        Some("/work".to_owned())
     } else {
-        format!("/work/{}", parts.join("/"))
+        Some(format!("/work/{}", parts.join("/")))
     }
 }
 
 /// Normalizes a SyncTeX `Input:<tag>:<path>` path from BusyTeX (`/home/web_user/project_dir/...`,
 /// relative `./...`, or `../...`) onto `/work/...` so it matches `LineMap` entries.
+/// Paths that traverse above `/work` are left outside `/work` so they never collide with
+/// project files of the same relative name.
 fn normalize_synctex_input_path(raw_path: &str, base_dir: &Path) -> String {
     const BUSYTEX_ROOT: &str = "/home/web_user/project_dir";
     let posix = raw_path.replace('\\', "/");
@@ -858,13 +860,13 @@ fn normalize_synctex_input_path(raw_path: &str, base_dir: &Path) -> String {
         return "/work".to_owned();
     }
     if let Some(rest) = posix.strip_prefix("/home/web_user/project_dir/") {
-        return collapse_work_path(rest);
+        return collapse_work_path(rest).unwrap_or_else(|| raw_path.to_owned());
     }
     if posix == "/work" {
         return "/work".to_owned();
     }
     if let Some(rest) = posix.strip_prefix("/work/") {
-        return collapse_work_path(rest);
+        return collapse_work_path(rest).unwrap_or_else(|| raw_path.to_owned());
     }
     if posix.starts_with('/') {
         return posix;
@@ -879,7 +881,7 @@ fn normalize_synctex_input_path(raw_path: &str, base_dir: &Path) -> String {
     } else {
         format!("{rel_base}/{posix}")
     };
-    collapse_work_path(&combined)
+    collapse_work_path(&combined).unwrap_or_else(|| raw_path.to_owned())
 }
 
 /// Rewrites a plain SyncTeX Version 1 document using `line_map_text` so records from the
@@ -2240,6 +2242,38 @@ mod tests {
         assert!(
             rewritten_unflat.contains("(3,3:") && rewritten_unflat.contains("x2,1:"),
             "{rewritten_unflat}"
+        );
+
+        // 5. Rejects traversal above /work while allowing valid sibling paths inside /work
+        let escape_synctex = format!(
+            "SyncTeX Version:1\n\
+             Input:1:/home/web_user/project_dir/paper/diff.tex\n\
+             Input:2:/home/web_user/project_dir/paper/../sections/intro.tex\n\
+             Input:3:/home/web_user/project_dir/paper/../../shared/chapter.tex\n\
+             Output:pdf\n\
+             Content:\n\
+             !1\n\
+             {{1\n\
+             (1,{main_doc_line}:4718592,9437184:100,100,0\n\
+             x2,1:5000000,9437184\n\
+             x3,1:5000000,9000000\n\
+             )\n\
+             }}1\n"
+        );
+        let rewritten_escape =
+            rewrite_synctex_inner(&escape_synctex, &unflat_res.line_map_text).unwrap();
+        assert!(
+            rewritten_escape.contains("Input:2:/work/sections/intro.tex"),
+            "{rewritten_escape}"
+        );
+        assert!(
+            !rewritten_escape.contains("Input:3:/work/shared/chapter.tex"),
+            "{rewritten_escape}"
+        );
+        assert!(
+            rewritten_escape
+                .contains("Input:3:/home/web_user/project_dir/paper/../../shared/chapter.tex"),
+            "{rewritten_escape}"
         );
     }
 

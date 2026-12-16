@@ -353,8 +353,10 @@
             if (
               !canSyncToPdf ||
               !onsyncToPdf ||
-              !(event.ctrlKey || event.metaKey) ||
+              !event.altKey ||
               !event.shiftKey ||
+              event.ctrlKey ||
+              event.metaKey ||
               event.key.toLowerCase() !== 'j'
             ) {
               return false;
@@ -932,7 +934,7 @@
           type="button"
           class="ctrl-btn compact"
           data-testid={`${testId}-sync-pdf-btn`}
-          title="Jump to this line in the PDF (Ctrl/Cmd+Click or Ctrl/Cmd+Shift+J)"
+          title="Jump to this line in the PDF (Ctrl/Cmd+Click or Alt+Shift+J)"
           onclick={syncCurrentCursor}
         >
           Sync → PDF

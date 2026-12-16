@@ -4,13 +4,14 @@ import {
   getDocument,
   type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
+  type PageViewport,
   type RenderTask,
 } from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-export type { PDFDocumentProxy };
+export type { PDFDocumentProxy, PageViewport };
 
 const MAX_CANVAS_PIXELS = 4_000_000;
 
@@ -23,6 +24,7 @@ export interface RenderedPageResult {
   width: number;
   height: number;
   cancelled: boolean;
+  baseViewport: PageViewport | null;
 }
 
 export interface PdfRenderHandle {
@@ -56,19 +58,29 @@ export function loadPdfDocument(data: Uint8Array): PdfLoadHandle {
 }
 
 /**
+ * Return the unscaled (scale = 1) PDF.js viewport for a page, capturing rotation and crop box.
+ */
+export async function getPdfPageViewport(
+  doc: PDFDocumentProxy,
+  pageNum = 1,
+): Promise<PageViewport> {
+  const page = await doc.getPage(pageNum);
+  try {
+    return page.getViewport({ scale: 1 });
+  } finally {
+    page.cleanup();
+  }
+}
+
+/**
  * Measure the unscaled (scale = 1) CSS dimensions of a PDF page (default page 1).
  */
 export async function getPdfPageBaseSize(
   doc: PDFDocumentProxy,
   pageNum = 1,
 ): Promise<{ width: number; height: number }> {
-  const page = await doc.getPage(pageNum);
-  try {
-    const viewport = page.getViewport({ scale: 1 });
-    return { width: viewport.width, height: viewport.height };
-  } finally {
-    page.cleanup();
-  }
+  const viewport = await getPdfPageViewport(doc, pageNum);
+  return { width: viewport.width, height: viewport.height };
 }
 
 /**
@@ -100,9 +112,10 @@ export function renderPdfPage(
     const page = await doc.getPage(pageNum);
     try {
       if (cancelled) {
-        return { width: 0, height: 0, cancelled: true };
+        return { width: 0, height: 0, cancelled: true, baseViewport: null };
       }
 
+      const baseViewport = page.getViewport({ scale: 1 });
       const rawDpr = Math.min(window.devicePixelRatio || 1, 3);
       const viewport = page.getViewport({ scale });
       const cssArea = Math.max(1, viewport.width * viewport.height);
@@ -138,10 +151,11 @@ export function renderPdfPage(
         width: viewport.width,
         height: viewport.height,
         cancelled: false,
+        baseViewport,
       };
     } catch (err) {
       if (cancelled || err instanceof RenderingCancelledException) {
-        return { width: 0, height: 0, cancelled: true };
+        return { width: 0, height: 0, cancelled: true, baseViewport: null };
       }
       if (activeTask) {
         try {

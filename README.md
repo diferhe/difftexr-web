@@ -127,8 +127,9 @@ code:
   rewrites the SyncTeX data back to the `New .tex` files (including
   `--flatten` projects and wrapped fragments). From `New .tex` or `Diff
   Source`, click **Sync → PDF**, press `Ctrl/Cmd+Click`, or press
-  `Ctrl/Cmd+Shift+J` to jump to the matching spot in the PDF. From the PDF,
-  double-click or `Ctrl/Cmd+Click` to jump back to the source line.
+  `Alt+Shift+J` to jump to the matching spot in the PDF. From the PDF,
+  double-click, press `Ctrl/Cmd+Click`, or use **Sync → Source** (`Enter` or
+  `Space` on a focused page) to jump back to the source line.
 
 Enforced project and archive limits:
 

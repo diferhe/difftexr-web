@@ -135,8 +135,10 @@
               !canSyncToPdf ||
               !onsyncToPdf ||
               !displayedSource ||
-              !(event.ctrlKey || event.metaKey) ||
+              !event.altKey ||
               !event.shiftKey ||
+              event.ctrlKey ||
+              event.metaKey ||
               event.key.toLowerCase() !== 'j'
             ) {
               return false;
@@ -275,7 +277,7 @@
         type="button"
         class="ctrl-btn compact"
         disabled={!displayedSource || !canSyncToPdf || !onsyncToPdf}
-        title="Jump from the current diff line to the PDF (Ctrl/Cmd+Click or Ctrl/Cmd+Shift+J)"
+        title="Jump from the current diff line to the PDF (Ctrl/Cmd+Click or Alt+Shift+J)"
         onclick={() => syncDiffLine()}
         data-testid="diff-source-sync-pdf-btn"
       >

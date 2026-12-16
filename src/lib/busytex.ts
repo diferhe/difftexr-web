@@ -1,4 +1,3 @@
-import { gunzipSync } from 'fflate';
 import {
   BusyTexRunner,
   PdfLatex,
@@ -8,6 +7,7 @@ import {
 } from 'texlyre-busytex';
 import { PROJECT_LIMITS } from './archive.ts';
 import { filterAdditionalBibFiles } from './bib-merge.ts';
+export { decodeSyncTexPayload } from './synctex.ts';
 import type { BibBackend, BusyTexStage, CompileResult, Diagnostic, EngineKind } from './types';
 
 export interface CompileTexOptions {
@@ -15,8 +15,7 @@ export interface CompileTexOptions {
   mainTexPath?: string;
   additionalFiles?: Array<{ path: string; content: string | Uint8Array }>;
   lineMapText?: string;
-  rewriteLog?: (raw: string, map: string) => Promise<string>;
-  rewriteSyncTex?: (rawSyncTex: string, map: string) => Promise<string>;
+  rewriteLog?: (raw: string, map: string, signal?: AbortSignal) => Promise<string>;
   bibBackend?: BibBackend;
   timeoutMs?: number;
 }
@@ -39,8 +38,6 @@ interface ParenFrame {
 
 const SUPPORTED_ENGINES: EngineKind[] = ['pdflatex', 'xelatex'];
 const DEFAULT_COMPILE_TIMEOUT_MS = 90_000;
-const MAX_SYNCTEX_BYTES = 25 * 1024 * 1024;
-const utf8SyncTexDecoder = new TextDecoder('utf-8', { fatal: false });
 const BUSYTEX_PROJECT_ROOT = '/home/web_user/project_dir/';
 const FOOTER_REGEX = /^% difftexr log 1 [0-9a-fA-F]+\s*$/;
 const INLINE_FOOTER_REGEX = /% difftexr log 1 [0-9a-fA-F]+\s*$/;
@@ -700,42 +697,13 @@ export function formatBiberBasenameCollisionError(
   return `Cannot compile with Biber: BusyTeX's Biber worker stages .bib inputs by basename, so active databases sharing a filename would overwrite each other (${collisions.join('; ')}). Rename one of the .bib files or switch the Bib backend.`;
 }
 
-/**
- * Decompress (if gzipped) and decode a `.synctex.gz` / `.synctex` byte buffer emitted by
- * BusyTeX, returning `null` if missing, oversized, malformed, or not a SyncTeX Version 1 payload.
- */
-export function decodeSyncTexPayload(raw: Uint8Array | undefined | null): string | null {
-  if (!raw || raw.byteLength === 0 || raw.byteLength > MAX_SYNCTEX_BYTES) {
-    return null;
-  }
-
-  let plainBytes = raw;
-  const isGzip = raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b;
-  if (isGzip) {
-    if (raw.byteLength < 18) return null;
-    try {
-      plainBytes = gunzipSync(raw);
-    } catch {
-      return null;
-    }
-    if (plainBytes.byteLength === 0 || plainBytes.byteLength > MAX_SYNCTEX_BYTES) {
-      return null;
-    }
-  }
-
-  const decoded = utf8SyncTexDecoder.decode(plainBytes);
-  if (!decoded.startsWith('SyncTeX Version:')) {
-    return null;
-  }
-  return decoded;
-}
-
 function makeAbortResult(message: string, compileMs = 0): CompileResult {
   return {
     success: false,
     pdf: null,
     log: '',
     rewrittenLog: '',
+    rawSyncTexBytes: null,
     rawSyncTex: null,
     synctex: null,
     diagnostics: [],
@@ -914,9 +882,13 @@ export class TexCompiler {
     const start = performance.now();
     const timeoutMs = opts.timeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const rewriteAc = new AbortController();
 
     const abortPromise = new Promise<never>((_resolve, reject) => {
-      this.activeAbort = reject;
+      this.activeAbort = (err) => {
+        rewriteAc.abort(err);
+        reject(err);
+      };
     });
     abortPromise.catch(() => {});
 
@@ -963,6 +935,7 @@ export class TexCompiler {
             pdf: null,
             log: collisionError,
             rewrittenLog: collisionError,
+            rawSyncTexBytes: null,
             rawSyncTex: null,
             synctex: null,
             diagnostics: [
@@ -983,15 +956,15 @@ export class TexCompiler {
 
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => {
+          const timeoutErr = new CompileAbortedError(
+            `TeX compilation timed out after ${Math.round(timeoutMs / 1000)} s; worker reset`,
+            false,
+          );
+          rewriteAc.abort(timeoutErr);
           if (gen === this.runnerGeneration) {
             this.terminateRunner();
           }
-          reject(
-            new CompileAbortedError(
-              `TeX compilation timed out after ${Math.round(timeoutMs / 1000)} s; worker reset`,
-              false,
-            ),
-          );
+          reject(timeoutErr);
         }, timeoutMs);
       });
       timeoutPromise.catch(() => {});
@@ -1020,11 +993,15 @@ export class TexCompiler {
 
       let rewrittenLog = rawLog;
       if (opts.lineMapText && opts.rewriteLog && rawLog) {
-        try {
-          rewrittenLog = await opts.rewriteLog(rawLog, opts.lineMapText);
-        } catch {
-          rewrittenLog = rawLog;
-        }
+        const rewritePromise = opts.rewriteLog(rawLog, opts.lineMapText, rewriteAc.signal).catch(
+          (err) => {
+            if (rewriteAc.signal.aborted || gen !== this.runnerGeneration) {
+              throw err;
+            }
+            return rawLog;
+          },
+        );
+        rewrittenLog = await Promise.race([rewritePromise, timeoutPromise, abortPromise]);
       }
 
       if (gen !== this.runnerGeneration) {
@@ -1033,23 +1010,10 @@ export class TexCompiler {
 
       const pdfBytes = rawResult.pdf && rawResult.pdf.byteLength > 0 ? rawResult.pdf : null;
       const success = Boolean(rawResult.success && pdfBytes);
-
-      const rawSyncTex = success ? decodeSyncTexPayload(rawResult.synctex) : null;
-      let rewrittenSyncTex: string | null = null;
-      if (rawSyncTex) {
-        if (opts.lineMapText && opts.rewriteSyncTex) {
-          try {
-            rewrittenSyncTex = await opts.rewriteSyncTex(rawSyncTex, opts.lineMapText);
-          } catch {
-            rewrittenSyncTex = null;
-          }
-          if (gen !== this.runnerGeneration) {
-            return makeAbortResult('Compilation cancelled', performance.now() - start);
-          }
-        } else {
-          rewrittenSyncTex = rawSyncTex;
-        }
-      }
+      const rawSyncTexBytes =
+        success && rawResult.synctex && rawResult.synctex.byteLength > 0
+          ? new Uint8Array(rawResult.synctex)
+          : null;
 
       const knownFiles = new Set<string>([
         mainTexPath.replace(/\\/g, '/').replace(/^\.\//, ''),
@@ -1073,8 +1037,7 @@ export class TexCompiler {
         pdf: pdfBytes,
         log: rawLog,
         rewrittenLog,
-        rawSyncTex,
-        synctex: rewrittenSyncTex,
+        rawSyncTexBytes,
         diagnostics,
         compileMs,
         errorMessage: success
@@ -1100,6 +1063,7 @@ export class TexCompiler {
         pdf: null,
         log: msg,
         rewrittenLog: msg,
+        rawSyncTexBytes: null,
         diagnostics: [
           {
             severity: 'error',
@@ -1113,6 +1077,7 @@ export class TexCompiler {
         errorMessage: msg,
       };
     } finally {
+      rewriteAc.abort();
       if (timeoutHandle !== null) {
         clearTimeout(timeoutHandle);
         timeoutHandle = null;

@@ -1,4 +1,5 @@
 import type { WorkerProjectInput, WorkerRequest, WorkerResponse } from './diff-worker';
+import type { SyncTexIndex } from './synctex';
 import type { DiffOptions, DiffResult, ProjectTree } from './types';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -20,9 +21,11 @@ interface ActiveDiffJob {
 
 interface QueuedUtilJob {
   request: WorkerPayload;
+  transferables: Transferable[];
   timeoutMs: number;
   resolve: (value: WorkerResponse) => void;
   reject: (reason: Error) => void;
+  cleanup?: () => void;
 }
 
 interface ActiveUtilJob {
@@ -238,12 +241,54 @@ export class DiffClient {
     }
   }
 
-  private sendUtil(request: WorkerPayload, timeoutMs = UTIL_WATCHDOG_MS): Promise<WorkerResponse> {
+  private sendUtil(
+    request: WorkerPayload,
+    timeoutMs = UTIL_WATCHDOG_MS,
+    transferables: Transferable[] = [],
+    signal?: AbortSignal,
+  ): Promise<WorkerResponse> {
     if (this.disposed) {
       return Promise.reject(new Error('DiffClient has been disposed'));
     }
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
     return new Promise<WorkerResponse>((resolve, reject) => {
-      this.utilQueue.push({ request, timeoutMs, resolve, reject });
+      const job: QueuedUtilJob = {
+        request,
+        transferables,
+        timeoutMs,
+        resolve: (value) => {
+          job.cleanup?.();
+          resolve(value);
+        },
+        reject: (err) => {
+          job.cleanup?.();
+          reject(err);
+        },
+      };
+
+      if (signal) {
+        const onAbort = () => {
+          const abortErr = new DOMException('Aborted', 'AbortError');
+          const queuedIdx = this.utilQueue.indexOf(job);
+          if (queuedIdx !== -1) {
+            this.utilQueue.splice(queuedIdx, 1);
+            job.reject(abortErr);
+            return;
+          }
+          if (this.activeUtil?.job === job) {
+            this.resetUtilWorker(abortErr, false);
+            this.pumpUtilQueue();
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        job.cleanup = () => {
+          signal.removeEventListener('abort', onAbort);
+        };
+      }
+
+      this.utilQueue.push(job);
       this.pumpUtilQueue();
     });
   }
@@ -271,7 +316,11 @@ export class DiffClient {
     }, job.timeoutMs);
 
     this.activeUtil = { id, job, timer };
-    worker.postMessage({ ...job.request, id } as WorkerRequest);
+    if (job.transferables.length > 0) {
+      worker.postMessage({ ...job.request, id } as WorkerRequest, job.transferables);
+    } else {
+      worker.postMessage({ ...job.request, id } as WorkerRequest);
+    }
   }
 
   diff(
@@ -344,15 +393,20 @@ export class DiffClient {
     });
   }
 
-  async rewriteLog(rawLog: string, lineMapText: string): Promise<string> {
+  async rewriteLog(rawLog: string, lineMapText: string, signal?: AbortSignal): Promise<string> {
     if (!rawLog || !lineMapText) {
       return rawLog;
     }
-    const response = await this.sendUtil({
-      type: 'rewriteLog',
-      rawLog,
-      lineMapText,
-    });
+    const response = await this.sendUtil(
+      {
+        type: 'rewriteLog',
+        rawLog,
+        lineMapText,
+      },
+      UTIL_WATCHDOG_MS,
+      [],
+      signal,
+    );
 
     if (!response.ok || response.type !== 'rewriteLog') {
       return rawLog;
@@ -361,21 +415,62 @@ export class DiffClient {
     return response.rewritten;
   }
 
-  async rewriteSyncTex(rawSyncTex: string, lineMapText: string): Promise<string> {
+  async rewriteSyncTex(
+    rawSyncTex: string,
+    lineMapText: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
     if (!rawSyncTex || !lineMapText) {
       return rawSyncTex;
     }
-    const response = await this.sendUtil({
-      type: 'rewriteSyncTex',
-      rawSyncTex,
-      lineMapText,
-    });
+    const response = await this.sendUtil(
+      {
+        type: 'rewriteSyncTex',
+        rawSyncTex,
+        lineMapText,
+      },
+      UTIL_WATCHDOG_MS,
+      [],
+      signal,
+    );
 
     if (!response.ok || response.type !== 'rewriteSyncTex') {
       throw new Error(!response.ok ? response.error : 'Unexpected response from difftexr worker');
     }
 
     return response.rewritten;
+  }
+
+  async processSyncTex(
+    rawSyncTexBytes: Uint8Array,
+    lineMapText: string,
+    mainDir: string,
+    signal?: AbortSignal,
+  ): Promise<{ sourceIndex: SyncTexIndex | null; diffIndex: SyncTexIndex | null }> {
+    if (!rawSyncTexBytes || rawSyncTexBytes.byteLength === 0) {
+      return { sourceIndex: null, diffIndex: null };
+    }
+    const transferBytes = new Uint8Array(rawSyncTexBytes);
+    const response = await this.sendUtil(
+      {
+        type: 'processSyncTex',
+        rawSyncTexBytes: transferBytes,
+        lineMapText,
+        mainDir,
+      },
+      UTIL_WATCHDOG_MS,
+      [transferBytes.buffer],
+      signal,
+    );
+
+    if (!response.ok || response.type !== 'processSyncTex') {
+      throw new Error(!response.ok ? response.error : 'Unexpected response from difftexr worker');
+    }
+
+    return {
+      sourceIndex: response.sourceIndex,
+      diffIndex: response.diffIndex,
+    };
   }
 
   async version(): Promise<string> {

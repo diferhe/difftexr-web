@@ -1,17 +1,20 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
-    getPdfPageBaseSize,
+    getPdfPageViewport,
     loadPdfDocument,
     renderPdfPage,
     type PDFDocumentProxy,
+    type PageViewport,
     type PdfLoadHandle,
     type PdfRenderHandle,
   } from '../lib/pdf';
+  import { syncTexRectToViewportRect, viewportPointToSyncTexPoint } from '../lib/synctex';
   import type { BusyTexStage, SyncTexRect } from '../lib/types';
 
   interface Props {
     pdfData: Uint8Array | null;
+    pdfId?: number;
     busyTexStage: BusyTexStage;
     busyTexDetail: string;
     isCompiling: boolean;
@@ -20,14 +23,15 @@
     visible?: boolean;
     hasSyncTex?: boolean;
     syncHighlight?: { page: number; rects: SyncTexRect[]; id: number } | null;
-    syncNotice?: string | null;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
+    onpdfLoaded?: (id: number) => void;
     oninverseSync?: (page: number, xPt: number, yPt: number) => void;
   }
 
   let {
     pdfData,
+    pdfId = 0,
     busyTexStage,
     busyTexDetail,
     isCompiling,
@@ -36,9 +40,9 @@
     visible = true,
     hasSyncTex = false,
     syncHighlight = null,
-    syncNotice = null,
     onopenDiagnostics,
     onretryCompile,
+    onpdfLoaded,
     oninverseSync,
   }: Props = $props();
 
@@ -55,6 +59,9 @@
   let basePageWidth = $state(612);
   let basePageHeight = $state(792);
   let pageBaseSizes = $state<Array<{ width: number; height: number }>>([]);
+  let pageBaseViewports = $state<Array<PageViewport | undefined>>([]);
+  let renderedPages = $state<Record<number, boolean>>({});
+  let loadedPdfId = $state(0);
   let containerWidth = $state(0);
   let zoomMode = $state<'fit' | 'manual'>('fit');
   let manualScale = $state(1.15);
@@ -69,12 +76,21 @@
   const nearPages = new Set<number>();
   const renderedScaleByPage = new Map<number, number>();
   const failedPages = new Set<number>();
+  const measuredViewportPages = new Set<number>();
   const inFlightRenders = new Map<number, { scale: number; handle: PdfRenderHandle }>();
 
   let failedBucketKey = '';
   let loadSeq = 0;
   let unmounted = false;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingSyncTarget: { pdfId: number; page: number; rects: ReadonlyArray<SyncTexRect> } | null =
+    null;
+  let activeSyncAnchor: {
+    pdfId: number;
+    page: number;
+    rects: ReadonlyArray<SyncTexRect>;
+    expiresAt: number;
+  } | null = null;
 
   let effectiveScale = $derived.by(() => {
     if (zoomMode === 'manual') {
@@ -104,6 +120,7 @@
       inFlightRenders.delete(pageNum);
     }
     renderedScaleByPage.delete(pageNum);
+    delete renderedPages[pageNum];
     const canvas = canvasEls[pageNum];
     if (canvas && (canvas.width > 0 || canvas.height > 0)) {
       canvas.width = 0;
@@ -210,7 +227,23 @@
           }
           if (!res.cancelled) {
             renderedScaleByPage.set(pageNum, targetScale);
-            if (res.width > 0 && res.height > 0 && targetScale > 0) {
+            renderedPages[pageNum] = true;
+            if (res.baseViewport && res.baseViewport.width > 0 && res.baseViewport.height > 0) {
+              measuredViewportPages.add(pageNum);
+              const prevVp = pageBaseViewports[pageNum - 1];
+              if (
+                !prevVp ||
+                Math.abs(prevVp.width - res.baseViewport.width) > 0.5 ||
+                Math.abs(prevVp.height - res.baseViewport.height) > 0.5 ||
+                prevVp.rotation !== res.baseViewport.rotation
+              ) {
+                pageBaseViewports[pageNum - 1] = res.baseViewport;
+                pageBaseSizes[pageNum - 1] = {
+                  width: res.baseViewport.width,
+                  height: res.baseViewport.height,
+                };
+              }
+            } else if (res.width > 0 && res.height > 0 && targetScale > 0) {
               const unscaledW = res.width / targetScale;
               const unscaledH = res.height / targetScale;
               const prev = pageBaseSizes[pageNum - 1];
@@ -221,6 +254,19 @@
               ) {
                 pageBaseSizes[pageNum - 1] = { width: unscaledW, height: unscaledH };
               }
+            }
+            if (
+              activeSyncAnchor &&
+              Date.now() < activeSyncAnchor.expiresAt &&
+              activeSyncAnchor.pdfId === loadedPdfId &&
+              pageNum <= activeSyncAnchor.page
+            ) {
+              const anchor = activeSyncAnchor;
+              void tick().then(() => {
+                if (!unmounted && loadedPdfId === anchor.pdfId) {
+                  scrollFrameRectIntoView(anchor.page, anchor.rects, 'auto');
+                }
+              });
             }
             if (failedPages.size === 0) {
               pdfRenderError = null;
@@ -304,6 +350,7 @@
   // Load new PDF bytes (or clear document when pdfData becomes null)
   $effect(() => {
     const bytes = pdfData;
+    const targetPdfId = pdfId;
     const myLoadSeq = ++loadSeq;
 
     untrack(() => {
@@ -312,16 +359,24 @@
         activeLoadHandle = null;
       }
 
+      loadedPdfId = 0;
+      activeSyncAnchor = null;
+      onpdfLoaded?.(0);
+
       if (!bytes || bytes.byteLength === 0) {
         disconnectPageObserver();
         cancelAllInFlightRenders();
         nearPages.clear();
         renderedScaleByPage.clear();
         failedPages.clear();
+        measuredViewportPages.clear();
         failedBucketKey = '';
         hasFailedPages = false;
         pageCount = 0;
         pageBaseSizes = [];
+        pageBaseViewports = [];
+        renderedPages = {};
+        pendingSyncTarget = null;
         pdfRenderError = null;
         docVersion = 0;
         const oldDoc = currentDoc;
@@ -345,7 +400,7 @@
             return;
           }
 
-          const firstSize = await getPdfPageBaseSize(loadedDoc, 1);
+          const firstViewport = await getPdfPageViewport(loadedDoc, 1);
           if (unmounted || myLoadSeq !== loadSeq) {
             return;
           }
@@ -355,6 +410,9 @@
           nearPages.clear();
           renderedScaleByPage.clear();
           failedPages.clear();
+          measuredViewportPages.clear();
+          measuredViewportPages.add(1);
+          renderedPages = {};
           failedBucketKey = '';
           hasFailedPages = false;
 
@@ -362,8 +420,8 @@
           currentDoc = loadedDoc;
           transferredOwnership = true;
 
-          const w = firstSize.width > 0 ? firstSize.width : 612;
-          const h = firstSize.height > 0 ? firstSize.height : 792;
+          const w = firstViewport.width > 0 ? firstViewport.width : 612;
+          const h = firstViewport.height > 0 ? firstViewport.height : 792;
           basePageWidth = w;
           basePageHeight = h;
           pageCount = loadedDoc.numPages;
@@ -371,8 +429,17 @@
             width: w,
             height: h,
           }));
+          pageBaseViewports = Array.from({ length: loadedDoc.numPages }, () => firstViewport);
           pdfRenderError = null;
           docVersion = myLoadSeq;
+          loadedPdfId = targetPdfId;
+          onpdfLoaded?.(targetPdfId);
+
+          if (pendingSyncTarget && pendingSyncTarget.pdfId === targetPdfId) {
+            const queued = pendingSyncTarget;
+            pendingSyncTarget = null;
+            void scrollToSyncTarget(queued.page, queued.rects, queued.pdfId);
+          }
 
           await destroyDoc(oldDoc);
         } catch (err) {
@@ -380,7 +447,10 @@
             activeLoadHandle = null;
           }
           if (!unmounted && myLoadSeq === loadSeq) {
+            loadedPdfId = 0;
+            pendingSyncTarget = null;
             pdfRenderError = err instanceof Error ? err.message : String(err);
+            onpdfLoaded?.(0);
           }
         } finally {
           if (!transferredOwnership) {
@@ -495,29 +565,188 @@
     pumpRenderQueue();
   }
 
+  function transformRectForPage(rect: SyncTexRect, pageNum: number): SyncTexRect {
+    const baseVp = pageBaseViewports[pageNum - 1];
+    if (baseVp) {
+      return syncTexRectToViewportRect(rect, baseVp.clone({ scale: effectiveScale }));
+    }
+    return {
+      left: rect.left * effectiveScale,
+      top: rect.top * effectiveScale,
+      width: rect.width * effectiveScale,
+      height: rect.height * effectiveScale,
+    };
+  }
+
+  function convertFramePointToSyncTex(
+    pageNum: number,
+    offsetX: number,
+    offsetY: number,
+    frameWidth: number,
+    frameHeight: number,
+  ): { xPt: number; yPt: number } {
+    const baseVp = pageBaseViewports[pageNum - 1];
+    if (baseVp && frameWidth > 0 && frameHeight > 0) {
+      const vpX = (offsetX / frameWidth) * baseVp.width;
+      const vpY = (offsetY / frameHeight) * baseVp.height;
+      return viewportPointToSyncTexPoint(vpX, vpY, baseVp);
+    }
+    const baseSize = pageBaseSizes[pageNum - 1] ?? {
+      width: basePageWidth,
+      height: basePageHeight,
+    };
+    const scaleX = frameWidth > 0 ? frameWidth / baseSize.width : effectiveScale;
+    const scaleY = frameHeight > 0 ? frameHeight / baseSize.height : effectiveScale;
+    return {
+      xPt: offsetX / (scaleX > 0 ? scaleX : effectiveScale),
+      yPt: offsetY / (scaleY > 0 ? scaleY : effectiveScale),
+    };
+  }
+
   function handlePageSyncEvent(pageNum: number, event: MouseEvent): void {
-    if (!hasSyncTex || !oninverseSync) return;
+    if (
+      !hasSyncTex ||
+      !oninverseSync ||
+      loadedPdfId <= 0 ||
+      loadedPdfId !== pdfId ||
+      !renderedPages[pageNum]
+    ) {
+      return;
+    }
     const frame = frameEls[pageNum];
     if (!frame) return;
     const bounds = frame.getBoundingClientRect();
     if (bounds.width <= 0 || bounds.height <= 0) return;
 
-    const baseSize = pageBaseSizes[pageNum - 1] ?? {
-      width: basePageWidth,
-      height: basePageHeight,
-    };
-    const scaleX = bounds.width / baseSize.width;
-    const scaleY = bounds.height / baseSize.height;
-    const xPt = (event.clientX - bounds.left) / (scaleX > 0 ? scaleX : effectiveScale);
-    const yPt = (event.clientY - bounds.top) / (scaleY > 0 ? scaleY : effectiveScale);
+    const { xPt, yPt } = convertFramePointToSyncTex(
+      pageNum,
+      event.clientX - bounds.left,
+      event.clientY - bounds.top,
+      bounds.width,
+      bounds.height,
+    );
     oninverseSync(pageNum, xPt, yPt);
+  }
+
+  function syncPageCenterToSource(pageNum: number): void {
+    if (
+      !hasSyncTex ||
+      !oninverseSync ||
+      loadedPdfId <= 0 ||
+      loadedPdfId !== pdfId ||
+      !renderedPages[pageNum]
+    ) {
+      return;
+    }
+    const frame = frameEls[pageNum];
+    if (!frame) return;
+    const bounds = frame.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
+
+    let offsetX = bounds.width * 0.5;
+    let offsetY = bounds.height * 0.35;
+    if (viewportEl) {
+      const vpRect = viewportEl.getBoundingClientRect();
+      const visTop = Math.max(bounds.top, vpRect.top);
+      const visBottom = Math.min(bounds.bottom, vpRect.bottom);
+      const visLeft = Math.max(bounds.left, vpRect.left);
+      const visRight = Math.min(bounds.right, vpRect.right);
+      if (visBottom > visTop) {
+        offsetY = (visTop + visBottom) * 0.5 - bounds.top;
+      }
+      if (visRight > visLeft) {
+        offsetX = (visLeft + visRight) * 0.5 - bounds.left;
+      }
+    }
+
+    const { xPt, yPt } = convertFramePointToSyncTex(
+      pageNum,
+      offsetX,
+      offsetY,
+      bounds.width,
+      bounds.height,
+    );
+    oninverseSync(pageNum, xPt, yPt);
+  }
+
+  function findBestVisiblePage(): number | null {
+    if (pageCount <= 0 || !viewportEl) return null;
+    const vpRect = viewportEl.getBoundingClientRect();
+    let bestPage: number | null = null;
+    let bestOverlap = -1;
+
+    for (let p = 1; p <= pageCount; p++) {
+      if (!renderedPages[p]) continue;
+      const frame = frameEls[p];
+      if (!frame) continue;
+      const r = frame.getBoundingClientRect();
+      const overlap = Math.min(r.bottom, vpRect.bottom) - Math.max(r.top, vpRect.top);
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        bestPage = p;
+      }
+    }
+    return bestPage;
+  }
+
+  function syncVisibleViewportToSource(): void {
+    const pageNum = findBestVisiblePage();
+    if (pageNum !== null) {
+      syncPageCenterToSource(pageNum);
+    }
+  }
+
+  function scrollFrameRectIntoView(
+    page: number,
+    rects: ReadonlyArray<SyncTexRect>,
+    behavior: ScrollBehavior,
+  ): void {
+    const vp = viewportEl;
+    const frame = frameEls[page];
+    if (!vp || !frame) return;
+
+    const vpRect = vp.getBoundingClientRect();
+    const frameRect = frame.getBoundingClientRect();
+    const targetBox = rects.length > 0 ? transformRectForPage(rects[0], page) : null;
+
+    const targetCenterYInFrame = targetBox
+      ? targetBox.top + targetBox.height / 2
+      : frameRect.height * 0.35;
+    const targetTop =
+      vp.scrollTop + (frameRect.top - vpRect.top) + targetCenterYInFrame - vp.clientHeight * 0.35;
+
+    let targetLeft = vp.scrollLeft;
+    if (vp.scrollWidth > vp.clientWidth + 2) {
+      const boxLeft =
+        vp.scrollLeft + (frameRect.left - vpRect.left) + (targetBox ? targetBox.left : frameRect.width * 0.5);
+      const boxWidth = targetBox ? targetBox.width : 0;
+      const boxRight = boxLeft + boxWidth;
+      const visLeft = vp.scrollLeft + 24;
+      const visRight = vp.scrollLeft + vp.clientWidth - 24;
+      if (boxLeft < visLeft || boxRight > visRight) {
+        targetLeft = Math.max(0, boxLeft + boxWidth / 2 - vp.clientWidth * 0.5);
+      }
+    }
+
+    vp.scrollTo({
+      top: Math.max(0, targetTop),
+      left: Math.max(0, targetLeft),
+      behavior,
+    });
   }
 
   export async function scrollToSyncTarget(
     page: number,
     rects: ReadonlyArray<SyncTexRect>,
+    targetPdfId?: number,
   ): Promise<void> {
-    if (unmounted || !currentDoc || page < 1 || page > pageCount) {
+    if (targetPdfId !== undefined && loadedPdfId !== targetPdfId) {
+      pendingSyncTarget = { pdfId: targetPdfId, page, rects };
+      return;
+    }
+
+    const doc = currentDoc;
+    if (unmounted || !doc || page < 1 || page > pageCount) {
       return;
     }
 
@@ -525,24 +754,49 @@
       nearPages.add(p);
     }
     pumpRenderQueue();
-    await tick();
 
-    const vp = viewportEl;
-    const frame = frameEls[page];
-    if (!vp || !frame) return;
+    const pagesToMeasure = new Set<number>([page]);
+    const measureLimit = Math.min(page, 25);
+    for (let p = 1; p <= measureLimit; p++) {
+      pagesToMeasure.add(p);
+    }
 
-    const vpRect = vp.getBoundingClientRect();
-    const frameRect = frame.getBoundingClientRect();
-    const targetYInFrame =
-      rects.length > 0
-        ? (rects[0].top + rects[0].height / 2) * effectiveScale
-        : frameRect.height * 0.35;
-    const targetTop =
-      vp.scrollTop + (frameRect.top - vpRect.top) + targetYInFrame - vp.clientHeight * 0.35;
-    vp.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: 'smooth',
-    });
+    let measuredChanged = false;
+    for (const p of pagesToMeasure) {
+      if (measuredViewportPages.has(p)) continue;
+      try {
+        const vp = await getPdfPageViewport(doc, p);
+        if (unmounted || currentDoc !== doc) return;
+        measuredViewportPages.add(p);
+        if (vp.width > 0 && vp.height > 0) {
+          pageBaseViewports[p - 1] = vp;
+          const prev = pageBaseSizes[p - 1];
+          if (
+            !prev ||
+            Math.abs(prev.width - vp.width) > 0.5 ||
+            Math.abs(prev.height - vp.height) > 0.5
+          ) {
+            pageBaseSizes[p - 1] = { width: vp.width, height: vp.height };
+            measuredChanged = true;
+          }
+        }
+      } catch {
+        // Ignore single-page measurement failures
+      }
+    }
+
+    if (measuredChanged || nearPages.size > 0) {
+      await tick();
+      if (unmounted || currentDoc !== doc) return;
+    }
+
+    activeSyncAnchor = {
+      pdfId: loadedPdfId,
+      page,
+      rects,
+      expiresAt: Date.now() + 2500,
+    };
+    scrollFrameRectIntoView(page, rects, 'smooth');
   }
 </script>
 
@@ -557,20 +811,24 @@
         <span class="pill">No PDF yet</span>
       {/if}
 
-      {#if hasSyncTex && pageCount > 0}
+      {#if hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && pageCount > 0}
         <span
           class="pill ok"
           data-testid="synctex-pill"
-          title="SyncTeX ready — double-click or Ctrl/Cmd-click on the PDF to jump to source"
+          title="SyncTeX ready — double-click, Ctrl/Cmd-click, or press Enter on a page to jump to source"
         >
           SyncTeX
         </span>
-      {/if}
-
-      {#if syncNotice}
-        <span class="pill info mono" data-testid="synctex-notice">
-          {syncNotice}
-        </span>
+        <button
+          type="button"
+          class="ctrl-btn compact"
+          data-testid="pdf-sync-source-btn"
+          disabled={!Object.values(renderedPages).some(Boolean)}
+          title="Jump from the visible PDF center back to LaTeX source"
+          onclick={syncVisibleViewportToSource}
+        >
+          Sync → Source
+        </button>
       {/if}
 
       {#if isStale && pageCount > 0}
@@ -678,16 +936,24 @@
           }}
           {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
           {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          {@const isPageSyncReady = Boolean(
+            hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && renderedPages[pageNum],
+          )}
           <div
             bind:this={frameEls[pageNum]}
             class="pdf-page-frame"
-            class:synctex-ready={hasSyncTex}
+            class:synctex-ready={isPageSyncReady}
             data-page={pageNum}
+            role="button"
+            tabindex={isPageSyncReady ? 0 : -1}
+            aria-disabled={!isPageSyncReady ? 'true' : undefined}
+            aria-label={isPageSyncReady
+              ? `PDF page ${pageNum}. Double-click, Ctrl/Cmd-click, or press Enter to jump to LaTeX source`
+              : `PDF page ${pageNum}`}
             style:width={`${frameW}px`}
             style:height={`${frameH}px`}
-            title={hasSyncTex
-              ? 'Double-click or Ctrl/Cmd-click to jump to LaTeX source'
+            title={isPageSyncReady
+              ? 'Double-click, Ctrl/Cmd-click, or press Enter to jump to LaTeX source'
               : undefined}
             ondblclick={(e) => handlePageSyncEvent(pageNum, e)}
             onclick={(e) => {
@@ -696,19 +962,27 @@
                 handlePageSyncEvent(pageNum, e);
               }
             }}
+            onkeydown={(e) => {
+              if (!isPageSyncReady) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                syncPageCenterToSource(pageNum);
+              }
+            }}
           >
             <canvas bind:this={canvasEls[pageNum]} class="pdf-canvas"></canvas>
-            {#if syncHighlight && syncHighlight.page === pageNum && syncHighlight.rects.length > 0}
+            {#if hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && syncHighlight && syncHighlight.page === pageNum && syncHighlight.rects.length > 0}
               {#key syncHighlight.id}
                 <div class="synctex-overlay" aria-hidden="true">
                   {#each syncHighlight.rects as r, idx (idx)}
+                    {@const vr = transformRectForPage(r, pageNum)}
                     <div
                       class="synctex-highlight-box"
                       data-testid="synctex-highlight"
-                      style:left={`${r.left * effectiveScale}px`}
-                      style:top={`${r.top * effectiveScale}px`}
-                      style:width={`${r.width * effectiveScale}px`}
-                      style:height={`${r.height * effectiveScale}px`}
+                      style:left={`${vr.left}px`}
+                      style:top={`${vr.top}px`}
+                      style:width={`${vr.width}px`}
+                      style:height={`${vr.height}px`}
                     ></div>
                   {/each}
                 </div>
@@ -878,6 +1152,11 @@
 
   .pdf-page-frame.synctex-ready {
     cursor: text;
+  }
+
+  .pdf-page-frame:focus-visible {
+    outline: 2px solid var(--bar);
+    outline-offset: 2px;
   }
 
   .synctex-overlay {

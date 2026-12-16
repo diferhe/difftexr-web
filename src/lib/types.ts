@@ -108,6 +108,7 @@ export interface CompileResult {
   pdf: Uint8Array | null;
   log: string;
   rewrittenLog: string;
+  rawSyncTexBytes?: Uint8Array | null;
   rawSyncTex?: string | null;
   synctex?: string | null;
   diagnostics: Diagnostic[];

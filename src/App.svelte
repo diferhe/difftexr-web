@@ -16,7 +16,7 @@
   import { DiffClient } from './lib/difftexr-client';
   import { TexCompiler, collectReachableTexSources } from './lib/busytex';
   import { DEMO_PRESETS } from './lib/examples';
-  import { forwardSync, inverseSync, parseSyncTex, type SyncTexIndex } from './lib/synctex';
+  import { forwardSync, inverseSync, type SyncTexIndex } from './lib/synctex';
   import {
     DEFAULT_DIFF_OPTIONS,
     type BibBackend,
@@ -356,6 +356,8 @@
   let sourceSyncTexIndex = $state<SyncTexIndex | null>(null);
   let diffSyncTexIndex = $state<SyncTexIndex | null>(null);
   let syncTexDiffPath = $state<string | null>(null);
+  let pdfCompileId = $state(0);
+  let pdfLoadedCompileId = $state(0);
   let pdfSyncHighlight = $state<{ page: number; rects: SyncTexRect[]; id: number } | null>(null);
   let syncNotice = $state<string | null>(null);
 
@@ -367,6 +369,28 @@
           pdfBibBackend !== bibBackend),
     ),
   );
+  let isSourceSyncReady = $derived(
+    Boolean(
+      sourceSyncTexIndex &&
+        latestPdfBytes &&
+        !isPdfStale &&
+        pdfRevision === sourceRevision &&
+        pdfLoadedCompileId > 0 &&
+        pdfLoadedCompileId === pdfCompileId,
+    ),
+  );
+  let isDiffSyncReady = $derived(
+    Boolean(
+      diffSyncTexIndex &&
+        latestPdfBytes &&
+        !isPdfStale &&
+        pdfRevision === sourceRevision &&
+        diffRevision === pdfRevision &&
+        pdfLoadedCompileId > 0 &&
+        pdfLoadedCompileId === pdfCompileId,
+    ),
+  );
+  let isPdfSyncReady = $derived(isSourceSyncReady || isDiffSyncReady);
   let hasFreshDiff = $derived(
     Boolean(diffResult && diffProjectSnapshot && !diffError && diffRevision === sourceRevision),
   );
@@ -405,6 +429,17 @@
   let syncHighlightTimer: ReturnType<typeof setTimeout> | undefined;
   let syncNoticeTimer: ReturnType<typeof setTimeout> | undefined;
   let syncHighlightSeq = 0;
+  let syncTexAbortController: AbortController | null = null;
+
+  $effect(() => {
+    if (isPdfStale || pdfLoadedCompileId !== pdfCompileId) {
+      if (syncHighlightTimer !== undefined) {
+        clearTimeout(syncHighlightTimer);
+        syncHighlightTimer = undefined;
+      }
+      pdfSyncHighlight = null;
+    }
+  });
 
   function readStoredTheme(): 'light' | 'dark' | null {
     try {
@@ -442,6 +477,13 @@
     if (compileTimer !== undefined) {
       clearTimeout(compileTimer);
       compileTimer = undefined;
+    }
+  }
+
+  function abortPendingSyncTex(): void {
+    if (syncTexAbortController) {
+      syncTexAbortController.abort();
+      syncTexAbortController = null;
     }
   }
 
@@ -494,6 +536,7 @@
 
   function clearCompilationOutputs(): void {
     clearCompileTimer();
+    abortPendingSyncTex();
     clearSyncFeedback();
     if (pendingCompileAfterInit === 'auto') {
       pendingCompileAfterInit = null;
@@ -503,6 +546,8 @@
     isCompiling = false;
     latestPdfBytes = null;
     pdfRevision = 0;
+    pdfCompileId = 0;
+    pdfLoadedCompileId = 0;
     compileMs = null;
     compileError = null;
     diagnostics = [];
@@ -767,8 +812,7 @@
         mainTexPath,
         additionalFiles,
         lineMapText: snap.result.lineMapText,
-        rewriteLog: (raw, map) => diffClient.rewriteLog(raw, map),
-        rewriteSyncTex: (raw, map) => diffClient.rewriteSyncTex(raw, map),
+        rewriteLog: (raw, map, signal) => diffClient.rewriteLog(raw, map, signal),
       });
 
       if (unmounted || myCompileSeq !== compileSeq) {
@@ -789,15 +833,51 @@
       diagnostics = res.diagnostics;
 
       if (res.success && res.pdf) {
+        abortPendingSyncTex();
+        const myPdfCompileId = pdfCompileId + 1;
+        pdfCompileId = myPdfCompileId;
+        pdfLoadedCompileId = 0;
         latestPdfBytes = res.pdf;
         pdfRevision = targetRevision;
         pdfEngine = activeEngine;
         pdfBibBackend = activeBibBackend;
-        sourceSyncTexIndex = res.synctex ? parseSyncTex(res.synctex, snap.mainDir) : null;
-        diffSyncTexIndex = res.rawSyncTex ? parseSyncTex(res.rawSyncTex, snap.mainDir) : null;
+        sourceSyncTexIndex = null;
+        diffSyncTexIndex = null;
         syncTexDiffPath = mainTexPath;
         clearSyncFeedback();
         compileError = null;
+
+        if (res.rawSyncTexBytes && res.rawSyncTexBytes.byteLength > 0) {
+          const ac = new AbortController();
+          syncTexAbortController = ac;
+          void diffClient
+            .processSyncTex(
+              res.rawSyncTexBytes,
+              snap.result.lineMapText,
+              snap.mainDir,
+              ac.signal,
+            )
+            .then(({ sourceIndex, diffIndex }) => {
+              if (
+                unmounted ||
+                ac.signal.aborted ||
+                myPdfCompileId !== pdfCompileId ||
+                targetRevision !== sourceRevision
+              ) {
+                return;
+              }
+              sourceSyncTexIndex = sourceIndex;
+              diffSyncTexIndex = diffIndex;
+            })
+            .catch(() => {
+              // Cancellation or worker failure leaves SyncTeX disabled for this build.
+            })
+            .finally(() => {
+              if (syncTexAbortController === ac) {
+                syncTexAbortController = null;
+              }
+            });
+        }
       } else {
         compileError = res.errorMessage ?? 'LaTeX compilation failed';
         diagnosticsOpen = true;
@@ -818,6 +898,7 @@
 
   function cancelCompile(): void {
     clearCompileTimer();
+    abortPendingSyncTex();
     pendingCompileAfterInit = null;
     compileSeq += 1;
     inFlightCompileKey = null;
@@ -898,6 +979,7 @@
       mediaQuery?.removeEventListener('change', onMediaChange);
       clearDiffTimer();
       clearCompileTimer();
+      abortPendingSyncTex();
       clearSyncFeedback();
       diffClient.dispose();
       texCompiler.dispose();
@@ -1498,10 +1580,19 @@
   }
 
   async function handleForwardSyncFromNew(path: string, line: number): Promise<void> {
-    if (!sourceSyncTexIndex || !latestPdfBytes) {
+    if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
       return;
     }
+    if (isPdfStale || pdfRevision !== sourceRevision) {
+      showSyncNotice('Source changed since last compile — recompile for SyncTeX');
+      return;
+    }
+    if (pdfLoadedCompileId <= 0 || pdfLoadedCompileId !== pdfCompileId || !sourceSyncTexIndex) {
+      showSyncNotice('SyncTeX is not ready yet');
+      return;
+    }
+    const targetPdfId = pdfCompileId;
     const match = forwardSync(sourceSyncTexIndex, path, line);
     if (!match) {
       showSyncNotice(`No PDF location for ${path}:${line}`);
@@ -1511,20 +1602,35 @@
       outputTab = 'pdf';
       await tick();
     }
+    if (pdfCompileId !== targetPdfId || isPdfStale) return;
     flashPdfHighlight(match.page, match.rects);
     showSyncNotice(
       match.exact
         ? `${path}:${line} → p.${match.page}`
         : `${path}:${line} (≈${match.matchedLine}) → p.${match.page}`,
     );
-    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects);
+    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId);
   }
 
   async function handleForwardSyncFromDiff(compiledLine: number): Promise<void> {
-    if (!diffSyncTexIndex || !syncTexDiffPath || !latestPdfBytes) {
+    if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
       return;
     }
+    if (isPdfStale || pdfRevision !== sourceRevision || diffRevision !== pdfRevision) {
+      showSyncNotice('Diff or source changed — recompile for SyncTeX');
+      return;
+    }
+    if (
+      pdfLoadedCompileId <= 0 ||
+      pdfLoadedCompileId !== pdfCompileId ||
+      !diffSyncTexIndex ||
+      !syncTexDiffPath
+    ) {
+      showSyncNotice('SyncTeX is not ready yet');
+      return;
+    }
+    const targetPdfId = pdfCompileId;
     const match = forwardSync(diffSyncTexIndex, syncTexDiffPath, compiledLine);
     if (!match) {
       showSyncNotice(`No PDF location for ${syncTexDiffPath}:${compiledLine}`);
@@ -1534,23 +1640,34 @@
       outputTab = 'pdf';
       await tick();
     }
+    if (pdfCompileId !== targetPdfId || isPdfStale) return;
     flashPdfHighlight(match.page, match.rects);
     showSyncNotice(
       match.exact
         ? `${syncTexDiffPath}:${compiledLine} → p.${match.page}`
         : `${syncTexDiffPath}:${compiledLine} (≈${match.matchedLine}) → p.${match.page}`,
     );
-    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects);
+    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId);
   }
 
   async function handleInverseSync(page: number, xPt: number, yPt: number): Promise<void> {
+    if (!isPdfSyncReady) {
+      showSyncNotice(
+        isPdfStale || pdfRevision !== sourceRevision
+          ? 'Source changed since last compile — recompile for SyncTeX'
+          : 'SyncTeX is not ready yet',
+      );
+      return;
+    }
+
     const editableNewFiles = new Set(
       newProject.files.filter((f) => f.kind === 'text').map((f) => f.path),
     );
 
-    const srcMatch = sourceSyncTexIndex
-      ? inverseSync(sourceSyncTexIndex, page, xPt, yPt, editableNewFiles)
-      : null;
+    const srcMatch =
+      isSourceSyncReady && sourceSyncTexIndex
+        ? inverseSync(sourceSyncTexIndex, page, xPt, yPt, editableNewFiles)
+        : null;
     if (srcMatch) {
       if (srcMatch.rect) {
         flashPdfHighlight(page, [srcMatch.rect]);
@@ -1562,15 +1679,16 @@
       return;
     }
 
-    const diffMatch = diffSyncTexIndex
-      ? inverseSync(
-          diffSyncTexIndex,
-          page,
-          xPt,
-          yPt,
-          syncTexDiffPath ? new Set([syncTexDiffPath]) : undefined,
-        )
-      : null;
+    const diffMatch =
+      isDiffSyncReady && diffSyncTexIndex
+        ? inverseSync(
+            diffSyncTexIndex,
+            page,
+            xPt,
+            yPt,
+            syncTexDiffPath ? new Set([syncTexDiffPath]) : undefined,
+          )
+        : null;
     if (diffMatch) {
       if (diffMatch.rect) {
         flashPdfHighlight(page, [diffMatch.rect]);
@@ -1682,7 +1800,7 @@
           activeFilePath={newActiveFile}
           theme={effectiveTheme}
           testId="new-editor-pane"
-          canSyncToPdf={Boolean(sourceSyncTexIndex && latestPdfBytes)}
+          canSyncToPdf={isSourceSyncReady}
           importError={newImportError}
           importNotice={newImportNotice}
           onclearImportError={() => (newImportError = null)}
@@ -1739,6 +1857,13 @@
         </div>
 
         <div class="output-badges">
+          <div class="synctex-live-region" role="status" aria-live="polite" aria-atomic="true">
+            {#if syncNotice}
+              <span class="pill info mono" data-testid="synctex-notice">
+                {syncNotice}
+              </span>
+            {/if}
+          </div>
           {#if isPdfStale}
             <span
               class="pill warn"
@@ -1765,17 +1890,18 @@
           <PdfPreview
             bind:this={pdfPreviewRef}
             pdfData={latestPdfBytes}
+            pdfId={pdfCompileId}
             {busyTexStage}
             {busyTexDetail}
             {isCompiling}
             {compileError}
             isStale={isPdfStale}
             visible={outputTab === 'pdf' || outputTab === 'split'}
-            hasSyncTex={Boolean((sourceSyncTexIndex || diffSyncTexIndex) && latestPdfBytes)}
+            hasSyncTex={isPdfSyncReady}
             syncHighlight={pdfSyncHighlight}
-            {syncNotice}
             onopenDiagnostics={() => (diagnosticsOpen = true)}
             onretryCompile={() => void runCompileNow('manual')}
+            onpdfLoaded={(id) => (pdfLoadedCompileId = id)}
             oninverseSync={(page, xPt, yPt) => void handleInverseSync(page, xPt, yPt)}
           />
         </div>
@@ -1791,7 +1917,7 @@
             outputFileName={activeOutputName}
             theme={effectiveTheme}
             visible={outputTab === 'source' || outputTab === 'split'}
-            canSyncToPdf={Boolean(diffSyncTexIndex && latestPdfBytes)}
+            canSyncToPdf={isDiffSyncReady}
             onsyncToPdf={(line) => void handleForwardSyncFromDiff(line)}
           />
         </div>
@@ -1860,7 +1986,8 @@
 
   .layout-switch,
   .output-tabs,
-  .output-badges {
+  .output-badges,
+  .synctex-live-region {
     display: flex;
     align-items: center;
     gap: 5px;

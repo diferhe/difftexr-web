@@ -5,6 +5,7 @@ import init, {
   run_project_diff,
   version,
 } from './difftexr-wasm/difftexr_wasm.js';
+import { decodeSyncTexPayload, parseSyncTex, type SyncTexIndex } from './synctex';
 import type { DiffOptions, DiffResult, OldImageAsset } from './types';
 
 export interface WorkerProjectFile {
@@ -46,6 +47,13 @@ export type WorkerRequest =
     }
   | {
       id: number;
+      type: 'processSyncTex';
+      rawSyncTexBytes: Uint8Array;
+      lineMapText: string;
+      mainDir: string;
+    }
+  | {
+      id: number;
       type: 'version';
     };
 
@@ -75,6 +83,13 @@ export type WorkerResponse =
       ok: true;
       type: 'rewriteSyncTex';
       rewritten: string;
+    }
+  | {
+      id: number;
+      ok: true;
+      type: 'processSyncTex';
+      sourceIndex: SyncTexIndex | null;
+      diffIndex: SyncTexIndex | null;
     }
   | {
       id: number;
@@ -182,6 +197,42 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         ok: true,
         type: 'rewriteSyncTex',
         rewritten,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (req.type === 'processSyncTex') {
+      const rawSyncTex = decodeSyncTexPayload(req.rawSyncTexBytes);
+      if (!rawSyncTex) {
+        const response: WorkerResponse = {
+          id: req.id,
+          ok: true,
+          type: 'processSyncTex',
+          sourceIndex: null,
+          diffIndex: null,
+        };
+        self.postMessage(response);
+        return;
+      }
+
+      const diffIndex = parseSyncTex(rawSyncTex, req.mainDir);
+      let sourceIndex: SyncTexIndex | null = null;
+      if (req.lineMapText) {
+        try {
+          const rewritten = rewrite_synctex(rawSyncTex, req.lineMapText);
+          sourceIndex = parseSyncTex(rewritten, req.mainDir);
+        } catch {
+          sourceIndex = null;
+        }
+      }
+
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        type: 'processSyncTex',
+        sourceIndex,
+        diffIndex,
       };
       self.postMessage(response);
       return;
