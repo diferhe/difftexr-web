@@ -1422,8 +1422,19 @@ const ROW_SPACING_MACRO_DIMEN_RE =
 
 const SPACE_SKIPPING_ROW_BREAK_ENVS = new Set(['eqnarray', 'eqnarray*', 'array']);
 
-const LENGTH_DECL_CMD_RE =
-  /\\(?:newlength|newskip|newdimen|newmuskip|setlength|addtolength|settowidth|settoheight|settodepth|dimendef|skipdef)(?![a-zA-Z])\s*(?:\{\s*\\([a-zA-Z@]+)\s*\}|\\([a-zA-Z@]+))/g;
+const LENGTH_DECL_CMDS = new Set([
+  'newlength',
+  'newskip',
+  'newdimen',
+  'newmuskip',
+  'setlength',
+  'addtolength',
+  'settowidth',
+  'settoheight',
+  'settodepth',
+  'dimendef',
+  'skipdef',
+]);
 
 export function extractDeclaredLengthMacros(
   linesOrText: string | ReadonlyArray<string>,
@@ -1436,40 +1447,113 @@ export function extractDeclaredLengthMacros(
       ? Math.min(lines.length, Math.max(0, Math.floor(maxLine)))
       : lines.length;
 
+  let state: 'idle' | 'expectArg' | 'inBrace' = 'idle';
+  let activeVerbatimEnv: string | null = null;
+
   for (let idx = 0; idx < limit; idx++) {
     const rawLine = lines[idx] ?? '';
+    let pos = 0;
+    if (activeVerbatimEnv !== null) {
+      const endNeedle = `\\end{${activeVerbatimEnv}}`;
+      const endIdx = rawLine.indexOf(endNeedle);
+      if (endIdx === -1) {
+        continue;
+      }
+      activeVerbatimEnv = null;
+      pos = endIdx + endNeedle.length;
+    }
+
     if (
+      state === 'idle' &&
       !rawLine.includes('length') &&
       !rawLine.includes('skip') &&
       !rawLine.includes('dimen') &&
-      !rawLine.includes('setto')
+      !rawLine.includes('setto') &&
+      !rawLine.includes('\\begin')
     ) {
       continue;
     }
+
     const end = findUnescapedCommentStart(rawLine);
-    const visible = rawLine.slice(0, end);
-    let pos = 0;
     while (pos < end) {
-      if (visible[pos] !== '\\') {
-        pos += 1;
-        continue;
-      }
-      const verbEnd = skipInlineVerbatim(visible, pos, end);
+      const verbEnd = skipInlineVerbatim(rawLine, pos, end);
       if (verbEnd !== null) {
+        state = 'idle';
         pos = verbEnd;
         continue;
       }
-      LENGTH_DECL_CMD_RE.lastIndex = pos;
-      const m = LENGTH_DECL_CMD_RE.exec(visible);
-      if (m && m.index === pos) {
-        const name = m[1] ?? m[2];
-        if (name) {
-          out.add(name);
+      const ch = rawLine[pos];
+
+      if (state === 'expectArg' || state === 'inBrace') {
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          pos += 1;
+          continue;
         }
-        pos += m[0].length;
+        if (state === 'expectArg' && ch === '{') {
+          state = 'inBrace';
+          pos += 1;
+          continue;
+        }
+        if (
+          ch === '\\' &&
+          pos + 1 < end &&
+          (isAsciiLetter(rawLine[pos + 1]) || rawLine[pos + 1] === '@')
+        ) {
+          let cmdEnd = pos + 1;
+          while (cmdEnd < end && (isAsciiLetter(rawLine[cmdEnd]) || rawLine[cmdEnd] === '@')) {
+            cmdEnd++;
+          }
+          const macroName = rawLine.slice(pos + 1, cmdEnd);
+          if (macroName) {
+            out.add(macroName);
+          }
+          state = 'idle';
+          pos = cmdEnd;
+          continue;
+        }
+        state = 'idle';
+        if (ch !== '\\') {
+          pos += 1;
+        }
         continue;
       }
-      pos += 1;
+
+      if (ch !== '\\') {
+        pos += 1;
+        continue;
+      }
+      if (pos + 1 >= end) {
+        pos += 1;
+        continue;
+      }
+      if (!isAsciiLetter(rawLine[pos + 1])) {
+        pos += 2;
+        continue;
+      }
+      let cmdEnd = pos + 1;
+      while (cmdEnd < end && isAsciiLetter(rawLine[cmdEnd])) {
+        cmdEnd++;
+      }
+      const cmd = rawLine.slice(pos + 1, cmdEnd);
+      if (cmd === 'begin') {
+        const parsed = readBracedEnvName(rawLine, cmdEnd, end);
+        if (parsed && VERBATIM_ENVS.has(parsed.envName)) {
+          activeVerbatimEnv = parsed.envName;
+          pos = parsed.nextPos;
+          const endNeedle = `\\end{${activeVerbatimEnv}}`;
+          const closeIdx = rawLine.indexOf(endNeedle, pos);
+          if (closeIdx === -1) {
+            break;
+          }
+          activeVerbatimEnv = null;
+          pos = closeIdx + endNeedle.length;
+          continue;
+        }
+      }
+      if (LENGTH_DECL_CMDS.has(cmd)) {
+        state = 'expectArg';
+      }
+      pos = cmdEnd;
     }
   }
   return out;
@@ -2515,13 +2599,11 @@ export function analyzeDisplayMathBlock(
     const lineLiteralTags = new Set<string>();
     const lineStandaloneTags = new Set<string>();
     if (!isNonBody) {
-      extractLiteralParenTags(maskedText, lineLiteralTags);
       for (const seg of lineSegments) {
         if (!seg.hasBody) continue;
-        extractStandaloneLiteralParenTags(
-          maskedText.slice(seg.startCol, seg.endCol),
-          lineStandaloneTags,
-        );
+        const segSlice = maskedText.slice(seg.startCol, seg.endCol);
+        extractLiteralParenTags(segSlice, lineLiteralTags);
+        extractStandaloneLiteralParenTags(segSlice, lineStandaloneTags);
       }
       for (const t of lineLiteralTags) literalParenTags.add(t);
       for (const t of lineStandaloneTags) standaloneLiteralParenTags.add(t);
@@ -4682,10 +4764,8 @@ function buildMergedTagGroupChunk(group: ReadonlyArray<MathRunChunk>): MathRunCh
 function mergeExplicitMarginTagChunks(
   chunks: MathRunChunk[],
   explicitTagLabels: ReadonlySet<string>,
-  viewportWidth: number,
 ): MathRunChunk[] {
   if (chunks.length < 2 || explicitTagLabels.size === 0) return chunks;
-  const hasW = Number.isFinite(viewportWidth) && viewportWidth > 0;
   let curChunks = chunks;
 
   const isContiguous = (arr: ReadonlyArray<MathRunChunk>, lo: number, hi: number): boolean => {
@@ -4704,46 +4784,31 @@ function mergeExplicitMarginTagChunks(
     return normalizeEquationTagText(raw);
   };
 
-  const minRightStart = Math.max(0, curChunks.length - 6);
-  for (let gStart = minRightStart; gStart <= curChunks.length - 2; gStart++) {
-    if (!isContiguous(curChunks, gStart, curChunks.length - 1)) continue;
-    const groupLeft = curChunks[gStart].charXs[0];
-    const groupRight = curChunks[curChunks.length - 1].right;
-    const marginOk =
-      gStart === 0
-        ? !hasW || groupLeft > viewportWidth * 0.5 || groupRight < viewportWidth * 0.5
-        : groupLeft - curChunks[gStart - 1].right >= 32 &&
-          (!hasW || groupLeft > viewportWidth * 0.5);
-    if (!marginOk) continue;
-    if (explicitTagLabels.has(joinNorm(curChunks, gStart, curChunks.length - 1))) {
-      curChunks = [
-        ...curChunks.slice(0, gStart),
-        buildMergedTagGroupChunk(curChunks.slice(gStart)),
-      ];
-      break;
-    }
-  }
-
-  if (curChunks.length >= 2) {
-    const maxLeftEnd = Math.min(curChunks.length - 1, 5);
-    for (let gEnd = maxLeftEnd; gEnd >= 1; gEnd--) {
-      if (!isContiguous(curChunks, 0, gEnd)) continue;
-      const groupLeft = curChunks[0].charXs[0];
-      const groupRight = curChunks[gEnd].right;
-      const marginOk =
-        gEnd === curChunks.length - 1
-          ? !hasW || groupLeft > viewportWidth * 0.5 || groupRight < viewportWidth * 0.5
-          : curChunks[gEnd + 1].charXs[0] - groupRight >= 32 &&
-            (!hasW || groupRight < viewportWidth * 0.5);
-      if (!marginOk) continue;
-      if (explicitTagLabels.has(joinNorm(curChunks, 0, gEnd))) {
-        curChunks = [
-          buildMergedTagGroupChunk(curChunks.slice(0, gEnd + 1)),
-          ...curChunks.slice(gEnd + 1),
-        ];
+  let idx = 0;
+  while (idx < curChunks.length - 1) {
+    let matchedEnd = -1;
+    const maxEnd = Math.min(curChunks.length - 1, idx + 5);
+    for (let gEnd = maxEnd; gEnd >= idx + 1; gEnd--) {
+      const leftSeparated = idx === 0 || curChunks[idx].charXs[0] - curChunks[idx - 1].right >= 32;
+      if (!leftSeparated) break;
+      const rightSeparated =
+        gEnd === curChunks.length - 1 ||
+        curChunks[gEnd + 1].charXs[0] - curChunks[gEnd].right >= 32;
+      if (!rightSeparated) continue;
+      if (!isContiguous(curChunks, idx, gEnd)) continue;
+      if (explicitTagLabels.has(joinNorm(curChunks, idx, gEnd))) {
+        matchedEnd = gEnd;
         break;
       }
     }
+    if (matchedEnd !== -1) {
+      curChunks = [
+        ...curChunks.slice(0, idx),
+        buildMergedTagGroupChunk(curChunks.slice(idx, matchedEnd + 1)),
+        ...curChunks.slice(matchedEnd + 1),
+      ];
+    }
+    idx += 1;
   }
 
   return curChunks;
@@ -4785,7 +4850,7 @@ export function buildPdfMathTokens(
     maxRight: number;
     isWideProse: boolean;
   }
-  const lineBodyBounds: Array<LineBodyBound | null> = [];
+  const bodySegmentsByLine: LineBodyBound[][] = [];
 
   const getTagCandidateInfo = (
     chunk: MathRunChunk,
@@ -4817,19 +4882,11 @@ export function buildPdfMathTokens(
     const leftGap = cIdx > 0 ? chunkLeft - chunks[cIdx - 1].right : Number.POSITIVE_INFINITY;
     const rightGap =
       cIdx + 1 < chunks.length ? chunks[cIdx + 1].charXs[0] - chunkRight : Number.POSITIVE_INFINITY;
-    const hasW = Number.isFinite(unrot.viewportWidth) && unrot.viewportWidth > 0;
-    const multiChunkSeparated = isCustomTag
-      ? chunks.length >= 2 &&
-        ((cIdx === chunks.length - 1 &&
-          leftGap >= 32 &&
-          (!hasW || chunkLeft > unrot.viewportWidth * 0.5)) ||
-          (cIdx === 0 &&
-            rightGap >= 32 &&
-            (!hasW || chunkRight < unrot.viewportWidth * 0.5)))
-      : chunks.length >= 2 &&
-        ((cIdx === chunks.length - 1 && leftGap >= 32) ||
-          (cIdx === 0 && rightGap >= 32) ||
-          (leftGap >= 32 && rightGap >= 32));
+    const multiChunkSeparated =
+      chunks.length >= 2 &&
+      ((cIdx === chunks.length - 1 && leftGap >= 32) ||
+        (cIdx === 0 && rightGap >= 32) ||
+        (leftGap >= 32 && rightGap >= 32));
     return {
       trimStart,
       trimEnd,
@@ -4944,25 +5001,41 @@ export function buildPdfMathTokens(
     }
     const chunks =
       allowTags && explicitTagLabels && explicitTagLabels.size > 0 && rawChunks.length >= 2
-        ? mergeExplicitMarginTagChunks(rawChunks, explicitTagLabels, unrot.viewportWidth)
+        ? mergeExplicitMarginTagChunks(rawChunks, explicitTagLabels)
         : rawChunks;
     chunksByLine.push(chunks);
 
     const tagInfos = chunks.map((ch, cIdx) => getTagCandidateInfo(ch, chunks, cIdx));
     const tagIndices = new Set<number>();
+    const hasRightTagInSameColumn = (leftIdx: number): boolean => {
+      for (let k = leftIdx + 1; k < chunks.length; k++) {
+        if (!tagInfos[k]?.multiChunkSeparated) continue;
+        let sameCol = true;
+        let prevBodyRight: number | null = null;
+        for (let m = leftIdx + 1; m < k; m++) {
+          if (tagInfos[m]?.multiChunkSeparated) continue;
+          const mLeft = chunks[m].charXs[0] ?? chunks[m].right;
+          if (prevBodyRight !== null && mLeft - prevBodyRight > 36) {
+            sameCol = false;
+            break;
+          }
+          prevBodyRight = chunks[m].right;
+        }
+        if (sameCol && prevBodyRight !== null) {
+          return true;
+        }
+      }
+      return false;
+    };
     if (allowTags && chunks.length >= 2) {
-      const hasRightOuterTagCandidate =
-        Number.isFinite(unrot.viewportWidth) &&
-        unrot.viewportWidth > 0 &&
-        tagInfos.some(
-          (ti) => Boolean(ti && ti.multiChunkSeparated && ti.chunkLeft > unrot.viewportWidth * 0.65),
-        );
       for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
         const ti = tagInfos[cIdx];
         if (!ti || !ti.multiChunkSeparated) continue;
+        const atColumnLeftEdge =
+          cIdx === 0 || (chunks[cIdx].charXs[0] ?? chunks[cIdx].right) - chunks[cIdx - 1].right > 36;
         if (
-          cIdx === 0 &&
-          hasRightOuterTagCandidate &&
+          atColumnLeftEdge &&
+          hasRightTagInSameColumn(cIdx) &&
           (ti.isCustomTag || literalParenTags?.has(ti.rawTrimmed.toLowerCase()))
         ) {
           continue;
@@ -4973,46 +5046,63 @@ export function buildPdfMathTokens(
     }
     multiChunkTagIndicesByLine.push(tagIndices);
 
-    let minLeft = Number.POSITIVE_INFINITY;
-    let maxRight = Number.NEGATIVE_INFINITY;
-    let longWordCount = 0;
-    let hasRel = false;
-    let hasBodyChunk = false;
+    const colBounds: LineBodyBound[] = [];
+    let segMinLeft = Number.POSITIVE_INFINITY;
+    let segMaxRight = Number.NEGATIVE_INFINITY;
+    let segLongWordCount = 0;
+    let segHasRel = false;
+    let segHasBodyChunk = false;
+    let prevSegRight: number | null = null;
+
+    const flushColBound = (): void => {
+      if (segHasBodyChunk && Number.isFinite(segMinLeft) && Number.isFinite(segMaxRight)) {
+        const segW = segMaxRight - segMinLeft;
+        const isWideProse =
+          Number.isFinite(unrot.viewportWidth) &&
+          unrot.viewportWidth > 0 &&
+          segW > unrot.viewportWidth * 0.3 &&
+          segLongWordCount >= 4 &&
+          !segHasRel;
+        colBounds.push({
+          baselineY: line.baselineY,
+          minLeft: segMinLeft,
+          maxRight: segMaxRight,
+          isWideProse,
+        });
+      }
+      segMinLeft = Number.POSITIVE_INFINITY;
+      segMaxRight = Number.NEGATIVE_INFINITY;
+      segLongWordCount = 0;
+      segHasRel = false;
+      segHasBodyChunk = false;
+    };
+
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       if (tagIndices.has(cIdx)) continue;
       if (chunks.length === 1 && tagInfos[0] !== null) continue;
       const ch = chunks[cIdx];
-      hasBodyChunk = true;
-      minLeft = Math.min(minLeft, ch.charXs[0] ?? ch.right);
-      maxRight = Math.max(maxRight, ch.right);
+      const chLeft = ch.charXs[0] ?? ch.right;
+      if (prevSegRight !== null && chLeft - prevSegRight > 36) {
+        flushColBound();
+      }
+      segHasBodyChunk = true;
+      segMinLeft = Math.min(segMinLeft, chLeft);
+      segMaxRight = Math.max(segMaxRight, ch.right);
+      prevSegRight = ch.right;
       const rawStr = ch.chars.map((c) => foldMathChar(c.char)).join('');
       for (const rel of RELATION_SYMBOLS) {
         if (rawStr.includes(rel)) {
-          hasRel = true;
+          segHasRel = true;
           break;
         }
       }
       const wordsInChunk = rawStr.match(/[A-Za-z]{3,}/g);
       if (wordsInChunk) {
-        longWordCount += wordsInChunk.length;
+        segLongWordCount += wordsInChunk.length;
       }
     }
-    if (hasBodyChunk && Number.isFinite(minLeft) && Number.isFinite(maxRight)) {
-      const isWideProse =
-        Number.isFinite(unrot.viewportWidth) &&
-        unrot.viewportWidth > 0 &&
-        maxRight - minLeft > unrot.viewportWidth * 0.55 &&
-        longWordCount >= 4 &&
-        !hasRel;
-      lineBodyBounds.push({
-        baselineY: line.baselineY,
-        minLeft,
-        maxRight,
-        isWideProse,
-      });
-    } else {
-      lineBodyBounds.push(null);
-    }
+    flushColBound();
+    bodySegmentsByLine.push(colBounds);
   }
 
   for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
@@ -5050,21 +5140,45 @@ export function buildPdfMathTokens(
               Math.abs(tagInfo.chunkLeft - m.left) <= 12 ||
               Math.abs(tagInfo.chunkRight - m.right) <= 12,
           );
+          const nearbyFormulaBounds: LineBodyBound[] = [];
+          for (let otherIdx = 0; otherIdx < bodySegmentsByLine.length; otherIdx++) {
+            if (otherIdx === lineIdx) continue;
+            for (const b of bodySegmentsByLine[otherIdx]) {
+              if (!b.isWideProse && Math.abs(b.baselineY - line.baselineY) <= 80) {
+                nearbyFormulaBounds.push(b);
+              }
+            }
+          }
+          const overlapsNearbyFormula = nearbyFormulaBounds.some(
+            (b) => b.minLeft < tagInfo.chunkRight + 24 && b.maxRight > tagInfo.chunkLeft - 24,
+          );
+          const inLocalRightMargin =
+            !overlapsNearbyFormula &&
+            nearbyFormulaBounds.some(
+              (b) =>
+                tagInfo.chunkLeft - b.maxRight >= 32 &&
+                tagInfo.chunkLeft - b.minLeft <= 320,
+            );
+          const inLocalLeftMargin =
+            !overlapsNearbyFormula &&
+            nearbyFormulaBounds.some(
+              (b) =>
+                b.minLeft - tagInfo.chunkRight >= 32 &&
+                b.maxRight - tagInfo.chunkRight <= 320,
+            );
           const sharesLeftFormulaEdge =
-            inLeftMargin &&
             !matchesConfirmedMargin &&
-            lineBodyBounds.some(
-              (b, otherIdx) =>
-                b !== null &&
-                otherIdx !== lineIdx &&
-                !b.isWideProse &&
-                Math.abs(b.baselineY - line.baselineY) <= 80 &&
-                b.minLeft <= tagInfo.chunkRight + 16,
+            nearbyFormulaBounds.some(
+              (b) =>
+                b.minLeft <= tagInfo.chunkRight + 16 &&
+                b.maxRight >= tagInfo.chunkLeft - 24,
             );
           separatedOnLine =
             matchesConfirmedMargin ||
             (!isLiteralInSource &&
-              (inRightMargin || (inLeftMargin && !sharesLeftFormulaEdge)));
+              (inRightMargin ||
+                inLocalRightMargin ||
+                ((inLeftMargin || inLocalLeftMargin) && !sharesLeftFormulaEdge)));
         }
 
         if (separatedOnLine) {
@@ -7108,7 +7222,7 @@ export function refineInverseSyncTarget(
     const tokenText = lineInDisplayMath
       ? (displayBlockAnalysis?.byLine.get(ln)?.maskedText ?? lineText)
       : lineText;
-    const lineTokens = tokenizeLatexLine(
+    let lineTokens = tokenizeLatexLine(
       tokenText,
       ln,
       hasMathInWindow
@@ -7119,6 +7233,14 @@ export function refineInverseSyncTarget(
           }
         : undefined,
     );
+    if (lineInDisplayMath) {
+      const bodySegs = displayBlockAnalysis?.byLine.get(ln)?.segments.filter((s) => s.hasBody);
+      if (bodySegs && bodySegs.length > 0) {
+        lineTokens = lineTokens.filter((tok) =>
+          bodySegs.some((s) => tok.startCol >= s.startCol && tok.startCol < s.endCol),
+        );
+      }
+    }
     tokensByLine.set(ln, lineTokens);
     windowTokens.push(...lineTokens);
   }
@@ -7180,7 +7302,43 @@ export function refineInverseSyncTarget(
         tagBand = b;
       }
     }
-    const rowTokens: PdfMathToken[] = tagBand ? tagBand.tokens : [];
+    const filterTagBandToFormulaSide = (
+      bandTokens: ReadonlyArray<PdfMathToken>,
+      tagTok: PdfMathToken,
+    ): PdfMathToken[] => {
+      const tagCenter = tagTok.left + tagTok.width * 0.5;
+      const leftSide = bandTokens.filter((t) => t.left + t.width * 0.5 < tagCenter);
+      const rightSide = bandTokens.filter((t) => t.left + t.width * 0.5 >= tagCenter);
+      if (leftSide.length === 0 || rightSide.length === 0) {
+        return [...bandTokens];
+      }
+      const rowsForScore =
+        displayLogicalRows.length > 0
+          ? displayLogicalRows
+          : Array.from(tokensByLine.keys()).map((ln, idx) => ({
+              rowIndex: idx,
+              lines: [ln],
+              segments: [{ line: ln, startCol: 0, endCol: (lines[ln - 1] ?? '').length }],
+              representativeLine: ln,
+            }));
+      const maxScoreFor = (side: ReadonlyArray<PdfMathToken>): number => {
+        let best = 0;
+        for (const row of rowsForScore) {
+          const s = scoreMathRowAgainstLine(side, collectDisplayRowTokens(row, tokensByLine));
+          if (s > best) best = s;
+        }
+        return best;
+      };
+      const leftScore = maxScoreFor(leftSide);
+      const rightScore = maxScoreFor(rightSide);
+      if (Math.abs(leftScore - rightScore) > 1e-6) {
+        return leftScore > rightScore ? leftSide : rightSide;
+      }
+      return [...bandTokens];
+    };
+    const rowTokens: PdfMathToken[] = tagBand
+      ? filterTagBandToFormulaSide(tagBand.tokens, clickedMathTok)
+      : [];
 
     const ordinalResult =
       tagBand && rowBands

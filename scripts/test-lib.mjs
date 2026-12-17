@@ -9554,3 +9554,241 @@ test('synctex-text: Round-15 review fixes (#1, #2, #3)', () => {
   });
   assert.equal(commentedDeclAnalysis.byLine.get(3)?.maskedText.includes('[\\alpha]'), true);
 });
+
+test('synctex-text: Round-16 review fixes (#1, #2, #3)', () => {
+  // #1: Two-column inner-margin custom tags use local column bounds
+  const twoColCustomSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  A &= 2',
+    '\\end{align}',
+  ].join('\n');
+  const twoColLeftOnlyPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 260, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 100, top: 130, width: 30, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invLeftInnerTag = refineInverseSyncTarget(
+    twoColLeftOnlyPage,
+    268,
+    105,
+    twoColCustomSrc,
+    1,
+  );
+  assert.equal(invLeftInnerTag.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invLeftInnerTag.fromCol, invLeftInnerTag.toCol), 'x');
+  assert.equal(invLeftInnerTag.matchQuality, 'exact');
+
+  const twoColWithRightProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 260, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'Right column prose text here', left: 320, top: 100, width: 220, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 100, top: 130, width: 30, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invWithRightProse = refineInverseSyncTarget(
+    twoColWithRightProsePage,
+    268,
+    105,
+    twoColCustomSrc,
+    1,
+  );
+  assert.equal(invWithRightProse.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invWithRightProse.fromCol, invWithRightProse.toCol), 'x');
+  assert.equal(invWithRightProse.matchQuality, 'exact');
+
+  const twoColMultiSpanPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(', left: 260, top: 100, width: 4, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A', left: 264, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: false },
+      { str: ')', left: 272, top: 100, width: 4, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'Right column prose', left: 320, top: 100, width: 160, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 100, top: 130, width: 30, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invTwoColMultiSpan = refineInverseSyncTarget(
+    twoColMultiSpanPage,
+    268,
+    105,
+    twoColCustomSrc,
+    1,
+  );
+  assert.equal(invTwoColMultiSpan.line, 2);
+  assert.equal(invTwoColMultiSpan.matchQuality, 'exact');
+
+  const twoColIsolatedSrc = [
+    '\\begin{align}',
+    '  x &= \\frac{1}{3} \\tag{A} \\\\',
+    '  A &= 2',
+    '\\end{align}',
+  ].join('\n');
+  const twoColIsolatedTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '1', left: 116, top: 96, width: 8, height: 10, baselineY: 104, hasEOL: true },
+      { str: 'x =', left: 100, top: 106, width: 16, height: 10, baselineY: 114, hasEOL: true },
+      { str: '3', left: 116, top: 118, width: 8, height: 10, baselineY: 126, hasEOL: false },
+      { str: '(A)', left: 260, top: 109, width: 16, height: 10, baselineY: 117, hasEOL: true },
+      { str: 'A = 2', left: 100, top: 148, width: 30, height: 10, baselineY: 156, hasEOL: true },
+    ],
+  };
+  const invTwoColIsolatedTag = refineInverseSyncTarget(
+    twoColIsolatedTagPage,
+    268,
+    114,
+    twoColIsolatedSrc,
+    1,
+  );
+  assert.equal(invTwoColIsolatedTag.line, 2);
+  assert.equal(invTwoColIsolatedTag.matchQuality, 'exact');
+
+  const twoColStarSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag*{A} \\\\',
+    '  A &= 2',
+    '\\end{align}',
+  ].join('\n');
+  const twoColStarPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A', left: 264, top: 100, width: 10, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 100, top: 130, width: 30, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invStarInnerTag = refineInverseSyncTarget(twoColStarPage, 269, 105, twoColStarSrc, 1);
+  assert.equal(invStarInnerTag.line, 2);
+  assert.equal('  x &= 1 \\tag*{A} \\\\'.slice(invStarInnerTag.fromCol, invStarInnerTag.toCol), 'x');
+  assert.equal(invStarInnerTag.matchQuality, 'exact');
+
+  const invTwoColBodyA = refineInverseSyncTarget(twoColStarPage, 103, 135, twoColStarSrc, 3);
+  assert.equal(invTwoColBodyA.line, 3);
+  assert.equal('  A &= 2'.slice(invTwoColBodyA.fromCol, invTwoColBodyA.toCol), 'A');
+  assert.equal(invTwoColBodyA.matchQuality, 'exact');
+
+  const rightColLeqnoPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Left col prose words here', left: 40, top: 100, width: 236, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 320, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'x = 1', left: 390, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 390, top: 130, width: 30, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invRightColLeqno = refineInverseSyncTarget(rightColLeqnoPage, 328, 105, twoColCustomSrc, 1);
+  assert.equal(invRightColLeqno.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invRightColLeqno.fromCol, invRightColLeqno.toCol), 'x');
+  assert.equal(invRightColLeqno.matchQuality, 'exact');
+
+  // #2: Prose before opener or after closer on same line is excluded from formula matching
+  const renderedTwoPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invPostCloser = refineInverseSyncTarget(
+    renderedTwoPage,
+    244,
+    105,
+    '\\[\\opaqueMacro\\] See item 2.',
+    1,
+  );
+  assert.equal(invPostCloser.matchQuality, 'fallback');
+  assert.equal(invPostCloser.cursorCol, 0);
+
+  const invPreOpener = refineInverseSyncTarget(
+    renderedTwoPage,
+    244,
+    105,
+    'See item 2. \\[\\opaqueMacro\\]',
+    1,
+  );
+  assert.equal(invPreOpener.matchQuality, 'fallback');
+  assert.equal(invPreOpener.cursorCol, 0);
+
+  const validMathPostProseSrc = '\\[ x + y \\] See item 2.';
+  const validMathPostProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x + y', left: 240, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invValidDisplayX = refineInverseSyncTarget(
+    validMathPostProsePage,
+    242,
+    105,
+    validMathPostProseSrc,
+    1,
+  );
+  assert.equal(invValidDisplayX.line, 1);
+  assert.equal(validMathPostProseSrc.slice(invValidDisplayX.fromCol, invValidDisplayX.toCol), 'x');
+  assert.equal(invValidDisplayX.matchQuality, 'exact');
+
+  // #3: Multiline \newlength declarations across newlines/comments (while keeping comments/verbatim ignored)
+  for (const multilineDeclLines of [
+    [
+      '\\newlength',
+      '  {\\rowgap}',
+      '\\begin{align}',
+      '  \\macroProducesTwo \\\\[2\\rowgap]',
+      '  y &= b',
+      '\\end{align}',
+    ],
+    [
+      '\\newlength % comment',
+      '  % another comment',
+      '  {\\rowgap}',
+      '\\setlength',
+      '  {\\rowgap}',
+      '  {4pt}',
+      '\\begin{align}',
+      '  \\macroProducesTwo \\\\[2\\rowgap]',
+      '  y &= b',
+      '\\end{align}',
+    ],
+  ]) {
+    assert.equal(extractDeclaredLengthMacros(multilineDeclLines).has('rowgap'), true);
+    const macroLn = multilineDeclLines.findIndex((l) => l.includes('\\macroProducesTwo')) + 1;
+    const invMultilineDecl = refineInverseSyncTarget(
+      renderedTwoPage,
+      244,
+      105,
+      multilineDeclLines.join('\n'),
+      macroLn,
+    );
+    assert.equal(invMultilineDecl.line, macroLn);
+    assert.notEqual(invMultilineDecl.matchQuality, 'exact');
+  }
+
+  for (const nonDeclLines of [
+    ['% \\newlength', '  {\\alpha}'],
+    ['\\verb|\\newlength|', '  {\\alpha}'],
+    ['\\begin{verbatim}', '\\newlength', '  {\\alpha}', '\\end{verbatim}'],
+  ]) {
+    assert.equal(extractDeclaredLengthMacros(nonDeclLines).has('alpha'), false);
+  }
+});
