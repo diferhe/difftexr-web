@@ -1,10 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Compartment, EditorState } from '@codemirror/state';
-  import { EditorView, lineNumbers, highlightSpecialChars, drawSelection } from '@codemirror/view';
+  import { Annotation, Compartment, EditorState, StateEffect, StateField } from '@codemirror/state';
+  import {
+    Decoration,
+    EditorView,
+    drawSelection,
+    highlightSpecialChars,
+    lineNumbers,
+    type DecorationSet,
+  } from '@codemirror/view';
   import { defaultHighlightStyle, syntaxHighlighting, StreamLanguage } from '@codemirror/language';
   import { stex } from '@codemirror/legacy-modes/mode/stex';
   import { oneDark } from '@codemirror/theme-one-dark';
+  import type { EditorJumpTarget } from '../lib/types';
 
   interface Props {
     diffText: string;
@@ -16,7 +24,7 @@
     theme: 'light' | 'dark';
     visible?: boolean;
     canSyncToPdf?: boolean;
-    onsyncToPdf?: (compiledLine: number) => void;
+    onsyncToPdf?: (compiledLine: number, column: number) => void;
   }
 
   let {
@@ -37,6 +45,53 @@
   let showWrappedSource = $state(false);
   let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncHighlightTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncHighlightSeq = 0;
+  let scrollRequestSeq = 0;
+  let unmounted = false;
+
+  const programmaticCursor = Annotation.define<boolean>();
+  const setSyncWordHighlight = StateEffect.define<{ from: number; to: number } | null>();
+  const syncWordHighlightField = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(value, tr) {
+      let next = tr.docChanged ? Decoration.none : value.map(tr.changes);
+      let hasHighlightEffect = false;
+      for (const effect of tr.effects) {
+        if (effect.is(setSyncWordHighlight)) {
+          hasHighlightEffect = true;
+          if (
+            effect.value &&
+            Number.isFinite(effect.value.from) &&
+            Number.isFinite(effect.value.to)
+          ) {
+            const docLen = tr.state.doc.length;
+            const from = Math.max(0, Math.min(effect.value.from, docLen));
+            const to = Math.max(0, Math.min(effect.value.to, docLen));
+            next =
+              to > from
+                ? Decoration.set([
+                    Decoration.mark({
+                      class: 'cm-synctex-word-highlight',
+                      attributes: { 'data-synctex-highlight': 'true' },
+                    }).range(from, to),
+                  ])
+                : Decoration.none;
+          } else {
+            next = Decoration.none;
+          }
+        }
+      }
+      if (hasHighlightEffect) {
+        return next;
+      }
+      if (tr.selection && !tr.annotation(programmaticCursor)) {
+        return Decoration.none;
+      }
+      return next;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
 
   const themeCompartment = new Compartment();
 
@@ -51,6 +106,11 @@
       },
       '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
         backgroundColor: 'rgba(42, 120, 214, 0.18)',
+      },
+      '.cm-synctex-word-highlight': {
+        backgroundColor: 'rgba(217, 107, 31, 0.24)',
+        boxShadow: 'inset 0 0 0 1.5px rgba(217, 107, 31, 0.78)',
+        borderRadius: '2px',
       },
       '.cm-gutters': {
         backgroundColor: 'var(--bg)',
@@ -69,6 +129,11 @@
       '.cm-content': {
         padding: '8px 0',
       },
+      '.cm-synctex-word-highlight': {
+        backgroundColor: 'rgba(232, 131, 58, 0.30)',
+        boxShadow: 'inset 0 0 0 1.5px rgba(244, 162, 97, 0.82)',
+        borderRadius: '2px',
+      },
       '.cm-gutters': {
         backgroundColor: 'var(--bg)',
         borderRight: '1px solid var(--rule)',
@@ -79,6 +144,57 @@
 
   function buildThemeExtension(mode: 'light' | 'dark') {
     return mode === 'dark' ? [oneDark, darkReadOnlyTheme] : lightReadOnlyTheme;
+  }
+
+  function clearSyncHighlightTimer(): void {
+    if (syncHighlightTimer !== undefined) {
+      clearTimeout(syncHighlightTimer);
+      syncHighlightTimer = undefined;
+    }
+  }
+
+  function clearDiffSyncHighlight(targetView: EditorView | undefined = view): void {
+    syncHighlightSeq += 1;
+    clearSyncHighlightTimer();
+    if (!targetView) return;
+    const activeHighlight = targetView.state.field(syncWordHighlightField, false);
+    if (activeHighlight && activeHighlight.size > 0) {
+      targetView.dispatch({
+        effects: setSyncWordHighlight.of(null),
+        annotations: programmaticCursor.of(true),
+      });
+    }
+  }
+
+  function resolveJumpRange(
+    lineInfo: { from: number; to: number; text: string },
+    target?: EditorJumpTarget,
+  ): { cursor: number; hlFrom: number; hlTo: number } {
+    const lineLen = lineInfo.to - lineInfo.from;
+    if (target) {
+      const fromCol = Number.isFinite(target.fromCol)
+        ? Math.max(0, Math.min(Math.round(target.fromCol), lineLen))
+        : 0;
+      const toCol = Number.isFinite(target.toCol)
+        ? Math.max(fromCol, Math.min(Math.round(target.toCol), lineLen))
+        : fromCol;
+      const cursorCol = Number.isFinite(target.cursorCol)
+        ? Math.max(0, Math.min(Math.round(target.cursorCol), lineLen))
+        : fromCol;
+      return {
+        cursor: lineInfo.from + cursorCol,
+        hlFrom: lineInfo.from + fromCol,
+        hlTo: lineInfo.from + toCol,
+      };
+    }
+
+    const firstNonWs = Math.max(0, lineInfo.text.search(/\S/));
+    const cursor = lineInfo.from + firstNonWs;
+    return {
+      cursor,
+      hlFrom: cursor,
+      hlTo: lineInfo.to,
+    };
   }
 
   let displayedSource = $derived(isFragment && showWrappedSource ? compilableText : diffText);
@@ -100,6 +216,7 @@
         lineNumbers(),
         highlightSpecialChars(),
         drawSelection(),
+        syncWordHighlightField,
         EditorView.lineWrapping,
         EditorState.readOnly.of(true),
         EditorView.editable.of(false),
@@ -157,6 +274,9 @@
     });
 
     return () => {
+      unmounted = true;
+      syncHighlightSeq += 1;
+      clearSyncHighlightTimer();
       if (copyResetTimer !== undefined) {
         clearTimeout(copyResetTimer);
       }
@@ -169,6 +289,8 @@
     const nextDoc = displayedSource;
     if (!view) return;
     if (nextDoc !== view.state.doc.toString()) {
+      syncHighlightSeq += 1;
+      clearSyncHighlightTimer();
       view.dispatch({
         changes: {
           from: 0,
@@ -193,12 +315,17 @@
     }
   });
 
-  export async function scrollToLine(line: number, useWrappedIfFragment = true): Promise<void> {
+  export async function scrollToLine(
+    line: number,
+    useWrappedIfFragment = true,
+    target?: EditorJumpTarget,
+  ): Promise<void> {
+    const requestSeq = ++scrollRequestSeq;
     if (isFragment && useWrappedIfFragment && !showWrappedSource) {
       showWrappedSource = true;
       await tick();
     }
-    if (!view) return;
+    if (unmounted || !view || scrollRequestSeq !== requestSeq) return;
     const expected = isFragment && showWrappedSource ? compilableText : diffText;
     if (expected !== view.state.doc.toString()) {
       view.dispatch({
@@ -210,22 +337,46 @@
       });
     }
     const totalLines = view.state.doc.lines;
-    const clamped = Math.max(1, Math.min(Math.floor(line), totalLines));
+    const safeLine = Number.isFinite(line) ? Math.floor(line) : 1;
+    const clamped = Math.max(1, Math.min(safeLine, totalLines));
     const lineInfo = view.state.doc.line(clamped);
-    view.dispatch({
-      selection: { anchor: lineInfo.from, head: lineInfo.to },
-      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+    const { cursor, hlFrom, hlTo } = resolveJumpRange(lineInfo, target);
+
+    syncHighlightSeq += 1;
+    const activeSeq = syncHighlightSeq;
+    clearSyncHighlightTimer();
+
+    const targetView = view;
+    targetView.dispatch({
+      selection: { anchor: cursor, head: cursor },
+      effects: [
+        EditorView.scrollIntoView(cursor, { y: 'center' }),
+        setSyncWordHighlight.of(hlTo > hlFrom ? { from: hlFrom, to: hlTo } : null),
+      ],
+      annotations: programmaticCursor.of(true),
     });
-    view.focus();
+    targetView.focus();
+
+    if (hlTo > hlFrom) {
+      syncHighlightTimer = setTimeout(() => {
+        syncHighlightTimer = undefined;
+        if (unmounted || syncHighlightSeq !== activeSeq || view !== targetView) {
+          return;
+        }
+        clearDiffSyncHighlight(targetView);
+      }, 2600);
+    }
   }
 
   function syncDiffLine(pos?: number): void {
     if (!canSyncToPdf || !onsyncToPdf || !displayedSource || !view) return;
     const targetPos = pos ?? view.state.selection.main.head;
-    const displayedLine = view.state.doc.lineAt(targetPos).number;
+    const lineInfo = view.state.doc.lineAt(targetPos);
+    const displayedLine = lineInfo.number;
+    const column = targetPos - lineInfo.from;
     const compiledLine =
       isFragment && !showWrappedSource ? displayedLine + wrapperHeaderLines : displayedLine;
-    onsyncToPdf(compiledLine);
+    onsyncToPdf(compiledLine, column);
   }
 
   async function copySource(): Promise<void> {

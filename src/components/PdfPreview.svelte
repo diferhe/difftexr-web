@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
+    getPdfPageTextData,
     getPdfPageViewport,
     loadPdfDocument,
     renderPdfPage,
@@ -11,7 +12,13 @@
   } from '../lib/pdf';
   import { computeGentleScrollTarget } from '../lib/live-preview';
   import { syncTexRectToViewportRect, viewportPointToSyncTexPoint } from '../lib/synctex';
-  import type { BusyTexStage, SyncTexRect } from '../lib/types';
+  import type {
+    BusyTexStage,
+    PdfInverseSyncPayload,
+    PdfPageTextData,
+    PdfSyncHighlight,
+    SyncTexRect,
+  } from '../lib/types';
 
   interface Props {
     pdfData: Uint8Array | null;
@@ -30,12 +37,12 @@
     liveErrorLabel?: string;
     pageMediaBoxes?: Array<[number, number, number, number] | null>;
     mediaBoxesIncomplete?: boolean;
-    syncHighlight?: { page: number; rects: SyncTexRect[]; id: number; subtle?: boolean } | null;
+    syncHighlight?: PdfSyncHighlight | null;
     onopenDiagnostics?: () => void;
     onretryCompile?: () => void;
     ontoggleLiveFollow?: (enabled: boolean) => void;
     onpdfLoaded?: (id: number) => void;
-    oninverseSync?: (page: number, xPt: number, yPt: number, fromKeyboard?: boolean) => void;
+    oninverseSync?: (payload: PdfInverseSyncPayload) => void;
   }
 
   let {
@@ -71,6 +78,7 @@
   let viewportEl: HTMLDivElement | undefined = $state();
   const frameEls: Record<number, HTMLDivElement | undefined> = {};
   const canvasEls: Record<number, HTMLCanvasElement | undefined> = {};
+  const textLayerEls: Record<number, HTMLDivElement | undefined> = {};
 
   let pageCount = $state(0);
   let basePageWidth = $state(612);
@@ -92,6 +100,7 @@
 
   const nearPages = new Set<number>();
   const renderedScaleByPage = new Map<number, number>();
+  const pageTextDataCache = new Map<number, PdfPageTextData>();
   const failedPages = new Set<number>();
   const measuredViewportPages = new Set<number>();
   const inFlightRenders = new Map<number, { scale: number; handle: PdfRenderHandle }>();
@@ -109,6 +118,7 @@
     rects: ReadonlyArray<SyncTexRect>;
     gentle?: boolean;
     gentleSeq?: number;
+    viewportRect?: SyncTexRect;
   } | null = null;
   let activeSyncAnchor: {
     pdfId: number;
@@ -117,6 +127,7 @@
     rects: ReadonlyArray<SyncTexRect>;
     gentle?: boolean;
     gentleSeq?: number;
+    viewportRect?: SyncTexRect;
     expiresAt: number;
   } | null = null;
   let reloadScrollAnchor: {
@@ -192,6 +203,7 @@
     }
     renderedScaleByPage.delete(pageNum);
     delete renderedPageScales[pageNum];
+    textLayerEls[pageNum]?.replaceChildren();
     const canvas = canvasEls[pageNum];
     if (canvas && (canvas.width > 0 || canvas.height > 0)) {
       canvas.width = 0;
@@ -281,7 +293,7 @@
         continue;
       }
 
-      const handle = renderPdfPage(doc, pageNum, canvas, targetScale);
+      const handle = renderPdfPage(doc, pageNum, canvas, targetScale, textLayerEls[pageNum]);
       inFlightRenders.set(pageNum, { scale: targetScale, handle });
 
       void handle.promise
@@ -299,6 +311,9 @@
           if (!res.cancelled) {
             renderedScaleByPage.set(pageNum, targetScale);
             renderedPageScales[pageNum] = targetScale;
+            if (res.textData) {
+              pageTextDataCache.set(pageNum, res.textData);
+            }
             if (res.baseViewport && res.baseViewport.width > 0 && res.baseViewport.height > 0) {
               measuredViewportPages.add(pageNum);
               const prevVp = pageBaseViewports[pageNum - 1];
@@ -343,7 +358,13 @@
                   !isStale &&
                   visible
                 ) {
-                  scrollFrameRectIntoView(anchor.page, anchor.rects, 'auto', Boolean(anchor.gentle));
+                  scrollFrameRectIntoView(
+                    anchor.page,
+                    anchor.rects,
+                    'auto',
+                    Boolean(anchor.gentle),
+                    anchor.viewportRect,
+                  );
                 }
               });
             } else if (
@@ -547,6 +568,7 @@
         cancelAllInFlightRenders();
         nearPages.clear();
         renderedScaleByPage.clear();
+        pageTextDataCache.clear();
         failedPages.clear();
         measuredViewportPages.clear();
         failedBucketKey = '';
@@ -620,6 +642,7 @@
             nearPages.add(p);
           }
           renderedScaleByPage.clear();
+          pageTextDataCache.clear();
           failedPages.clear();
           measuredViewportPages.clear();
           for (const p of preMeasured.keys()) {
@@ -670,6 +693,7 @@
             ) {
               void scrollToSyncTarget(queued.page, queued.rects, queued.pdfId, {
                 gentle: queued.gentle,
+                viewportRect: queued.viewportRect,
               });
             }
           } else if (anchor && !activeSyncAnchor && visible && userScrollGen === startUserScrollGen) {
@@ -733,6 +757,10 @@
     }
   });
 
+  function measureViewportWidth(vp: HTMLDivElement | undefined): number {
+    return vp ? Math.round(vp.clientWidth) : 0;
+  }
+
   $effect(() => {
     const ver = docVersion;
     const isVis = visible;
@@ -743,11 +771,9 @@
         cancelAllInFlightRenders();
         return;
       }
-      if (vp) {
-        const w = vp.clientWidth;
-        if (w > 40) {
-          containerWidth = w;
-        }
+      const w = measureViewportWidth(vp);
+      if (w > 40 && containerWidth !== w) {
+        containerWidth = w;
       }
       if (ver > 0 && currentDoc && pageCount > 0) {
         void setupPageObserver();
@@ -768,18 +794,22 @@
   });
 
   onMount(() => {
-    if (viewportEl && viewportEl.clientWidth > 40) {
-      containerWidth = viewportEl.clientWidth;
+    const initialW = measureViewportWidth(viewportEl);
+    if (initialW > 40) {
+      containerWidth = initialW;
     }
 
-    const resizeObserver = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? 0;
-      if (width <= 40) return;
+    const resizeObserver = new ResizeObserver(() => {
+      const width = measureViewportWidth(viewportEl);
+      if (width <= 40 || width === containerWidth) return;
       if (resizeTimer !== undefined) {
         clearTimeout(resizeTimer);
       }
       resizeTimer = setTimeout(() => {
-        containerWidth = Math.round(width);
+        const latestW = measureViewportWidth(viewportEl);
+        if (latestW > 40 && latestW !== containerWidth) {
+          containerWidth = latestW;
+        }
       }, 80);
     });
 
@@ -891,18 +921,78 @@
     };
   }
 
+  /**
+   * Resolve cached or on-demand unscaled text span geometry, base viewport, and MediaBox for a page.
+   */
+  export async function getPageTextContext(pageNum: number): Promise<{
+    textData: PdfPageTextData | null;
+    baseViewport: PageViewport | null;
+    mediaBox: [number, number, number, number] | null;
+  } | null> {
+    if (unmounted || !currentDoc || loadedPdfId <= 0 || pageNum < 1 || pageNum > pageCount) {
+      return null;
+    }
+    const doc = currentDoc;
+    const activeId = loadedPdfId;
+    let textData = pageTextDataCache.get(pageNum) ?? null;
+    let baseViewport = measuredViewportPages.has(pageNum)
+      ? (pageBaseViewports[pageNum - 1] ?? null)
+      : null;
+
+    if (!textData || !baseViewport) {
+      try {
+        const fetched = await getPdfPageTextData(doc, pageNum);
+        if (unmounted || currentDoc !== doc || loadedPdfId !== activeId) {
+          return null;
+        }
+        textData = fetched.textData;
+        baseViewport = fetched.baseViewport;
+        pageTextDataCache.set(pageNum, fetched.textData);
+        if (fetched.baseViewport.width > 0 && fetched.baseViewport.height > 0) {
+          measuredViewportPages.add(pageNum);
+          const prevVp = pageBaseViewports[pageNum - 1];
+          if (!viewportsMatch(prevVp, fetched.baseViewport)) {
+            pageBaseViewports[pageNum - 1] = fetched.baseViewport;
+          }
+          const prevSize = pageBaseSizes[pageNum - 1];
+          if (
+            !prevSize ||
+            Math.abs(prevSize.width - fetched.baseViewport.width) > 0.5 ||
+            Math.abs(prevSize.height - fetched.baseViewport.height) > 0.5
+          ) {
+            pageBaseSizes[pageNum - 1] = {
+              width: fetched.baseViewport.width,
+              height: fetched.baseViewport.height,
+            };
+          }
+        }
+      } catch {
+        if (unmounted || currentDoc !== doc || loadedPdfId !== activeId) {
+          return null;
+        }
+      }
+    }
+
+    return {
+      textData,
+      baseViewport,
+      mediaBox: getPageMediaBox(pageNum),
+    };
+  }
+
   function convertFramePointToSyncTex(
     pageNum: number,
     offsetX: number,
     offsetY: number,
     frameWidth: number,
     frameHeight: number,
-  ): { xPt: number; yPt: number } {
+  ): { xPt: number; yPt: number; vpX: number; vpY: number } {
     const baseVp = pageBaseViewports[pageNum - 1];
     if (baseVp && frameWidth > 0 && frameHeight > 0) {
       const vpX = (offsetX / frameWidth) * baseVp.width;
       const vpY = (offsetY / frameHeight) * baseVp.height;
-      return viewportPointToSyncTexPoint(vpX, vpY, baseVp, getPageMediaBox(pageNum));
+      const pt = viewportPointToSyncTexPoint(vpX, vpY, baseVp, getPageMediaBox(pageNum));
+      return { xPt: pt.xPt, yPt: pt.yPt, vpX, vpY };
     }
     const baseSize = pageBaseSizes[pageNum - 1] ?? {
       width: basePageWidth,
@@ -910,9 +1000,15 @@
     };
     const scaleX = frameWidth > 0 ? frameWidth / baseSize.width : effectiveScale;
     const scaleY = frameHeight > 0 ? frameHeight / baseSize.height : effectiveScale;
+    const safeScaleX = scaleX > 0 ? scaleX : effectiveScale;
+    const safeScaleY = scaleY > 0 ? scaleY : effectiveScale;
+    const vpX = offsetX / safeScaleX;
+    const vpY = offsetY / safeScaleY;
     return {
-      xPt: offsetX / (scaleX > 0 ? scaleX : effectiveScale),
-      yPt: offsetY / (scaleY > 0 ? scaleY : effectiveScale),
+      xPt: vpX,
+      yPt: vpY,
+      vpX,
+      vpY,
     };
   }
 
@@ -931,14 +1027,14 @@
     const bounds = frame.getBoundingClientRect();
     if (bounds.width <= 0 || bounds.height <= 0) return;
 
-    const { xPt, yPt } = convertFramePointToSyncTex(
+    const { xPt, yPt, vpX, vpY } = convertFramePointToSyncTex(
       pageNum,
       event.clientX - bounds.left,
       event.clientY - bounds.top,
       bounds.width,
       bounds.height,
     );
-    oninverseSync(pageNum, xPt, yPt, false);
+    oninverseSync({ page: pageNum, xPt, yPt, vpX, vpY, fromKeyboard: false });
   }
 
   function syncPageCenterToSource(pageNum: number): void {
@@ -972,14 +1068,14 @@
       }
     }
 
-    const { xPt, yPt } = convertFramePointToSyncTex(
+    const { xPt, yPt, vpX, vpY } = convertFramePointToSyncTex(
       pageNum,
       offsetX,
       offsetY,
       bounds.width,
       bounds.height,
     );
-    oninverseSync(pageNum, xPt, yPt, true);
+    oninverseSync({ page: pageNum, xPt, yPt, vpX, vpY, fromKeyboard: true });
   }
 
   function findBestVisiblePage(): number | null {
@@ -1014,6 +1110,7 @@
     rects: ReadonlyArray<SyncTexRect>,
     behavior: ScrollBehavior,
     gentle = false,
+    viewportRect?: SyncTexRect,
   ): void {
     const vp = viewportEl;
     const frame = frameEls[page];
@@ -1021,7 +1118,16 @@
 
     const vpRect = vp.getBoundingClientRect();
     const frameRect = frame.getBoundingClientRect();
-    const targetBox = rects.length > 0 ? transformRectForPage(rects[0], page) : null;
+    const targetBox = viewportRect
+      ? {
+          left: viewportRect.left * effectiveScale,
+          top: viewportRect.top * effectiveScale,
+          width: viewportRect.width * effectiveScale,
+          height: viewportRect.height * effectiveScale,
+        }
+      : rects.length > 0
+        ? transformRectForPage(rects[0], page)
+        : null;
 
     if (gentle && vp.clientHeight > 0 && vp.clientWidth > 0) {
       const boxTopInVp =
@@ -1083,7 +1189,7 @@
     page: number,
     rects: ReadonlyArray<SyncTexRect>,
     targetPdfId?: number,
-    scrollOpts?: { gentle?: boolean },
+    scrollOpts?: { gentle?: boolean; viewportRect?: SyncTexRect },
   ): Promise<void> {
     if (unmounted || !visible || isStale) {
       return;
@@ -1096,7 +1202,14 @@
     reloadScrollAnchor = null;
 
     if (targetPdfId !== undefined && loadedPdfId !== targetPdfId) {
-      pendingSyncTarget = { pdfId: targetPdfId, page, rects, gentle, gentleSeq: myGentleSeq };
+      pendingSyncTarget = {
+        pdfId: targetPdfId,
+        page,
+        rects,
+        gentle,
+        gentleSeq: myGentleSeq,
+        viewportRect: scrollOpts?.viewportRect,
+      };
       return;
     }
 
@@ -1181,9 +1294,10 @@
       rects,
       gentle,
       gentleSeq: gentle ? myGentleSeq : undefined,
+      viewportRect: scrollOpts?.viewportRect,
       expiresAt: Date.now() + 2500,
     };
-    scrollFrameRectIntoView(page, rects, 'smooth', gentle);
+    scrollFrameRectIntoView(page, rects, 'smooth', gentle, scrollOpts?.viewportRect);
   }
 </script>
 
@@ -1374,61 +1488,102 @@
           }}
           {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
           {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
+          {@const pageUserUnit = pageBaseViewports[pageNum - 1]?.userUnit ?? 1}
           {@const isPageSyncReady = Boolean(
             hasSyncTex &&
               loadedPdfId > 0 &&
               loadedPdfId === pdfId &&
               renderedPageScales[pageNum] === effectiveScale,
           )}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
           <div
             bind:this={frameEls[pageNum]}
             class="pdf-page-frame"
             class:synctex-ready={isPageSyncReady}
             data-page={pageNum}
-            role="button"
+            role="region"
             tabindex={isPageSyncReady ? 0 : -1}
-            aria-disabled={!isPageSyncReady ? 'true' : undefined}
             aria-label={isPageSyncReady
               ? `PDF page ${pageNum}. Double-click, Ctrl/Cmd-click, or press Enter to jump to LaTeX source`
               : `PDF page ${pageNum}`}
             style:width={`${frameW}px`}
             style:height={`${frameH}px`}
+            style:--scale-factor={effectiveScale}
+            style:--user-unit={pageUserUnit}
+            style:--total-scale-factor={effectiveScale * pageUserUnit}
+            style:--scale-round-x="1px"
+            style:--scale-round-y="1px"
             title={isPageSyncReady
               ? 'Double-click, Ctrl/Cmd-click, or press Enter to jump to LaTeX source'
               : undefined}
-            ondblclick={(e) => handlePageSyncEvent(pageNum, e)}
+            ondblclick={(e) => {
+              if (!isPageSyncReady || !oninverseSync || e.shiftKey) return;
+              e.preventDefault();
+              window.getSelection()?.removeAllRanges();
+              handlePageSyncEvent(pageNum, e);
+            }}
             onclick={(e) => {
-              if (e.ctrlKey || e.metaKey) {
+              if ((e.ctrlKey || e.metaKey) && isPageSyncReady && oninverseSync) {
                 e.preventDefault();
+                window.getSelection()?.removeAllRanges();
                 handlePageSyncEvent(pageNum, e);
               }
             }}
             onkeydown={(e) => {
-              if (!isPageSyncReady) return;
-              if (e.key === 'Enter' || e.key === ' ') {
+              if (!isPageSyncReady || !oninverseSync) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                syncPageCenterToSource(pageNum);
+              } else if (e.key === ' ' && !window.getSelection()?.toString()) {
                 e.preventDefault();
                 syncPageCenterToSource(pageNum);
               }
             }}
           >
             <canvas bind:this={canvasEls[pageNum]} class="pdf-canvas"></canvas>
-            {#if hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && syncHighlight && syncHighlight.page === pageNum && syncHighlight.rects.length > 0}
-              {#key syncHighlight.id}
-                <div class="synctex-overlay" aria-hidden="true">
-                  {#each syncHighlight.rects as r, idx (idx)}
-                    {@const vr = transformRectForPage(r, pageNum)}
-                    <div
-                      class="synctex-highlight-box"
-                      class:subtle={Boolean(syncHighlight.subtle)}
-                      data-testid="synctex-highlight"
-                      style:left={`${vr.left}px`}
-                      style:top={`${vr.top}px`}
-                      style:width={`${vr.width}px`}
-                      style:height={`${vr.height}px`}
-                    ></div>
-                  {/each}
-                </div>
-              {/key}
+            <div
+              bind:this={textLayerEls[pageNum]}
+              class="pdf-text-layer textLayer"
+              data-testid="pdf-text-layer"
+            ></div>
+            {#if hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && syncHighlight && syncHighlight.page === pageNum}
+              {@const hlBox = syncHighlight.viewportRect
+                ? {
+                    left: syncHighlight.viewportRect.left * effectiveScale,
+                    top: syncHighlight.viewportRect.top * effectiveScale,
+                    width: syncHighlight.viewportRect.width * effectiveScale,
+                    height: syncHighlight.viewportRect.height * effectiveScale,
+                  }
+                : syncHighlight.rects.length > 0
+                  ? transformRectForPage(syncHighlight.rects[0], pageNum)
+                  : null}
+              {#if hlBox || syncHighlight.caret}
+                {#key syncHighlight.id}
+                  <div class="synctex-overlay" aria-hidden="true">
+                    {#if hlBox}
+                      <div
+                        class="synctex-highlight-box"
+                        class:subtle={Boolean(syncHighlight.subtle)}
+                        data-testid="synctex-highlight"
+                        style:left={`${hlBox.left}px`}
+                        style:top={`${hlBox.top}px`}
+                        style:width={`${hlBox.width}px`}
+                        style:height={`${hlBox.height}px`}
+                      ></div>
+                    {/if}
+                    {#if syncHighlight.caret}
+                      <div
+                        class="synctex-caret"
+                        class:subtle={Boolean(syncHighlight.subtle)}
+                        data-testid="synctex-caret"
+                        style:left={`${syncHighlight.caret.x * effectiveScale}px`}
+                        style:top={`${syncHighlight.caret.top * effectiveScale}px`}
+                        style:height={`${Math.max(10, syncHighlight.caret.height * effectiveScale)}px`}
+                      ></div>
+                    {/if}
+                  </div>
+                {/key}
+              {/if}
             {/if}
           </div>
         {/each}
@@ -1587,6 +1742,7 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+    scrollbar-gutter: stable;
     padding: 16px;
     display: flex;
     flex-direction: column;
@@ -1630,9 +1786,89 @@
     outline-offset: 2px;
   }
 
+  .pdf-text-layer {
+    --csstools-color-scheme--light: initial;
+    color-scheme: only light;
+    position: absolute;
+    text-align: initial;
+    inset: 0;
+    overflow: clip;
+    opacity: 1;
+    line-height: 1;
+    -webkit-text-size-adjust: none;
+    -moz-text-size-adjust: none;
+    text-size-adjust: none;
+    forced-color-adjust: none;
+    transform-origin: 0 0;
+    caret-color: CanvasText;
+    z-index: 2;
+    --min-font-size: 1;
+    --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+    --min-font-size-inv: calc(1 / var(--min-font-size));
+  }
+
+  .pdf-text-layer:global([data-main-rotation='90']) {
+    transform: rotate(90deg) translateY(-100%);
+  }
+
+  .pdf-text-layer:global([data-main-rotation='180']) {
+    transform: rotate(180deg) translate(-100%, -100%);
+  }
+
+  .pdf-text-layer:global([data-main-rotation='270']) {
+    transform: rotate(270deg) translateX(-100%);
+  }
+
+  .pdf-text-layer :global(span),
+  .pdf-text-layer :global(br) {
+    color: transparent;
+    position: absolute;
+    white-space: pre;
+    cursor: text;
+    transform-origin: 0% 0%;
+  }
+
+  .pdf-text-layer > :global(:not(.markedContent)),
+  .pdf-text-layer :global(.markedContent span:not(.markedContent)) {
+    z-index: 1;
+    --font-height: 0;
+    font-size: calc(var(--text-scale-factor) * var(--font-height));
+    --scale-x: 1;
+    --rotate: 0deg;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+  }
+
+  .pdf-text-layer :global(.markedContent) {
+    display: contents;
+  }
+
+  .pdf-text-layer :global(span[role='img']) {
+    -webkit-user-select: none;
+    -moz-user-select: none;
+    user-select: none;
+    cursor: default;
+  }
+
+  .pdf-text-layer :global(::-moz-selection) {
+    background: rgba(42, 120, 214, 0.28);
+  }
+
+  .pdf-text-layer :global(::selection) {
+    background: rgba(42, 120, 214, 0.28);
+  }
+
+  .pdf-text-layer :global(br::-moz-selection) {
+    background: transparent;
+  }
+
+  .pdf-text-layer :global(br::selection) {
+    background: transparent;
+  }
+
   .synctex-overlay {
     position: absolute;
     inset: 0;
+    z-index: 3;
     pointer-events: none;
   }
 
@@ -1648,6 +1884,87 @@
     background: rgba(42, 120, 214, 0.14);
     box-shadow: 0 0 0 1px rgba(42, 120, 214, 0.45);
     animation: synctex-subtle-fade 2.6s ease-out forwards;
+  }
+
+  .synctex-caret {
+    position: absolute;
+    width: 2px;
+    margin-left: -1px;
+    border-radius: 1px;
+    background: #d96b1f;
+    box-shadow: 0 0 6px rgba(217, 107, 31, 0.72);
+    animation: synctex-caret-pulse 2.6s ease-out forwards;
+  }
+
+  .synctex-caret::before {
+    content: '';
+    position: absolute;
+    top: -2.5px;
+    left: 50%;
+    width: 5px;
+    height: 5px;
+    transform: translateX(-50%);
+    border-radius: 50%;
+    background: inherit;
+    box-shadow: 0 0 4px rgba(217, 107, 31, 0.65);
+  }
+
+  .synctex-caret.subtle {
+    background: #2a78d6;
+    box-shadow: 0 0 5px rgba(42, 120, 214, 0.55);
+    animation: synctex-caret-subtle-fade 2.6s ease-out forwards;
+  }
+
+  .synctex-caret.subtle::before {
+    box-shadow: 0 0 4px rgba(42, 120, 214, 0.5);
+  }
+
+  @keyframes synctex-caret-pulse {
+    0% {
+      opacity: 0;
+      transform: scaleY(0.88);
+      background: #2a78d6;
+      box-shadow: 0 0 7px rgba(42, 120, 214, 0.85);
+    }
+    12% {
+      opacity: 1;
+      transform: scaleY(1);
+      background: #d96b1f;
+      box-shadow: 0 0 6px rgba(217, 107, 31, 0.75);
+    }
+    28% {
+      opacity: 0.45;
+    }
+    42% {
+      opacity: 1;
+    }
+    58% {
+      opacity: 0.55;
+    }
+    74% {
+      opacity: 1;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+
+  @keyframes synctex-caret-subtle-fade {
+    0% {
+      opacity: 0.95;
+    }
+    35% {
+      opacity: 0.55;
+    }
+    55% {
+      opacity: 0.9;
+    }
+    75% {
+      opacity: 0.75;
+    }
+    100% {
+      opacity: 0;
+    }
   }
 
   @keyframes synctex-subtle-fade {

@@ -1,8 +1,15 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { basicSetup } from 'codemirror';
-  import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
-  import { EditorView } from '@codemirror/view';
+  import {
+    Annotation,
+    Compartment,
+    EditorState,
+    StateEffect,
+    StateField,
+    Transaction,
+  } from '@codemirror/state';
+  import { Decoration, EditorView, type DecorationSet } from '@codemirror/view';
   import { StreamLanguage } from '@codemirror/language';
   import { stex } from '@codemirror/legacy-modes/mode/stex';
   import { oneDark } from '@codemirror/theme-one-dark';
@@ -11,7 +18,7 @@
     normalizeProjectPath,
     validateProjectLimits,
   } from '../lib/archive';
-  import type { ProjectFile, ProjectTree } from '../lib/types';
+  import type { EditorJumpTarget, ProjectFile, ProjectTree } from '../lib/types';
   import ProjectFileBar from './ProjectFileBar.svelte';
 
   interface Props {
@@ -29,8 +36,8 @@
     onclearImportNotice?: () => void;
     onselectFile: (path: string) => void;
     oneditText: (path: string, nextText: string) => boolean;
-    onsyncToPdf?: (path: string, line: number) => void;
-    oncursorChange?: (path: string, line: number, fromEdit: boolean) => void;
+    onsyncToPdf?: (path: string, line: number, column: number) => void;
+    oncursorChange?: (path: string, line: number, column: number, fromEdit: boolean) => void;
     onaddFile: (
       file: ProjectFile,
       expectedProjectKey?: number,
@@ -194,6 +201,48 @@
 
   const externalSync = Annotation.define<boolean>();
   const programmaticCursor = Annotation.define<boolean>();
+  const setSyncWordHighlight = StateEffect.define<{ from: number; to: number } | null>();
+  const syncWordHighlightField = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(value, tr) {
+      let next = tr.docChanged ? Decoration.none : value.map(tr.changes);
+      let hasHighlightEffect = false;
+      for (const effect of tr.effects) {
+        if (effect.is(setSyncWordHighlight)) {
+          hasHighlightEffect = true;
+          if (
+            effect.value &&
+            Number.isFinite(effect.value.from) &&
+            Number.isFinite(effect.value.to)
+          ) {
+            const docLen = tr.state.doc.length;
+            const from = Math.max(0, Math.min(effect.value.from, docLen));
+            const to = Math.max(0, Math.min(effect.value.to, docLen));
+            next =
+              to > from
+                ? Decoration.set([
+                    Decoration.mark({
+                      class: 'cm-synctex-word-highlight',
+                      attributes: { 'data-synctex-highlight': 'true' },
+                    }).range(from, to),
+                  ])
+                : Decoration.none;
+          } else {
+            next = Decoration.none;
+          }
+        }
+      }
+      if (hasHighlightEffect) {
+        return next;
+      }
+      if (tr.selection && !tr.annotation(programmaticCursor) && !tr.annotation(externalSync)) {
+        return Decoration.none;
+      }
+      return next;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+
   const themeCompartment = new Compartment();
   const languageCompartment = new Compartment();
   const handledDropEvents = new WeakSet<Event>();
@@ -210,6 +259,8 @@
   let lastReportedCursorKey = '';
   let loadedProjectKey = -1;
   let unmounted = false;
+  let syncHighlightTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncHighlightSeq = 0;
   const fileStates = new Map<string, EditorState>();
   const pathOpTokens = new Map<string, number>();
   const utf8CheckEncoder = new TextEncoder();
@@ -242,6 +293,11 @@
       '.cm-activeLine': {
         backgroundColor: 'rgba(20, 23, 28, 0.035)',
       },
+      '.cm-synctex-word-highlight': {
+        backgroundColor: 'rgba(217, 107, 31, 0.24)',
+        boxShadow: 'inset 0 0 0 1.5px rgba(217, 107, 31, 0.78)',
+        borderRadius: '2px',
+      },
       '.cm-gutters': {
         backgroundColor: 'var(--bg)',
         color: 'var(--muted)',
@@ -262,6 +318,11 @@
       },
       '.cm-content': {
         padding: '8px 0',
+      },
+      '.cm-synctex-word-highlight': {
+        backgroundColor: 'rgba(232, 131, 58, 0.30)',
+        boxShadow: 'inset 0 0 0 1.5px rgba(244, 162, 97, 0.82)',
+        borderRadius: '2px',
       },
       '.cm-gutters': {
         backgroundColor: 'var(--bg)',
@@ -329,6 +390,75 @@
     onimportDataTransfer(dt);
   }
 
+  function clearSyncHighlightTimer(): void {
+    if (syncHighlightTimer !== undefined) {
+      clearTimeout(syncHighlightTimer);
+      syncHighlightTimer = undefined;
+    }
+  }
+
+  function clearEditorSyncHighlight(targetView: EditorView | undefined = view): void {
+    syncHighlightSeq += 1;
+    clearSyncHighlightTimer();
+    if (!targetView) return;
+    const activeHighlight = targetView.state.field(syncWordHighlightField, false);
+    if (activeHighlight && activeHighlight.size > 0) {
+      targetView.dispatch({
+        effects: setSyncWordHighlight.of(null),
+        annotations: [
+          externalSync.of(true),
+          programmaticCursor.of(true),
+          Transaction.addToHistory.of(false),
+        ],
+      });
+      if (editorLoadedPath && targetView === view) {
+        fileStates.set(editorLoadedPath, targetView.state);
+      }
+    }
+  }
+
+  function lineAndColumnAt(
+    state: EditorState,
+    pos: number = state.selection.main.head,
+  ): { line: number; column: number } {
+    const lineInfo = state.doc.lineAt(pos);
+    return {
+      line: lineInfo.number,
+      column: pos - lineInfo.from,
+    };
+  }
+
+  function resolveJumpRange(
+    lineInfo: { from: number; to: number; text: string },
+    target?: EditorJumpTarget,
+  ): { cursor: number; hlFrom: number; hlTo: number } {
+    const lineLen = lineInfo.to - lineInfo.from;
+    if (target) {
+      const fromCol = Number.isFinite(target.fromCol)
+        ? Math.max(0, Math.min(Math.round(target.fromCol), lineLen))
+        : 0;
+      const toCol = Number.isFinite(target.toCol)
+        ? Math.max(fromCol, Math.min(Math.round(target.toCol), lineLen))
+        : fromCol;
+      const cursorCol = Number.isFinite(target.cursorCol)
+        ? Math.max(0, Math.min(Math.round(target.cursorCol), lineLen))
+        : fromCol;
+      return {
+        cursor: lineInfo.from + cursorCol,
+        hlFrom: lineInfo.from + fromCol,
+        hlTo: lineInfo.from + toCol,
+      };
+    }
+
+    const firstNonWs = Math.max(0, lineInfo.text.search(/\S/));
+    const cursor = lineInfo.from + firstNonWs;
+    return {
+      cursor,
+      hlFrom: cursor,
+      hlTo: lineInfo.to,
+    };
+  }
+
   function createEditorState(doc: string, filePath: string, mode: 'light' | 'dark'): EditorState {
     return EditorState.create({
       doc,
@@ -349,8 +479,8 @@
               editorView.posAtCoords({ x: event.clientX, y: event.clientY }, false) ??
               editorView.state.selection.main.head;
             event.preventDefault();
-            const line = editorView.state.doc.lineAt(pos).number;
-            onsyncToPdf(activeFile?.path ?? filePath, line);
+            const lineInfo = editorView.state.doc.lineAt(pos);
+            onsyncToPdf(activeFile?.path ?? filePath, lineInfo.number, pos - lineInfo.from);
             return true;
           },
           keydown(event, editorView) {
@@ -366,8 +496,9 @@
               return false;
             }
             event.preventDefault();
-            const line = editorView.state.doc.lineAt(editorView.state.selection.main.head).number;
-            onsyncToPdf(activeFile?.path ?? filePath, line);
+            const headPos = editorView.state.selection.main.head;
+            const lineInfo = editorView.state.doc.lineAt(headPos);
+            onsyncToPdf(activeFile?.path ?? filePath, lineInfo.number, headPos - lineInfo.from);
             return true;
           },
           dragover(event) {
@@ -386,6 +517,7 @@
           },
         }),
         basicSetup,
+        syncWordHighlightField,
         EditorView.lineWrapping,
         EditorView.contentAttributes.of({
           'aria-label': `${title} source editor`,
@@ -434,11 +566,14 @@
             acceptedEdit &&
             (update.docChanged || update.selectionSet)
           ) {
-            const line = update.state.doc.lineAt(update.state.selection.main.head).number;
-            const cursorKey = `${current.path}:${line}`;
+            const pos = update.state.selection.main.head;
+            const lineInfo = update.state.doc.lineAt(pos);
+            const line = lineInfo.number;
+            const column = pos - lineInfo.from;
+            const cursorKey = `${current.path}:${line}:${column}`;
             if (update.docChanged || cursorKey !== lastReportedCursorKey) {
               lastReportedCursorKey = cursorKey;
-              oncursorChange?.(current.path, line, update.docChanged);
+              oncursorChange?.(current.path, line, column, update.docChanged);
             }
           }
         }),
@@ -451,6 +586,7 @@
 
     const switchedFile = editorLoadedPath !== filePath;
     if (editorLoadedPath && switchedFile) {
+      clearEditorSyncHighlight(view);
       const stillValidPrev = project.files.some(
         (f) => f.path === editorLoadedPath && f.kind === 'text',
       );
@@ -471,6 +607,7 @@
         effects: [
           themeCompartment.reconfigure(buildThemeExtension(theme)),
           languageCompartment.reconfigure(buildLanguageExtension(filePath)),
+          setSyncWordHighlight.of(null),
         ],
         ...(currentText !== expectedText
           ? {
@@ -513,6 +650,8 @@
 
     return () => {
       unmounted = true;
+      syncHighlightSeq += 1;
+      clearSyncHighlightTimer();
       fileStates.clear();
       pathOpTokens.clear();
       view?.destroy();
@@ -529,6 +668,7 @@
     if (!view) return;
 
     if (loadedProjectKey !== key) {
+      clearEditorSyncHighlight(view);
       loadedProjectKey = key;
       fileStates.clear();
       pathOpTokens.clear();
@@ -549,12 +689,16 @@
 
     if (!file || file.kind !== 'text') {
       if (editorLoadedPath) {
+        clearEditorSyncHighlight(view);
         const stillValidPrev = files.some(
           (f) => f.path === editorLoadedPath && f.kind === 'text',
         );
         if (stillValidPrev) {
           fileStates.set(editorLoadedPath, view.state);
         }
+      } else {
+        syncHighlightSeq += 1;
+        clearSyncHighlightTimer();
       }
       editorLoadedPath = '';
       return;
@@ -568,6 +712,8 @@
 
     const currentText = view.state.doc.toString();
     if (nextText !== currentText) {
+      syncHighlightSeq += 1;
+      clearSyncHighlightTimer();
       view.dispatch({
         changes: {
           from: 0,
@@ -613,10 +759,11 @@
     };
   });
 
-  export function scrollToLine(line: number): void {
+  export function scrollToLine(line: number, target?: EditorJumpTarget): void {
     if (!view || !activeFile || activeFile.kind !== 'text') return;
 
     if (loadedProjectKey !== projectKey) {
+      clearEditorSyncHighlight(view);
       loadedProjectKey = projectKey;
       fileStates.clear();
       editorLoadedPath = '';
@@ -640,48 +787,60 @@
     }
 
     const totalLines = view.state.doc.lines;
-    const clamped = Math.max(1, Math.min(Math.floor(line), totalLines));
+    const safeLine = Number.isFinite(line) ? Math.floor(line) : 1;
+    const clamped = Math.max(1, Math.min(safeLine, totalLines));
     const lineInfo = view.state.doc.line(clamped);
-    lastReportedCursorKey = `${activeFile.path}:${clamped}`;
-    view.dispatch({
-      selection: { anchor: lineInfo.from, head: lineInfo.to },
-      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+    const { cursor, hlFrom, hlTo } = resolveJumpRange(lineInfo, target);
+
+    syncHighlightSeq += 1;
+    const activeSeq = syncHighlightSeq;
+    clearSyncHighlightTimer();
+
+    lastReportedCursorKey = `${activeFile.path}:${clamped}:${cursor - lineInfo.from}`;
+    const targetView = view;
+    targetView.dispatch({
+      selection: { anchor: cursor, head: cursor },
+      effects: [
+        EditorView.scrollIntoView(cursor, { y: 'center' }),
+        setSyncWordHighlight.of(hlTo > hlFrom ? { from: hlFrom, to: hlTo } : null),
+      ],
       annotations: [
         externalSync.of(true),
         programmaticCursor.of(true),
         Transaction.addToHistory.of(false),
       ],
     });
-    fileStates.set(activeFile.path, view.state);
-    view.focus();
+    fileStates.set(activeFile.path, targetView.state);
+    targetView.focus();
+
+    if (hlTo > hlFrom) {
+      syncHighlightTimer = setTimeout(() => {
+        syncHighlightTimer = undefined;
+        if (unmounted || syncHighlightSeq !== activeSeq || view !== targetView) {
+          return;
+        }
+        clearEditorSyncHighlight(targetView);
+      }, 2600);
+    }
   }
 
-  export function getCursorLocation(): { path: string; line: number } | null {
+  export function getCursorLocation(): { path: string; line: number; column: number } | null {
     if (!activeFile || activeFile.kind !== 'text') return null;
     if (view && editorLoadedPath === activeFile.path) {
-      const line = view.state.doc.lineAt(view.state.selection.main.head).number;
-      return { path: activeFile.path, line };
+      return { path: activeFile.path, ...lineAndColumnAt(view.state) };
     }
     const saved = fileStates.get(activeFile.path);
     if (saved) {
-      const line = saved.doc.lineAt(saved.selection.main.head).number;
-      return { path: activeFile.path, line };
+      return { path: activeFile.path, ...lineAndColumnAt(saved) };
     }
-    return { path: activeFile.path, line: 1 };
+    return { path: activeFile.path, line: 1, column: 0 };
   }
 
   function syncCurrentCursor(): void {
     if (!canSyncToPdf || !onsyncToPdf || !activeFile || activeFile.kind !== 'text') return;
-    let line = 1;
-    if (view && editorLoadedPath === activeFile.path) {
-      line = view.state.doc.lineAt(view.state.selection.main.head).number;
-    } else {
-      const saved = fileStates.get(activeFile.path);
-      if (saved) {
-        line = saved.doc.lineAt(saved.selection.main.head).number;
-      }
-    }
-    onsyncToPdf(activeFile.path, line);
+    const loc = getCursorLocation();
+    if (!loc) return;
+    onsyncToPdf(loc.path, loc.line, loc.column);
   }
 
   function handleUploadInput(event: Event): void {

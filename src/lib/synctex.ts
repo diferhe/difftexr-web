@@ -1131,6 +1131,61 @@ function selectHighlightNodes(nodes: ReadonlyArray<SyncTexNode>): SyncTexNode[] 
   return preferFineNodes(nodes);
 }
 
+function buildForwardMatchFromNodes(
+  rawNodes: ReadonlyArray<SyncTexNode>,
+  matchedLine: number,
+  exact: boolean,
+  preferredLine?: number,
+): SyncTexForwardMatch | null {
+  if (rawNodes.length === 0) return null;
+
+  const candidateNodes = selectHighlightNodes(rawNodes);
+  const byPage = new Map<number, SyncTexNode[]>();
+  const preferredCountByPage = new Map<number, number>();
+  let anyPreferred = false;
+
+  for (const node of candidateNodes) {
+    let list = byPage.get(node.page);
+    if (!list) {
+      list = [];
+      byPage.set(node.page, list);
+    }
+    list.push(node);
+    if (preferredLine !== undefined && node.line === preferredLine) {
+      preferredCountByPage.set(node.page, (preferredCountByPage.get(node.page) ?? 0) + 1);
+      anyPreferred = true;
+    }
+  }
+
+  let bestPage = -1;
+  let bestList: SyncTexNode[] = [];
+  let bestPrefCount = -1;
+  for (const [page, list] of byPage) {
+    const prefCount = anyPreferred ? (preferredCountByPage.get(page) ?? 0) : 0;
+    const better = anyPreferred
+      ? prefCount > bestPrefCount ||
+        (prefCount === bestPrefCount &&
+          (list.length > bestList.length ||
+            (list.length === bestList.length && (bestPage === -1 || page < bestPage))))
+      : list.length > bestList.length ||
+        (list.length === bestList.length && (bestPage === -1 || page < bestPage));
+    if (better) {
+      bestPage = page;
+      bestList = list;
+      bestPrefCount = prefCount;
+    }
+  }
+
+  if (bestPage < 1 || bestList.length === 0) return null;
+
+  return {
+    page: bestPage,
+    rects: mergeLineRects(bestList),
+    matchedLine,
+    exact,
+  };
+}
+
 /**
  * Forward search: map `(filePath, line)` to the best PDF page and merged highlight
  * rectangles. Falls back up to ±12 source lines if the exact line has no records.
@@ -1182,37 +1237,59 @@ export function forwardSync(
   const rawNodes = lineMap.get(matchedLine);
   if (!rawNodes || rawNodes.length === 0) return null;
 
-  const candidateNodes = selectHighlightNodes(rawNodes);
-  const byPage = new Map<number, SyncTexNode[]>();
-  for (const node of candidateNodes) {
-    let list = byPage.get(node.page);
-    if (!list) {
-      list = [];
-      byPage.set(node.page, list);
+  return buildForwardMatchFromNodes(rawNodes, matchedLine, matchedLine === targetLine);
+}
+
+/**
+ * Forward search across an inclusive display-math line range `[startLine, endLine]`,
+ * gathering all body + closing delimiter SyncTeX nodes while avoiding preceding-paragraph
+ * nodes that TeX stamps onto multi-line `\begin{...}` opening lines.
+ */
+export function forwardSyncLineRange(
+  index: SyncTexIndex,
+  filePath: string,
+  targetLine: number,
+  startLine: number,
+  endLine: number,
+): SyncTexForwardMatch | null {
+  if (!Number.isFinite(targetLine) || targetLine < 1) return null;
+  if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return null;
+
+  const resolvedFile = resolveIndexFile(index, filePath);
+  if (!resolvedFile) return null;
+
+  const lineMap = index.byFileLine.get(resolvedFile);
+  if (!lineMap || lineMap.size === 0) return null;
+
+  const lo = Math.max(1, Math.floor(Math.min(startLine, endLine)));
+  const hi = Math.max(lo, Math.floor(Math.max(startLine, endLine)));
+  const clampedTarget = Math.max(1, Math.floor(targetLine));
+
+  const combinedRawNodes: SyncTexNode[] = [];
+  if (hi > lo) {
+    for (let ln = lo + 1; ln <= hi; ln++) {
+      const nodes = lineMap.get(ln);
+      if (nodes && nodes.length > 0) {
+        combinedRawNodes.push(...nodes);
+      }
     }
-    list.push(node);
+    if (combinedRawNodes.length === 0) {
+      const startNodes = lineMap.get(lo);
+      if (startNodes && startNodes.length > 0) {
+        combinedRawNodes.push(...startNodes);
+      }
+    }
+  } else {
+    const startNodes = lineMap.get(lo);
+    if (startNodes && startNodes.length > 0) {
+      combinedRawNodes.push(...startNodes);
+    }
   }
 
-  let bestPage = -1;
-  let bestList: SyncTexNode[] = [];
-  for (const [page, list] of byPage) {
-    if (
-      list.length > bestList.length ||
-      (list.length === bestList.length && (bestPage === -1 || page < bestPage))
-    ) {
-      bestPage = page;
-      bestList = list;
-    }
-  }
+  if (combinedRawNodes.length === 0) return null;
 
-  if (bestPage < 1 || bestList.length === 0) return null;
-
-  return {
-    page: bestPage,
-    rects: mergeLineRects(bestList),
-    matchedLine,
-    exact: matchedLine === targetLine,
-  };
+  const isExact = lineMap.has(clampedTarget) && (clampedTarget > lo || lo === hi);
+  return buildForwardMatchFromNodes(combinedRawNodes, clampedTarget, isExact, clampedTarget);
 }
 
 function findSmallestContaining(

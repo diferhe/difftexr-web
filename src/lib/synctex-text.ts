@@ -1,0 +1,3876 @@
+import type { PdfPageTextData, PdfSyncCaret, PdfTextSpan, SyncTexRect } from './types';
+
+export interface SourceToken {
+  text: string;
+  norm: string;
+  startCol: number;
+  endCol: number;
+  kind: 'word' | 'number' | 'macro' | 'math';
+  line?: number;
+  rawSym?: string;
+  inMath?: boolean;
+}
+
+export interface DisplayMathBlock {
+  startLine: number;
+  endLine: number;
+  envName: string;
+  isMultiRow: boolean;
+}
+
+export interface PdfWord {
+  text: string;
+  norm: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  baselineY: number;
+  lineIndex: number;
+  wordIndex: number;
+  gutterBefore: boolean;
+  charXs: number[];
+  endsWithHyphen?: boolean;
+  splitPartnerIndex?: number;
+  splitJoinedNorm?: string;
+  splitPrefixLen?: number;
+}
+
+export interface PdfMathToken extends PdfWord {
+  rawSym?: string;
+  isEquationTag?: boolean;
+  isMathSym?: boolean;
+}
+
+export interface ForwardRefineOptions {
+  mathMode?: boolean;
+  blockLineIndex?: number;
+  blockLineCount?: number;
+}
+
+export interface RefinedForwardTarget {
+  viewportRect: SyncTexRect;
+  caret: PdfSyncCaret;
+  matchedWord: boolean;
+  matchedText?: string;
+}
+
+export interface RefinedInverseTarget {
+  line: number;
+  fromCol: number;
+  toCol: number;
+  cursorCol: number;
+  matchedWord: boolean;
+  clickedWordRect?: SyncTexRect;
+  clickedCaret?: PdfSyncCaret;
+}
+
+const LIGATURE_MAP: Record<string, string> = {
+  '\uFB00': 'ff',
+  '\uFB01': 'fi',
+  '\uFB02': 'fl',
+  '\uFB03': 'ffi',
+  '\uFB04': 'ffl',
+  '\uFB05': 'st',
+  '\uFB06': 'st',
+};
+
+const SPECIAL_CHAR_FOLD: Record<string, string> = {
+  '\u00DF': 'ss', // ß
+  '\u1E9E': 'ss', // ẞ
+  '\u00F8': 'o',  // ø
+  '\u00D8': 'o',  // Ø
+  '\u0142': 'l',  // ł
+  '\u0141': 'l',  // Ł
+  '\u00E6': 'ae', // æ
+  '\u00C6': 'ae', // Æ
+  '\u0153': 'oe', // œ
+  '\u0152': 'oe', // Œ
+  '\u00F0': 'd',  // ð
+  '\u00D0': 'd',  // Ð
+  '\u0111': 'd',  // đ
+  '\u0110': 'd',  // Đ
+  '\u00FE': 'th', // þ
+  '\u00DE': 'th', // Þ
+  '\u0131': 'i',  // ı (dotless i)
+  '\u0237': 'j',  // ȷ (dotless j)
+};
+
+const NARROW_CHARS = new Set(['i', 'l', 'I', 'j', 't', 'f', 'r', '.', "'", ':', ';', '!', '1']);
+const WIDE_CHARS = new Set(['m', 'w', 'M', 'W', '@', '\u2014']);
+const THIN_PUNCT_CHARS = new Set([',', '-', '(', ')', '[', ']', '{', '}', '/', '\\', '|', '"', '`', '\u00AD', '\u2010', '\u2013', '\u2212']);
+
+const LETTER_RE = /\p{L}/u;
+const COMBINING_MARK_RE = /\p{M}/u;
+const WORD_CHAR_OR_MARK_RE = /[\p{L}\p{M}0-9]/u;
+const ALNUM_RE = /[\p{L}0-9]/u;
+const DIGIT_RE = /^[0-9]$/;
+const HYPHEN_CHAR_RE = /^[-\u00AD\u2010]$/;
+const WHITESPACE_CHAR_RE = /^\s$/;
+
+const LOGO_MACROS: Record<string, string> = {
+  LaTeX: 'LaTeX',
+  TeX: 'TeX',
+  BibTeX: 'BibTeX',
+  pdfLaTeX: 'pdfLaTeX',
+  XeLaTeX: 'XeLaTeX',
+  LuaLaTeX: 'LuaLaTeX',
+};
+
+const SPECIAL_TEXT_LETTERS: Record<string, string> = {
+  i: 'i',
+  j: 'j',
+  ss: 'ss',
+  SS: 'ss',
+  ae: 'ae',
+  AE: 'ae',
+  oe: 'oe',
+  OE: 'oe',
+  o: 'o',
+  O: 'o',
+  l: 'l',
+  L: 'l',
+  aa: 'aa',
+  AA: 'aa',
+};
+
+const SYMBOL_ACCENTS = new Set(["'", '`', '^', '"', '~', '=', '.']);
+const LETTER_ACCENTS = new Set(['c', 'v', 'H', 'r', 'u', 'd', 'b', 't', 'k']);
+
+const CITE_REF_MACROS = new Set([
+  'cite',
+  'citep',
+  'citet',
+  'citealp',
+  'citealt',
+  'citeauthor',
+  'citeyear',
+  'cites',
+  'parencite',
+  'textcite',
+  'autocite',
+  'footcite',
+  'fullcite',
+  'supercite',
+  'ref',
+  'eqref',
+  'pageref',
+  'autoref',
+  'nameref',
+  'cref',
+  'Cref',
+  'vref',
+  'subref',
+  'fref',
+  'Fref',
+]);
+
+const ZERO_ARG_SKIP_MACROS = new Set([
+  'DIFaddbegin',
+  'DIFaddend',
+  'DIFdelbegin',
+  'DIFdelend',
+  'and',
+  'hline',
+  'newline',
+  'par',
+  'noindent',
+  'indent',
+  'centering',
+  'raggedright',
+  'raggedleft',
+  'clearpage',
+  'cleardoublepage',
+  'newpage',
+  'pagebreak',
+  'linebreak',
+  'maketitle',
+  'tableofcontents',
+  'listoffigures',
+  'listoftables',
+  'appendix',
+  'medskip',
+  'bigskip',
+  'smallskip',
+  'quad',
+  'qquad',
+  'hfill',
+  'vfill',
+  'nonumber',
+  'notag',
+  'protect',
+  'relax',
+  'left',
+  'right',
+]);
+
+interface WrapMacroSpec {
+  skipRequired: number;
+  allowStar: boolean;
+  maxOptional: number;
+}
+
+const WRAP_MACRO_SPECS = new Map<string, WrapMacroSpec>([
+  // Diff macros (both add & del unwrapped so diff.tex and new.tex work uniformly)
+  ['DIFadd', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['DIFdel', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['DIFaddFL', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['DIFdelFL', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['DIFaddtex', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['DIFdeltex', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  // Formatting & box wrappers
+  ['emph', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textbf', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textit', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['texttt', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textrm', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textsf', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textsc', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textsl', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textnormal', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textup', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['textmd', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['underline', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['uline', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['uwave', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['sout', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['xout', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mbox', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['hbox', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['fbox', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['framebox', { skipRequired: 0, allowStar: false, maxOptional: 2 }],
+  ['makebox', { skipRequired: 0, allowStar: false, maxOptional: 2 }],
+  ['parbox', { skipRequired: 1, allowStar: false, maxOptional: 3 }],
+  // Math text & font macros
+  ['text', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathrm', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathbf', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathit', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathsf', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathtt', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathcal', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathbb', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathfrak', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathscr', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathnormal', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['boldsymbol', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['bm', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['pmb', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['cancel', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['bcancel', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['xcancel', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['boxed', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['overline', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['widehat', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['widetilde', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['hat', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['tilde', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['bar', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['vec', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['dot', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['ddot', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['check', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['breve', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['acute', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['grave', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['mathring', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['overbrace', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['underbrace', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['overrightarrow', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['overleftarrow', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['operatorname', { skipRequired: 0, allowStar: true, maxOptional: 0 }],
+  // Sectioning, headings, captions, footnotes, URLs
+  ['section', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['subsection', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['subsubsection', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['paragraph', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['subparagraph', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['chapter', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['part', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['title', { skipRequired: 0, allowStar: false, maxOptional: 1 }],
+  ['author', { skipRequired: 0, allowStar: false, maxOptional: 1 }],
+  ['date', { skipRequired: 0, allowStar: false, maxOptional: 1 }],
+  ['subtitle', { skipRequired: 0, allowStar: false, maxOptional: 1 }],
+  ['caption', { skipRequired: 0, allowStar: true, maxOptional: 1 }],
+  ['footnote', { skipRequired: 0, allowStar: false, maxOptional: 1 }],
+  ['thanks', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  ['url', { skipRequired: 0, allowStar: false, maxOptional: 0 }],
+  // Multi-arg wrappers (skip leading non-visible args, unwrap final text arg)
+  ['textcolor', { skipRequired: 1, allowStar: false, maxOptional: 1 }],
+  ['colorbox', { skipRequired: 1, allowStar: false, maxOptional: 1 }],
+  ['href', { skipRequired: 1, allowStar: false, maxOptional: 1 }],
+  ['raisebox', { skipRequired: 1, allowStar: false, maxOptional: 2 }],
+  ['fcolorbox', { skipRequired: 2, allowStar: false, maxOptional: 1 }],
+]);
+
+interface SkipMacroSpec {
+  required: number;
+  allowStar: boolean;
+  maxOptional: number;
+  optionalCmdFirst?: boolean;
+}
+
+const SKIP_MACRO_SPECS = new Map<string, SkipMacroSpec>([
+  ['documentclass', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['usepackage', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['RequirePackage', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['LoadClass', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['label', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['input', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['include', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['includeonly', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['includegraphics', { required: 1, allowStar: true, maxOptional: 1 }],
+  ['bibliography', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['bibliographystyle', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['addbibresource', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['hspace', { required: 1, allowStar: true, maxOptional: 0 }],
+  ['vspace', { required: 1, allowStar: true, maxOptional: 0 }],
+  ['setlength', { required: 2, allowStar: false, maxOptional: 0 }],
+  ['addtolength', { required: 2, allowStar: false, maxOptional: 0 }],
+  ['setcounter', { required: 2, allowStar: false, maxOptional: 0 }],
+  ['addtocounter', { required: 2, allowStar: false, maxOptional: 0 }],
+  ['stepcounter', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['refstepcounter', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['color', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['pagecolor', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['colorlet', { required: 2, allowStar: false, maxOptional: 1 }],
+  ['definecolor', { required: 3, allowStar: false, maxOptional: 1 }],
+  ['pagestyle', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['thispagestyle', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['pagenumbering', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['lstset', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['hypersetup', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['tikzset', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['pgfplotsset', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['geometry', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['captionsetup', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['sisetup', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['setlist', { required: 1, allowStar: false, maxOptional: 1 }],
+  ['phantom', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['hphantom', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['vphantom', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['DeclareMathOperator', { required: 2, allowStar: true, maxOptional: 0 }],
+  ['newcommand', { required: 1, allowStar: true, maxOptional: 2, optionalCmdFirst: true }],
+  ['renewcommand', { required: 1, allowStar: true, maxOptional: 2, optionalCmdFirst: true }],
+  ['providecommand', { required: 1, allowStar: true, maxOptional: 2, optionalCmdFirst: true }],
+  ['DeclareRobustCommand', { required: 1, allowStar: true, maxOptional: 2, optionalCmdFirst: true }],
+  ['newenvironment', { required: 2, allowStar: true, maxOptional: 2 }],
+  ['renewenvironment', { required: 2, allowStar: true, maxOptional: 2 }],
+]);
+
+const ENV_WITH_SECOND_ARG = new Set(['tabular', 'tabular*', 'tabularx', 'longtable', 'array', 'minipage', 'wrapfigure']);
+const ENV_WITH_OPT_OPTION = new Set(['figure', 'figure*', 'table', 'table*', 'itemize', 'enumerate', 'description', 'lstlisting', 'algorithm', 'minipage', 'tabular', 'tabular*', 'array']);
+
+const PDF_SPLIT_PUNCT = new Set([
+  '\u2014',
+  '\u2013',
+  '-',
+  '\u00AD',
+  '\u2010',
+  '\u2212',
+  '/',
+  ',',
+  ':',
+  ';',
+  '(',
+  ')',
+  '[',
+  ']',
+  '{',
+  '}',
+  '"',
+  '\u201C',
+  '\u201D',
+  '`',
+  '!',
+  '?',
+  '*',
+  '+',
+  '=',
+  '<',
+  '>',
+  '~',
+  '^',
+  '_',
+  '|',
+  '\\',
+  '&',
+  '$',
+  '#',
+  '%',
+  '@',
+]);
+
+const VERBATIM_ENVS = new Set(['verbatim', 'verbatim*', 'lstlisting', 'minted']);
+
+const DISPLAY_MATH_ENVS = new Set([
+  'equation',
+  'equation*',
+  'displaymath',
+  'align',
+  'align*',
+  'gather',
+  'gather*',
+  'multline',
+  'multline*',
+  'flalign',
+  'flalign*',
+  'alignat',
+  'alignat*',
+  'xalignat',
+  'xalignat*',
+  'xxalignat',
+  'eqnarray',
+  'eqnarray*',
+]);
+
+const MULTI_ROW_MATH_ENVS = new Set([
+  'align',
+  'align*',
+  'gather',
+  'gather*',
+  'multline',
+  'multline*',
+  'flalign',
+  'flalign*',
+  'alignat',
+  'alignat*',
+  'xalignat',
+  'xalignat*',
+  'xxalignat',
+  'eqnarray',
+  'eqnarray*',
+]);
+
+const MATH_COMMAND_TO_CANONICAL: Record<string, string> = {
+  // Lowercase Greek + variants
+  alpha: 'α',
+  beta: 'β',
+  gamma: 'γ',
+  delta: 'δ',
+  epsilon: 'ε',
+  varepsilon: 'ε',
+  zeta: 'ζ',
+  eta: 'η',
+  theta: 'θ',
+  vartheta: 'θ',
+  iota: 'ι',
+  kappa: 'κ',
+  varkappa: 'κ',
+  lambda: 'λ',
+  mu: 'μ',
+  nu: 'ν',
+  xi: 'ξ',
+  pi: 'π',
+  varpi: 'π',
+  rho: 'ρ',
+  varrho: 'ρ',
+  sigma: 'σ',
+  varsigma: 'σ',
+  tau: 'τ',
+  upsilon: 'υ',
+  phi: 'φ',
+  varphi: 'φ',
+  chi: 'χ',
+  psi: 'ψ',
+  omega: 'ω',
+  // Uppercase Greek
+  Gamma: 'Γ',
+  Delta: 'Δ',
+  Theta: 'Θ',
+  Lambda: 'Λ',
+  Xi: 'Ξ',
+  Pi: 'Π',
+  Sigma: 'Σ',
+  Upsilon: 'Υ',
+  Phi: 'Φ',
+  Psi: 'Ψ',
+  Omega: 'Ω',
+  // Calculus, infinity, special symbols
+  nabla: '∇',
+  partial: '∂',
+  infty: '∞',
+  emptyset: '∅',
+  varnothing: '∅',
+  ell: 'ℓ',
+  hbar: 'ℏ',
+  aleph: 'ℵ',
+  int: '∫',
+  iint: '∫',
+  iiint: '∫',
+  oint: '∮',
+  sum: '∑',
+  prod: '∏',
+  coprod: '∐',
+  bigcup: '⋃',
+  bigcap: '⋂',
+  bigoplus: '⨁',
+  bigotimes: '⨂',
+  // Relations
+  le: '≤',
+  leq: '≤',
+  leqslant: '≤',
+  ge: '≥',
+  geq: '≥',
+  geqslant: '≥',
+  ne: '≠',
+  neq: '≠',
+  approx: '≈',
+  equiv: '≡',
+  sim: '∼',
+  simeq: '≃',
+  cong: '≅',
+  propto: '∝',
+  ll: '≪',
+  gg: '≫',
+  prec: '≺',
+  succ: '≻',
+  // Set & logic relations/operators
+  in: '∈',
+  notin: '∉',
+  ni: '∋',
+  subset: '⊂',
+  supset: '⊃',
+  subseteq: '⊆',
+  supseteq: '⊇',
+  cup: '∪',
+  cap: '∩',
+  setminus: '∖',
+  // Binary ops
+  pm: '±',
+  mp: '∓',
+  times: '×',
+  cdot: '·',
+  div: '÷',
+  ast: '∗',
+  star: '⋆',
+  circ: '∘',
+  bullet: '•',
+  otimes: '⊗',
+  oplus: '⊕',
+  wedge: '∧',
+  vee: '∨',
+  neg: '¬',
+  lnot: '¬',
+  // Arrows
+  to: '→',
+  rightarrow: '→',
+  leftarrow: '←',
+  gets: '←',
+  leftrightarrow: '↔',
+  Rightarrow: '⇒',
+  implies: '⇒',
+  Leftarrow: '⇐',
+  Leftrightarrow: '⇔',
+  iff: '⇔',
+  mapsto: '↦',
+  uparrow: '↑',
+  downarrow: '↓',
+  // Quantifiers, delimiters, misc
+  forall: '∀',
+  exists: '∃',
+  perp: '⊥',
+  parallel: '∥',
+  Vert: '∥',
+  lVert: '∥',
+  rVert: '∥',
+  mid: '|',
+  vert: '|',
+  lvert: '|',
+  rvert: '|',
+  angle: '∠',
+  dagger: '†',
+};
+
+const MATH_WORD_OPERATORS = new Set([
+  'sin',
+  'cos',
+  'tan',
+  'cot',
+  'sec',
+  'csc',
+  'arcsin',
+  'arccos',
+  'arctan',
+  'sinh',
+  'cosh',
+  'tanh',
+  'coth',
+  'exp',
+  'log',
+  'ln',
+  'lg',
+  'lim',
+  'limsup',
+  'liminf',
+  'sup',
+  'inf',
+  'max',
+  'min',
+  'arg',
+  'deg',
+  'det',
+  'dim',
+  'gcd',
+  'hom',
+  'ker',
+  'Pr',
+  'Tr',
+  'tr',
+  'rank',
+  'sgn',
+  'supp',
+  'span',
+  'diag',
+  'curl',
+  'grad',
+  'Re',
+  'Im',
+]);
+
+const MATH_UNICODE_FOLD: Record<string, string> = {
+  '\u2206': 'Δ', // INCREMENT ∆ -> Δ
+  '\u2126': 'Ω', // OHM SIGN Ω -> Ω
+  '\u03F5': 'ε',
+  '\u03D1': 'θ',
+  '\u03D5': 'φ',
+  '\u03D6': 'π',
+  '\u03F1': 'ρ',
+  '\u03C2': 'σ',
+  '\u2212': '-',
+  '\u2264': '≤',
+  '\u2265': '≥',
+  '\u22C5': '·',
+  '\u2223': '|',
+  '\u2225': '∥',
+  '\u2016': '∥',
+};
+
+const MATH_SYMBOL_CHARS = new Set([
+  '=', '+', '-', '<', '>', '|', '∥', '≤', '≥', '≠', '≈', '≡', '∼', '≃', '≅',
+  '∝', '≪', '≫', '≺', '≻', '∈', '∉', '∋', '⊂', '⊃', '⊆', '⊇', '∪', '∩', '∖',
+  '∇', '∂', '∞', '∅', 'ℓ', 'ℏ', 'ℵ', '∫', '∮', '∑', '∏', '∐', '⋃', '⋂', '⨁',
+  '⨂', '±', '∓', '×', '·', '÷', '∗', '⋆', '∘', '•', '⊗', '⊕', '∧', '∨', '¬',
+  '→', '←', '↔', '⇒', '⇐', '⇔', '↦', '↑', '↓', '∀', '∃', '⊥', '∠', '†',
+]);
+
+const TEXT_IN_MATH_MACROS = new Set([
+  'text',
+  'textrm',
+  'textbf',
+  'textit',
+  'textsf',
+  'texttt',
+  'textnormal',
+  'textup',
+  'mbox',
+  'hbox',
+  'operatorname',
+  'mathrm',
+  'mathsf',
+  'mathtt',
+]);
+
+const MATH_2LETTER_KEEP = new Set([
+  'ln', 'lg', 'Pr', 'Tr', 'tr', 'Re', 'Im',
+  'dB', 'Hz', 'ms', 'cm', 'mm', 'nm', 'eV', 'kB', 'MB', 'GB',
+]);
+
+const GREEK_CHAR_RE = /[\u0370-\u03FF]/;
+const ASCII_LETTER_ONLY_SPAN_RE = /^[A-Za-z]+$/;
+const C0_CONTROL_STRIP_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+
+/**
+ * Normalize a string into a matching key: expand ligatures, fold special Latin letters,
+ * NFKD-decompose and strip combining marks, lowercase, and strip non-alphanumerics
+ * while preserving internal apostrophes between alphanumeric characters.
+ */
+export function normalizeMatchKey(s: string): string {
+  if (!s) return '';
+  let normalized = '';
+  for (const ch of s) {
+    if (LIGATURE_MAP[ch]) {
+      normalized += LIGATURE_MAP[ch];
+    } else if (SPECIAL_CHAR_FOLD[ch]) {
+      normalized += SPECIAL_CHAR_FOLD[ch];
+    } else if (ch === '\u2019' || ch === '\u2018' || ch === '\u02BC') {
+      normalized += "'";
+    } else {
+      normalized += ch;
+    }
+  }
+
+  const folded = normalized
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase();
+
+  const kept: string[] = [];
+  for (let i = 0; i < folded.length; i++) {
+    const ch = folded[i];
+    if (ALNUM_RE.test(ch)) {
+      kept.push(ch);
+    } else if (ch === "'") {
+      // Keep apostrophe only if between alphanumerics
+      const prevOk = kept.length > 0 && kept[kept.length - 1] !== "'";
+      let nextOk = false;
+      for (let j = i + 1; j < folded.length; j++) {
+        if (ALNUM_RE.test(folded[j])) {
+          nextOk = true;
+          break;
+        }
+        if (folded[j] !== "'") break;
+      }
+      if (prevOk && nextOk) {
+        kept.push("'");
+      }
+    }
+  }
+
+  return kept.join('');
+}
+
+function isAsciiLetter(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function skipSpaces(text: string, pos: number, end: number): number {
+  let i = pos;
+  while (i < end && (text[i] === ' ' || text[i] === '\t')) {
+    i++;
+  }
+  return i;
+}
+
+function findMatchingDelim(text: string, openIdx: number, end: number, openChar: string, closeChar: string): number {
+  let depth = 0;
+  let i = openIdx;
+  while (i < end) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if (ch === openChar) {
+      depth++;
+    } else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function parseAccentOrSpecialChar(
+  text: string,
+  pos: number,
+  end: number,
+  requireClosed: boolean,
+): { folded: string; nextPos: number } | null {
+  if (pos >= end || text[pos] !== '\\') return null;
+  if (pos + 1 >= end) return null;
+
+  const afterSlash = text[pos + 1];
+
+  // Symbol accent: \'e, \"{o}, \"{\i}, \^a, \`e, \~n, \=a, \.z
+  if (SYMBOL_ACCENTS.has(afterSlash)) {
+    let cur = skipSpaces(text, pos + 2, end);
+    if (cur >= end) return null;
+    if (text[cur] === '{') {
+      const close = findMatchingDelim(text, cur, end, '{', '}');
+      if (close === -1) return null;
+      const innerStart = skipSpaces(text, cur + 1, close);
+      const inner = text.slice(innerStart, close).trim();
+      if (inner === '\\i') return { folded: 'i', nextPos: close + 1 };
+      if (inner === '\\j') return { folded: 'j', nextPos: close + 1 };
+      const innerChars = Array.from(inner);
+      if (innerChars.length === 1 && LETTER_RE.test(innerChars[0])) {
+        return { folded: SPECIAL_CHAR_FOLD[innerChars[0]] ?? innerChars[0], nextPos: close + 1 };
+      }
+      return null;
+    }
+    if (text[cur] === '\\') {
+      let cmdEnd = cur + 1;
+      while (cmdEnd < end && isAsciiLetter(text[cmdEnd])) cmdEnd++;
+      const cmd = text.slice(cur + 1, cmdEnd);
+      if (cmd === 'i' || cmd === 'j') {
+        let afterCmd = cmdEnd;
+        if (afterCmd + 1 < end && text[afterCmd] === '{' && text[afterCmd + 1] === '}') {
+          afterCmd += 2;
+        } else {
+          const sp = skipSpaces(text, afterCmd, end);
+          if (sp > afterCmd && sp < end && (LETTER_RE.test(text[sp]) || text[sp] === '\\')) {
+            afterCmd = sp;
+          }
+        }
+        return { folded: cmd, nextPos: afterCmd };
+      }
+      return null;
+    }
+    const ch = text[cur];
+    if (LETTER_RE.test(ch)) {
+      return { folded: SPECIAL_CHAR_FOLD[ch] ?? ch, nextPos: cur + 1 };
+    }
+    return null;
+  }
+
+  // Control word
+  if (isAsciiLetter(afterSlash)) {
+    let cmdEnd = pos + 1;
+    while (cmdEnd < end && isAsciiLetter(text[cmdEnd])) cmdEnd++;
+    const cmd = text.slice(pos + 1, cmdEnd);
+
+    if (LETTER_ACCENTS.has(cmd)) {
+      let cur = skipSpaces(text, cmdEnd, end);
+      if (cur >= end) return null;
+      if (text[cur] === '{') {
+        const close = findMatchingDelim(text, cur, end, '{', '}');
+        if (close === -1) return null;
+        const inner = text.slice(cur + 1, close).trim();
+        if (inner === '\\i') return { folded: 'i', nextPos: close + 1 };
+        if (inner === '\\j') return { folded: 'j', nextPos: close + 1 };
+        if (inner.length > 0 && Array.from(inner).every((c) => LETTER_RE.test(c))) {
+          return { folded: inner, nextPos: close + 1 };
+        }
+        return null;
+      }
+      if (cur > cmdEnd) {
+        if (text.startsWith('\\i', cur) && (cur + 2 >= end || !isAsciiLetter(text[cur + 2]))) {
+          return { folded: 'i', nextPos: cur + 2 };
+        }
+        if (text.startsWith('\\j', cur) && (cur + 2 >= end || !isAsciiLetter(text[cur + 2]))) {
+          return { folded: 'j', nextPos: cur + 2 };
+        }
+        const ch = text[cur];
+        if (LETTER_RE.test(ch)) {
+          return { folded: SPECIAL_CHAR_FOLD[ch] ?? ch, nextPos: cur + 1 };
+        }
+      }
+      return null;
+    }
+
+    const special = SPECIAL_TEXT_LETTERS[cmd];
+    if (special) {
+      let nextPos = cmdEnd;
+      if (nextPos + 1 < end && text[nextPos] === '{' && text[nextPos + 1] === '}') {
+        nextPos += 2;
+      } else if (!requireClosed) {
+        const sp = skipSpaces(text, nextPos, end);
+        if (sp > nextPos && sp < end && LETTER_RE.test(text[sp])) {
+          nextPos = sp;
+        }
+      }
+      return { folded: special, nextPos };
+    }
+  }
+
+  return null;
+}
+
+function parseBracedAccent(
+  text: string,
+  openIdx: number,
+  end: number,
+): { folded: string; nextPos: number } | null {
+  if (openIdx >= end || text[openIdx] !== '{') return null;
+  const close = findMatchingDelim(text, openIdx, end, '{', '}');
+  if (close === -1) return null;
+  const innerStart = skipSpaces(text, openIdx + 1, close);
+  const parsed = parseAccentOrSpecialChar(text, innerStart, close, true);
+  if (!parsed) return null;
+  const trailing = skipSpaces(text, parsed.nextPos, close);
+  if (trailing !== close) return null;
+  return { folded: parsed.folded, nextPos: close + 1 };
+}
+
+function findUnescapedCommentStart(lineText: string): number {
+  let i = 0;
+  while (i < lineText.length) {
+    const ch = lineText[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '%') {
+      return i;
+    }
+    i++;
+  }
+  return lineText.length;
+}
+
+function foldMathChar(ch: string): string {
+  return MATH_UNICODE_FOLD[ch] ?? ch;
+}
+
+function hasInlineMathSyntax(lineText: string): boolean {
+  const end = findUnescapedCommentStart(lineText);
+  let i = 0;
+  while (i < end) {
+    const ch = lineText[i];
+    if (ch === '\\') {
+      if (i + 1 < end && (lineText[i + 1] === '(' || lineText[i + 1] === ')' || lineText[i + 1] === '[' || lineText[i + 1] === ']')) {
+        return true;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '$') {
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+function readBracedEnvName(text: string, posAfterCmd: number, end: number): { envName: string; nextPos: number } | null {
+  const braceStart = skipSpaces(text, posAfterCmd, end);
+  if (braceStart >= end || text[braceStart] !== '{') return null;
+  const close = findMatchingDelim(text, braceStart, end, '{', '}');
+  if (close === -1) return null;
+  const envName = text.slice(braceStart + 1, close).trim();
+  if (!envName) return null;
+  return { envName, nextPos: close + 1 };
+}
+
+/**
+ * Find the outermost display-math block (`equation`, `align`, `gather`, `\[...\]`, `$$...$$`, etc.)
+ * enclosing `lineNumber` (1-based), ignoring `%` comments (including `%DIFDELCMD`) and verbatim blocks.
+ */
+export function findEnclosingDisplayMathBlock(
+  sourceFileText: string,
+  lineNumber: number,
+): DisplayMathBlock | null {
+  if (!sourceFileText || !Number.isFinite(lineNumber) || lineNumber < 1) {
+    return null;
+  }
+  const lines = sourceFileText.split(/\r\n|\r|\n/);
+  const blocks: DisplayMathBlock[] = [];
+
+  let activeVerbatimEnv: string | null = null;
+  let activeBlock: { startLine: number; envName: string; sameEnvDepth: number } | null = null;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const ln = idx + 1;
+    const rawLine = lines[idx] ?? '';
+
+    let resumeCol = 0;
+    if (activeVerbatimEnv !== null) {
+      const endNeedle = `\\end{${activeVerbatimEnv}}`;
+      const endIdx = rawLine.indexOf(endNeedle);
+      if (endIdx === -1) {
+        continue;
+      }
+      activeVerbatimEnv = null;
+      resumeCol = endIdx + endNeedle.length;
+    }
+
+    const end = findUnescapedCommentStart(rawLine);
+    let i = resumeCol;
+    while (i < end) {
+      const ch = rawLine[i];
+      if (ch === '\\') {
+        if (i + 1 >= end) break;
+        const nextCh = rawLine[i + 1];
+
+        if (nextCh === '[') {
+          if (activeBlock === null) {
+            activeBlock = { startLine: ln, envName: '\\[', sameEnvDepth: 1 };
+          }
+          i += 2;
+          continue;
+        }
+        if (nextCh === ']') {
+          if (activeBlock !== null && activeBlock.envName === '\\[') {
+            blocks.push({
+              startLine: activeBlock.startLine,
+              endLine: ln,
+              envName: '\\[',
+              isMultiRow: false,
+            });
+            activeBlock = null;
+          }
+          i += 2;
+          continue;
+        }
+
+        if (!isAsciiLetter(nextCh)) {
+          i += 2;
+          continue;
+        }
+
+        let cmdEnd = i + 1;
+        while (cmdEnd < end && isAsciiLetter(rawLine[cmdEnd])) {
+          cmdEnd++;
+        }
+        const cmd = rawLine.slice(i + 1, cmdEnd);
+        if (cmd === 'begin' || cmd === 'end') {
+          const parsed = readBracedEnvName(rawLine, cmdEnd, end);
+          if (parsed) {
+            const { envName, nextPos } = parsed;
+            if (cmd === 'begin' && activeBlock === null && VERBATIM_ENVS.has(envName)) {
+              activeVerbatimEnv = envName;
+              i = end;
+              continue;
+            }
+            if (DISPLAY_MATH_ENVS.has(envName)) {
+              if (cmd === 'begin') {
+                if (activeBlock === null) {
+                  activeBlock = { startLine: ln, envName, sameEnvDepth: 1 };
+                } else if (activeBlock.envName === envName) {
+                  activeBlock.sameEnvDepth += 1;
+                }
+              } else if (activeBlock !== null && activeBlock.envName === envName) {
+                activeBlock.sameEnvDepth -= 1;
+                if (activeBlock.sameEnvDepth <= 0) {
+                  blocks.push({
+                    startLine: activeBlock.startLine,
+                    endLine: ln,
+                    envName,
+                    isMultiRow: MULTI_ROW_MATH_ENVS.has(envName),
+                  });
+                  activeBlock = null;
+                }
+              }
+            }
+            i = nextPos;
+            continue;
+          }
+        }
+        i = cmdEnd;
+        continue;
+      }
+
+      if (ch === '$' && i + 1 < end && rawLine[i + 1] === '$') {
+        if (activeBlock === null) {
+          activeBlock = { startLine: ln, envName: '$$', sameEnvDepth: 1 };
+        } else if (activeBlock.envName === '$$') {
+          blocks.push({
+            startLine: activeBlock.startLine,
+            endLine: ln,
+            envName: '$$',
+            isMultiRow: false,
+          });
+          activeBlock = null;
+        }
+        i += 2;
+        continue;
+      }
+
+      i++;
+    }
+  }
+
+  if (activeBlock !== null) {
+    blocks.push({
+      startLine: activeBlock.startLine,
+      endLine: lines.length,
+      envName: activeBlock.envName,
+      isMultiRow: MULTI_ROW_MATH_ENVS.has(activeBlock.envName),
+    });
+  }
+
+  const targetLine = Math.floor(lineNumber);
+  const matching = blocks.filter((b) => b.startLine <= targetLine && targetLine <= b.endLine);
+  if (matching.length === 0) return null;
+  if (matching.length === 1) return matching[0];
+
+  const interior = matching.find((b) => targetLine > b.startLine && targetLine < b.endLine);
+  if (interior) return interior;
+  const multiLine = matching.find((b) => b.endLine > b.startLine);
+  return multiLine ?? matching[matching.length - 1];
+}
+
+export function isPureMathDelimiterLine(lineText: string): boolean {
+  const end = findUnescapedCommentStart(lineText);
+  let i = 0;
+  let sawDelimiter = false;
+
+  while (i < end) {
+    const ch = lineText[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch !== '\\') {
+      if (ch === '$' && i + 1 < end && lineText[i + 1] === '$') {
+        sawDelimiter = true;
+        i += 2;
+        continue;
+      }
+      return false;
+    }
+
+    if (i + 1 >= end) return false;
+    const nextCh = lineText[i + 1];
+    if (nextCh === '[' || nextCh === ']') {
+      sawDelimiter = true;
+      i += 2;
+      continue;
+    }
+    if (!isAsciiLetter(nextCh)) {
+      return false;
+    }
+
+    let cmdEnd = i + 1;
+    while (cmdEnd < end && isAsciiLetter(lineText[cmdEnd])) {
+      cmdEnd++;
+    }
+    const cmd = lineText.slice(i + 1, cmdEnd);
+
+    if (
+      cmd === 'DIFaddbegin' ||
+      cmd === 'DIFaddend' ||
+      cmd === 'DIFdelbegin' ||
+      cmd === 'DIFdelend' ||
+      cmd === 'DIFaddbeginFL' ||
+      cmd === 'DIFaddendFL' ||
+      cmd === 'DIFdelbeginFL' ||
+      cmd === 'DIFdelendFL' ||
+      cmd === 'nonumber' ||
+      cmd === 'notag'
+    ) {
+      i = cmdEnd;
+      continue;
+    }
+
+    if (cmd === 'label') {
+      const sp = skipSpaces(lineText, cmdEnd, end);
+      if (sp < end && lineText[sp] === '{') {
+        const close = findMatchingDelim(lineText, sp, end, '{', '}');
+        if (close === -1) return false;
+        i = close + 1;
+        continue;
+      }
+      return false;
+    }
+
+    if (cmd === 'begin' || cmd === 'end') {
+      const parsed = readBracedEnvName(lineText, cmdEnd, end);
+      if (!parsed || !DISPLAY_MATH_ENVS.has(parsed.envName)) {
+        return false;
+      }
+      sawDelimiter = true;
+      let cur = parsed.nextPos;
+      if (cmd === 'begin') {
+        const optSp = skipSpaces(lineText, cur, end);
+        if (optSp < end && lineText[optSp] === '[') {
+          const optClose = findMatchingDelim(lineText, optSp, end, '[', ']');
+          if (optClose !== -1) cur = optClose + 1;
+        }
+        const argSp = skipSpaces(lineText, cur, end);
+        if (argSp < end && lineText[argSp] === '{') {
+          const argClose = findMatchingDelim(lineText, argSp, end, '{', '}');
+          if (argClose !== -1) cur = argClose + 1;
+        }
+      }
+      i = cur;
+      continue;
+    }
+
+    return false;
+  }
+
+  return sawDelimiter;
+}
+
+/**
+ * Tokenize a single line of LaTeX source into word, number, macro, and optional math tokens
+ * with exact 0-based raw `[startCol, endCol]` character offsets.
+ */
+export function tokenizeLatexLine(
+  lineText: string,
+  lineNumber?: number,
+  opts?: { includeMathSymbols?: boolean; mathMode?: boolean },
+): SourceToken[] {
+  const tokens: SourceToken[] = [];
+  const visibleEnd = findUnescapedCommentStart(lineText);
+  const includeMath = Boolean(opts?.includeMathSymbols);
+  let inMath = Boolean(opts?.mathMode);
+
+  let tokStart: number | null = null;
+  let tokEnd = 0;
+  let foldedChars = '';
+  let hasLetter = false;
+  let hasDigit = false;
+
+  const pushDirectToken = (
+    startCol: number,
+    endCol: number,
+    text: string,
+    norm: string,
+    kind: SourceToken['kind'],
+    rawSym?: string,
+    tokInMath?: boolean,
+  ): void => {
+    const token: SourceToken = {
+      text,
+      norm,
+      startCol,
+      endCol,
+      kind,
+    };
+    if (lineNumber !== undefined) {
+      token.line = lineNumber;
+    }
+    if (includeMath) {
+      if (rawSym !== undefined) token.rawSym = rawSym;
+      if (tokInMath !== undefined) token.inMath = tokInMath;
+    }
+    tokens.push(token);
+  };
+
+  const flushToken = (): void => {
+    if (tokStart === null) return;
+    const norm = normalizeMatchKey(foldedChars);
+    if (norm.length > 0) {
+      const kind: SourceToken['kind'] = !hasLetter && hasDigit ? 'number' : 'word';
+      pushDirectToken(
+        tokStart,
+        tokEnd,
+        lineText.slice(tokStart, tokEnd),
+        norm,
+        kind,
+        includeMath ? foldedChars : undefined,
+        includeMath ? inMath : undefined,
+      );
+    }
+    tokStart = null;
+    tokEnd = 0;
+    foldedChars = '';
+    hasLetter = false;
+    hasDigit = false;
+  };
+
+  const appendFolded = (start: number, end: number, folded: string, letter: boolean, digit: boolean): void => {
+    if (tokStart === null) {
+      tokStart = start;
+    }
+    tokEnd = end;
+    foldedChars += folded;
+    if (letter) hasLetter = true;
+    if (digit) hasDigit = true;
+  };
+
+  const isWordContinueAt = (idx: number, end: number): boolean => {
+    if (idx >= end) return false;
+    const ch = lineText[idx];
+    if (WORD_CHAR_OR_MARK_RE.test(ch)) return true;
+    if (ch === '\\' && parseAccentOrSpecialChar(lineText, idx, end, false) !== null) return true;
+    if (ch === '{' && parseBracedAccent(lineText, idx, end) !== null) return true;
+    return false;
+  };
+
+  const skipOptionalBracket = (pos: number, end: number): number => {
+    const sp = skipSpaces(lineText, pos, end);
+    if (sp < end && lineText[sp] === '[') {
+      const close = findMatchingDelim(lineText, sp, end, '[', ']');
+      return close !== -1 ? close + 1 : end;
+    }
+    return pos;
+  };
+
+  const skipRequiredBrace = (pos: number, end: number): number => {
+    const sp = skipSpaces(lineText, pos, end);
+    if (sp < end && lineText[sp] === '{') {
+      const close = findMatchingDelim(lineText, sp, end, '{', '}');
+      return close !== -1 ? close + 1 : end;
+    }
+    return pos;
+  };
+
+  const scanRange = (start: number, end: number): void => {
+    let i = start;
+    while (i < end) {
+      const ch = lineText[i];
+
+      // Accent / special letter inside or starting a word
+      if (ch === '\\') {
+        if (!(includeMath && inMath)) {
+          const accent = parseAccentOrSpecialChar(lineText, i, end, false);
+          if (accent) {
+            appendFolded(i, accent.nextPos, accent.folded, true, false);
+            i = accent.nextPos;
+            continue;
+          }
+        }
+
+        // Math delimiters \(, \[, \), \] and double-bar norm \|
+        if (includeMath && i + 1 < end) {
+          const nextCh = lineText[i + 1];
+          if (nextCh === '(' || nextCh === '[') {
+            flushToken();
+            inMath = true;
+            i += 2;
+            continue;
+          }
+          if (nextCh === ')' || nextCh === ']') {
+            flushToken();
+            inMath = false;
+            i += 2;
+            continue;
+          }
+          if (inMath && nextCh === '|') {
+            flushToken();
+            pushDirectToken(i, i + 2, '\\|', '∥', 'math', '∥', true);
+            i += 2;
+            continue;
+          }
+        }
+
+        // Discretionary hyphen \- inside word
+        if (i + 1 < end && lineText[i + 1] === '-') {
+          if (tokStart !== null && isWordContinueAt(i + 2, end)) {
+            tokEnd = i + 2;
+            i += 2;
+            continue;
+          }
+          flushToken();
+          i += 2;
+          continue;
+        }
+
+        // Line break \\ (optionally * and [dimen])
+        if (i + 1 < end && lineText[i + 1] === '\\') {
+          flushToken();
+          i += 2;
+          if (i < end && lineText[i] === '*') i++;
+          const sp = skipSpaces(lineText, i, end);
+          if (sp < end && lineText[sp] === '[') {
+            const close = findMatchingDelim(lineText, sp, end, '[', ']');
+            if (close !== -1) {
+              const dimText = lineText.slice(sp + 1, close).trim();
+              if (
+                dimText === '' ||
+                /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)$/i.test(dimText) ||
+                /^[+-]?\\[a-zA-Z]+$/.test(dimText)
+              ) {
+                i = close + 1;
+              }
+            }
+          }
+          continue;
+        }
+
+        // Escaped single non-letter character: \%, \{, \}, \&, \$, \#, \_, \ , \,, etc.
+        if (i + 1 < end && !isAsciiLetter(lineText[i + 1])) {
+          flushToken();
+          i += 2;
+          continue;
+        }
+
+        // Control word \commandName
+        let cmdEnd = i + 1;
+        while (cmdEnd < end && isAsciiLetter(lineText[cmdEnd])) {
+          cmdEnd++;
+        }
+        const cmd = lineText.slice(i + 1, cmdEnd);
+        flushToken();
+
+        // Math control words (\lambda, \nabla, \le, \sin, \lim, etc.) when inside math mode
+        if (includeMath && inMath) {
+          if (Object.prototype.hasOwnProperty.call(MATH_COMMAND_TO_CANONICAL, cmd)) {
+            const sym = MATH_COMMAND_TO_CANONICAL[cmd];
+            pushDirectToken(i, cmdEnd, lineText.slice(i, cmdEnd), sym.toLowerCase(), 'math', sym, true);
+            i = cmdEnd;
+            continue;
+          }
+          if (MATH_WORD_OPERATORS.has(cmd)) {
+            pushDirectToken(i, cmdEnd, lineText.slice(i, cmdEnd), cmd.toLowerCase(), 'word', cmd, true);
+            i = cmdEnd;
+            continue;
+          }
+        }
+
+        // Logo macros
+        if (LOGO_MACROS[cmd]) {
+          let logoEnd = cmdEnd;
+          if (logoEnd < end && lineText[logoEnd] === '{') {
+            const close = findMatchingDelim(lineText, logoEnd, end, '{', '}');
+            if (close !== -1 && lineText.slice(logoEnd + 1, close).trim() === '') {
+              logoEnd = close + 1;
+            }
+          }
+          const logoText = LOGO_MACROS[cmd];
+          pushDirectToken(i, logoEnd, logoText, normalizeMatchKey(logoText), 'word', logoText, false);
+          i = logoEnd;
+          continue;
+        }
+
+        // Cite / ref macros -> single macro placeholder token
+        if (CITE_REF_MACROS.has(cmd)) {
+          let cur = cmdEnd;
+          if (cur < end && lineText[cur] === '*') cur++;
+          for (let opt = 0; opt < 2; opt++) {
+            const nextCur = skipOptionalBracket(cur, end);
+            if (nextCur === cur) break;
+            cur = nextCur;
+          }
+          const braceCur = skipSpaces(lineText, cur, end);
+          if (braceCur < end && lineText[braceCur] === '{') {
+            const close = findMatchingDelim(lineText, braceCur, end, '{', '}');
+            cur = close !== -1 ? close + 1 : end;
+          }
+          pushDirectToken(i, cur, lineText.slice(i, cur), '', 'macro', undefined, false);
+          i = cur;
+          continue;
+        }
+
+        // \item with optional [label] tokenized
+        if (cmd === 'item') {
+          let cur = skipSpaces(lineText, cmdEnd, end);
+          if (cur < end && lineText[cur] === '[') {
+            const close = findMatchingDelim(lineText, cur, end, '[', ']');
+            if (close !== -1) {
+              scanRange(cur + 1, close);
+              flushToken();
+              i = close + 1;
+            } else {
+              scanRange(cur + 1, end);
+              flushToken();
+              i = end;
+            }
+          } else {
+            i = cmdEnd;
+          }
+          continue;
+        }
+
+        // \begin / \end
+        if (cmd === 'begin' || cmd === 'end') {
+          let cur = cmdEnd;
+          if (cur < end && lineText[cur] === '*') cur++;
+          const braceStart = skipSpaces(lineText, cur, end);
+          if (braceStart < end && lineText[braceStart] === '{') {
+            const close = findMatchingDelim(lineText, braceStart, end, '{', '}');
+            if (close === -1) {
+              i = end;
+              continue;
+            }
+            const envName = lineText.slice(braceStart + 1, close).trim();
+            cur = close + 1;
+            if (cmd === 'begin') {
+              if (ENV_WITH_OPT_OPTION.has(envName)) {
+                cur = skipOptionalBracket(cur, end);
+              }
+              if (ENV_WITH_SECOND_ARG.has(envName)) {
+                cur = skipRequiredBrace(cur, end);
+              }
+            }
+            i = cur;
+          } else {
+            i = cmdEnd;
+          }
+          continue;
+        }
+
+        // \vskip / \hskip dimen skipping
+        if (cmd === 'vskip' || cmd === 'hskip') {
+          let cur = skipSpaces(lineText, cmdEnd, end);
+          const rest = lineText.slice(cur, end);
+          const m = rest.match(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp)(?:\s+(?:plus|minus)\s+[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|fil{1,3}))*/i);
+          if (m) {
+            cur += m[0].length;
+          }
+          i = cur;
+          continue;
+        }
+
+        // Zero-arg skip macros
+        if (ZERO_ARG_SKIP_MACROS.has(cmd)) {
+          i = cmdEnd;
+          continue;
+        }
+
+        // Known structural/metadata commands to skip with args
+        const skipSpec = SKIP_MACRO_SPECS.get(cmd);
+        if (skipSpec) {
+          let cur = cmdEnd;
+          if (skipSpec.allowStar && cur < end && lineText[cur] === '*') cur++;
+          if (skipSpec.optionalCmdFirst) {
+            const sp = skipSpaces(lineText, cur, end);
+            if (sp < end && lineText[sp] === '\\') {
+              let cEnd = sp + 1;
+              while (cEnd < end && isAsciiLetter(lineText[cEnd])) cEnd++;
+              cur = cEnd;
+            } else {
+              cur = skipRequiredBrace(cur, end);
+            }
+          }
+          for (let opt = 0; opt < skipSpec.maxOptional; opt++) {
+            const nextCur = skipOptionalBracket(cur, end);
+            if (nextCur === cur) break;
+            cur = nextCur;
+          }
+          for (let req = 0; req < skipSpec.required; req++) {
+            cur = skipRequiredBrace(cur, end);
+          }
+          i = cur;
+          continue;
+        }
+
+        // Text-containing wrapper macros
+        const wrapSpec = WRAP_MACRO_SPECS.get(cmd);
+        if (wrapSpec) {
+          let cur = cmdEnd;
+          if (wrapSpec.allowStar && cur < end && lineText[cur] === '*') cur++;
+          for (let opt = 0; opt < wrapSpec.maxOptional; opt++) {
+            const nextCur = skipOptionalBracket(cur, end);
+            if (nextCur === cur) break;
+            cur = nextCur;
+          }
+          for (let req = 0; req < wrapSpec.skipRequired; req++) {
+            cur = skipRequiredBrace(cur, end);
+          }
+          const argStart = skipSpaces(lineText, cur, end);
+          if (argStart < end && lineText[argStart] === '{') {
+            const close = findMatchingDelim(lineText, argStart, end, '{', '}');
+            const isTextInMath = includeMath && TEXT_IN_MATH_MACROS.has(cmd);
+            const savedInMath = inMath;
+            if (isTextInMath) {
+              inMath = false;
+            }
+            try {
+              if (close !== -1) {
+                scanRange(argStart + 1, close);
+                flushToken();
+                i = close + 1;
+              } else {
+                scanRange(argStart + 1, end);
+                flushToken();
+                i = end;
+              }
+            } finally {
+              if (isTextInMath) {
+                inMath = savedInMath;
+              }
+            }
+          } else {
+            i = cur;
+          }
+          continue;
+        }
+
+        // Unknown macro: skip only \name (and optional *), letting any following {...} unwrap naturally
+        i = cmdEnd;
+        if (i < end && lineText[i] === '*') i++;
+        continue;
+      }
+
+      if (includeMath && ch === '$') {
+        flushToken();
+        if (i + 1 < end && lineText[i + 1] === '$') {
+          inMath = !inMath;
+          i += 2;
+        } else {
+          inMath = !inMath;
+          i += 1;
+        }
+        continue;
+      }
+
+      // Braced single accent/special-letter inside/starting word, e.g. caf{\'e} or {\"A}pfel
+      if (ch === '{') {
+        if (!(includeMath && inMath)) {
+          const bracedAccent = parseBracedAccent(lineText, i, end);
+          if (bracedAccent) {
+            appendFolded(i, bracedAccent.nextPos, bracedAccent.folded, true, false);
+            i = bracedAccent.nextPos;
+            continue;
+          }
+        }
+        flushToken();
+        const close = findMatchingDelim(lineText, i, end, '{', '}');
+        if (close !== -1) {
+          scanRange(i + 1, close);
+          flushToken();
+          i = close + 1;
+        } else {
+          scanRange(i + 1, end);
+          flushToken();
+          i = end;
+        }
+        continue;
+      }
+
+      if (ch === '}') {
+        flushToken();
+        i++;
+        continue;
+      }
+
+      // Regular letters / combining marks / digits
+      if (LETTER_RE.test(ch) || COMBINING_MARK_RE.test(ch)) {
+        const cpLen = ch.length;
+        const cp = lineText.codePointAt(i);
+        const fullChar = cp !== undefined && cp > 0xffff ? String.fromCodePoint(cp) : ch;
+        const step = fullChar.length;
+        if (includeMath && inMath) {
+          flushToken();
+          const sym = foldMathChar(fullChar);
+          const norm = normalizeMatchKey(sym) || (GREEK_CHAR_RE.test(sym) ? sym.toLowerCase() : '');
+          if (norm.length > 0) {
+            pushDirectToken(i, i + step, fullChar, norm, 'word', sym, true);
+          }
+          i += step > 0 ? step : cpLen;
+          continue;
+        }
+        appendFolded(i, i + step, fullChar, LETTER_RE.test(fullChar), false);
+        i += step > 0 ? step : cpLen;
+        continue;
+      }
+
+      if (DIGIT_RE.test(ch)) {
+        appendFolded(i, i + 1, ch, false, true);
+        i++;
+        continue;
+      }
+
+      if (includeMath && inMath) {
+        const sym = foldMathChar(ch);
+        if (MATH_SYMBOL_CHARS.has(sym)) {
+          flushToken();
+          pushDirectToken(i, i + 1, ch, sym.toLowerCase(), 'math', sym, true);
+          i++;
+          continue;
+        }
+      }
+
+      // Internal apostrophe (ASCII or curly)
+      if (ch === "'" || ch === '\u2019' || ch === '\u2018') {
+        if (tokStart !== null && isWordContinueAt(i + 1, end)) {
+          appendFolded(i, i + 1, "'", hasLetter, hasDigit);
+          i++;
+          continue;
+        }
+        flushToken();
+        i++;
+        continue;
+      }
+
+      // Decimal dot inside number (e.g. 3.14)
+      if (ch === '.') {
+        if (tokStart !== null && !hasLetter && hasDigit && i + 1 < end && DIGIT_RE.test(lineText[i + 1])) {
+          appendFolded(i, i + 1, '.', false, true);
+          i++;
+          continue;
+        }
+        flushToken();
+        i++;
+        continue;
+      }
+
+      // Everything else (spaces, ~, -, ---, punctuation, $, ^, _, etc.) acts as boundary
+      flushToken();
+      i++;
+    }
+    flushToken();
+  };
+
+  scanRange(0, visibleEnd);
+  return tokens;
+}
+
+interface ExpandedSpanChar {
+  char: string;
+  weight: number;
+  isTrueHyphen: boolean;
+}
+
+function getCharWeight(ch: string): number {
+  if (WHITESPACE_CHAR_RE.test(ch)) return 0.4;
+  if (COMBINING_MARK_RE.test(ch)) return 0;
+  if (WIDE_CHARS.has(ch)) return 1.35;
+  if (NARROW_CHARS.has(ch)) return 0.55;
+  if (THIN_PUNCT_CHARS.has(ch)) return 0.4;
+  return 1.0;
+}
+
+function expandSpanChars(span: PdfTextSpan): { chars: ExpandedSpanChar[]; charXs: number[] } {
+  const expanded: ExpandedSpanChar[] = [];
+  for (const rawCh of span.str) {
+    const lig = LIGATURE_MAP[rawCh];
+    if (lig) {
+      for (const subCh of lig) {
+        expanded.push({
+          char: subCh,
+          weight: getCharWeight(subCh),
+          isTrueHyphen: false,
+        });
+      }
+      continue;
+    }
+
+    let normCh = rawCh;
+    let weight = getCharWeight(rawCh);
+    let isTrueHyphen = false;
+
+    if (rawCh === '\u2018' || rawCh === '\u2019') {
+      normCh = "'";
+      weight = getCharWeight("'");
+    } else if (rawCh === '\u201C' || rawCh === '\u201D') {
+      normCh = '"';
+      weight = getCharWeight('"');
+    } else if (rawCh === '\u2014') {
+      normCh = '-';
+      weight = 1.35;
+    } else if (rawCh === '\u2013' || rawCh === '\u2212') {
+      normCh = '-';
+      weight = 1.0;
+    } else if (HYPHEN_CHAR_RE.test(rawCh)) {
+      isTrueHyphen = true;
+    }
+
+    expanded.push({ char: normCh, weight, isTrueHyphen });
+  }
+
+  const left = Number.isFinite(span.left) ? span.left : 0;
+  const width = Number.isFinite(span.width) ? Math.max(0, span.width) : 0;
+  const totalWeight = expanded.reduce((acc, item) => acc + item.weight, 0);
+
+  const charXs: number[] = [left];
+  if (expanded.length === 0) {
+    return { chars: expanded, charXs };
+  }
+
+  if (width <= 0 || totalWeight <= 0) {
+    for (let i = 0; i < expanded.length; i++) {
+      charXs.push(left + (width * (i + 1)) / expanded.length);
+    }
+    return { chars: expanded, charXs };
+  }
+
+  let acc = 0;
+  for (let i = 0; i < expanded.length; i++) {
+    acc += expanded[i].weight;
+    charXs.push(left + width * (acc / totalWeight));
+  }
+  charXs[charXs.length - 1] = left + width;
+
+  return { chars: expanded, charXs };
+}
+
+interface VisualLineGroup {
+  spans: PdfTextSpan[];
+  baselineY: number;
+  top: number;
+  bottom: number;
+  height: number;
+  maxHeight: number;
+  primaryBaselines: number[];
+}
+
+function medianOf(nums: ReadonlyArray<number>): number {
+  if (nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+function groupSpansIntoLines(spans: ReadonlyArray<PdfTextSpan>): VisualLineGroup[] {
+  const valid = spans.filter(
+    (s) =>
+      typeof s.str === 'string' &&
+      s.str.length > 0 &&
+      Number.isFinite(s.left) &&
+      Number.isFinite(s.top) &&
+      Number.isFinite(s.width) &&
+      Number.isFinite(s.height) &&
+      Number.isFinite(s.baselineY),
+  );
+  if (valid.length === 0) return [];
+
+  const sorted = [...valid].sort((a, b) => {
+    if (Math.abs(a.baselineY - b.baselineY) > 0.5) return a.baselineY - b.baselineY;
+    return a.left - b.left;
+  });
+
+  const lines: VisualLineGroup[] = [];
+
+  for (const span of sorted) {
+    const spanBottom = span.top + Math.max(0, span.height);
+    let bestLine: VisualLineGroup | null = null;
+    let bestDy = Number.POSITIVE_INFINITY;
+
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      const maxH = Math.max(line.height, span.height, 1);
+      const minH = Math.min(line.height, span.height);
+      const dy = Math.abs(span.baselineY - line.baselineY);
+      if (dy > Math.max(8, 0.85 * maxH) && span.baselineY - line.baselineY > 20) {
+        break;
+      }
+
+      const isSubOrSuper = minH > 0 && minH <= 0.72 * maxH;
+      const tol = isSubOrSuper ? Math.max(4, 0.75 * maxH) : Math.max(4, 0.55 * maxH);
+      if (dy > tol) continue;
+
+      const overlap = Math.min(spanBottom, line.bottom) - Math.max(span.top, line.top);
+      const verticalCompatible =
+        overlap > -2 || line.height <= 0 || span.height <= 0;
+      if (!verticalCompatible) continue;
+
+      if (dy < bestDy) {
+        bestDy = dy;
+        bestLine = line;
+      }
+    }
+
+    if (bestLine) {
+      bestLine.spans.push(span);
+      bestLine.top = Math.min(bestLine.top, span.top);
+      bestLine.bottom = Math.max(bestLine.bottom, spanBottom);
+      if (span.height > bestLine.maxHeight) {
+        bestLine.maxHeight = span.height;
+        bestLine.height = span.height;
+        bestLine.primaryBaselines = bestLine.spans
+          .filter((s) => s.height >= 0.75 * bestLine!.maxHeight)
+          .map((s) => s.baselineY);
+      } else if (span.height >= 0.75 * bestLine.maxHeight) {
+        bestLine.primaryBaselines.push(span.baselineY);
+      }
+      if (bestLine.primaryBaselines.length > 0) {
+        bestLine.baselineY = medianOf(bestLine.primaryBaselines);
+      }
+    } else {
+      const maxH = Math.max(0, span.height);
+      lines.push({
+        spans: [span],
+        baselineY: span.baselineY,
+        top: span.top,
+        bottom: spanBottom,
+        height: maxH,
+        maxHeight: maxH,
+        primaryBaselines: [span.baselineY],
+      });
+    }
+  }
+
+  lines.sort((a, b) => a.baselineY - b.baselineY);
+  return lines;
+}
+
+interface RunChunk {
+  chars: ExpandedSpanChar[];
+  charXs: number[];
+  top: number;
+  bottom: number;
+  right: number;
+  heightSum: number;
+  spanCount: number;
+  gutterBefore: boolean;
+}
+
+interface LineWordCandidateInfo {
+  firstWordIdx: number;
+  lastWordIdx: number;
+  lastWordTrailingHyphen: boolean;
+  segLeft: number;
+  segRight: number;
+  baselineY: number;
+  lineHeight: number;
+}
+
+export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): PdfTextSpan[] {
+  if (!spans || spans.length === 0) return [];
+
+  const cleaned: PdfTextSpan[] = [];
+  for (const span of spans) {
+    if (!span || typeof span.str !== 'string' || span.str.length === 0) continue;
+    const hadNonWs = /\S/.test(span.str);
+    const stripped = span.str.replace(C0_CONTROL_STRIP_RE, '');
+    if (hadNonWs && stripped.length === 0) {
+      // Dropped decorative glyphs such as \cancel slashes or cmex control glyphs
+      continue;
+    }
+    const trimmed = stripped.trim();
+    if (/^:{2,}$/.test(trimmed)) {
+      // Dropped \uwave wavy-underline colon runs
+      continue;
+    }
+    cleaned.push(stripped === span.str ? span : { ...span, str: stripped });
+  }
+
+  return cleaned.filter((span) => {
+    if (span.str.trim() !== ':' || span.height > 8.5) {
+      return true;
+    }
+    const sLeft = span.left;
+    const sRight = span.left + Math.max(0, span.width);
+    const hasCoveringSpanAbove = cleaned.some((other) => {
+      if (other === span || other.str.trim() === ':') return false;
+      const oRight = other.left + Math.max(0, other.width);
+      return (
+        other.top < span.top - 3 &&
+        other.top + Math.max(0, other.height) >= span.top - 4 &&
+        other.left <= sRight + 2 &&
+        oRight >= sLeft - 2
+      );
+    });
+    return !hasCoveringSpanAbove;
+  });
+}
+
+/**
+ * Group PDF text spans into visual lines and word tokens with per-character X bounds,
+ * ligature expansion, column gutter detection, and cross-line hyphenation linking.
+ */
+export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
+  if (!pageData || !pageData.spans || pageData.spans.length === 0) {
+    return [];
+  }
+
+  const filteredSpans = filterDecorativePdfSpans(pageData.spans);
+  if (filteredSpans.length === 0) return [];
+
+  const visualLines = groupSpansIntoLines(filteredSpans);
+  if (visualLines.length === 0) return [];
+
+  const words: PdfWord[] = [];
+  const lineSegments: LineWordCandidateInfo[][] = [];
+
+  for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
+    const line = visualLines[lineIdx];
+    const lineSpans = [...line.spans].sort((a, b) => {
+      if (Math.abs(a.left - b.left) > 0.2) return a.left - b.left;
+      return a.top - b.top;
+    });
+
+    const chunks: RunChunk[] = [];
+    let current: RunChunk | null = null;
+    let sawWhitespaceSpan = false;
+
+    for (const span of lineSpans) {
+      if (span.str.trim().length === 0) {
+        sawWhitespaceSpan = true;
+        continue;
+      }
+
+      const { chars, charXs } = expandSpanChars(span);
+      if (chars.length === 0) continue;
+
+      const spanBottom = span.top + Math.max(0, span.height);
+      const spanRight = span.left + Math.max(0, span.width);
+
+      if (current !== null) {
+        const prevChunk: RunChunk = current;
+        const curAvgH = prevChunk.spanCount > 0 ? prevChunk.heightSum / prevChunk.spanCount : 10;
+        const avgH = Math.max(1, 0.5 * (curAvgH + Math.max(0, span.height)) || 10);
+        const gap: number = span.left - prevChunk.right;
+        const mergeLimit = Math.max(1.2, 0.22 * avgH);
+        const overlapLimit = -Math.max(4, 0.5 * avgH);
+
+        if (!sawWhitespaceSpan && gap <= mergeLimit && gap >= overlapLimit) {
+          const prevRight = prevChunk.charXs[prevChunk.charXs.length - 1];
+          const nextLeft = charXs[0];
+          const prevCharStart = prevChunk.charXs[Math.max(0, prevChunk.charXs.length - 2)];
+          const joinX =
+            nextLeft >= prevRight
+              ? 0.5 * (prevRight + nextLeft)
+              : Math.max(prevCharStart, nextLeft);
+
+          prevChunk.charXs[prevChunk.charXs.length - 1] = joinX;
+          for (let k = 1; k < charXs.length; k++) {
+            const clamped = Math.max(prevChunk.charXs[prevChunk.charXs.length - 1], charXs[k]);
+            prevChunk.charXs.push(clamped);
+          }
+          prevChunk.chars.push(...chars);
+          prevChunk.top = Math.min(prevChunk.top, span.top);
+          prevChunk.bottom = Math.max(prevChunk.bottom, spanBottom);
+          prevChunk.right = Math.max(prevChunk.right, spanRight);
+          prevChunk.heightSum += Math.max(0, span.height);
+          prevChunk.spanCount += 1;
+          sawWhitespaceSpan = false;
+          continue;
+        }
+
+        const gutterThreshold = Math.max(24, 3.8 * avgH);
+        const isGutter: boolean = gap > gutterThreshold;
+        chunks.push(prevChunk);
+        current = {
+          chars,
+          charXs,
+          top: span.top,
+          bottom: spanBottom,
+          right: spanRight,
+          heightSum: Math.max(0, span.height),
+          spanCount: 1,
+          gutterBefore: isGutter,
+        };
+        sawWhitespaceSpan = false;
+      } else {
+        current = {
+          chars,
+          charXs,
+          top: span.top,
+          bottom: spanBottom,
+          right: spanRight,
+          heightSum: Math.max(0, span.height),
+          spanCount: 1,
+          gutterBefore: false,
+        };
+        sawWhitespaceSpan = false;
+      }
+    }
+
+    if (current !== null) {
+      chunks.push(current);
+    }
+
+    // Split run chunks into word tokens and group into column segments on this line
+    const segmentsOnLine: LineWordCandidateInfo[] = [];
+    let activeSeg: LineWordCandidateInfo | null = null;
+    let pendingGutter = false;
+
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx];
+      if (chunk.gutterBefore) {
+        pendingGutter = true;
+        if (activeSeg !== null) {
+          segmentsOnLine.push(activeSeg);
+          activeSeg = null;
+        }
+      }
+
+      const len = chunk.chars.length;
+      const chunkHeight = Math.max(0, chunk.bottom - chunk.top);
+      let tokStart = -1;
+      const wordRanges: Array<[number, number]> = [];
+
+      const isPdfWordCharAt = (idx: number): boolean => {
+        if (idx < 0 || idx >= len) return false;
+        return WORD_CHAR_OR_MARK_RE.test(chunk.chars[idx].char);
+      };
+
+      for (let i = 0; i < len; i++) {
+        const ch = chunk.chars[i].char;
+
+        if (WORD_CHAR_OR_MARK_RE.test(ch)) {
+          if (tokStart === -1) tokStart = i;
+          continue;
+        }
+
+        if (ch === "'") {
+          if (tokStart !== -1 && isPdfWordCharAt(i + 1)) {
+            continue;
+          }
+          if (tokStart !== -1) {
+            wordRanges.push([tokStart, i]);
+            tokStart = -1;
+          }
+          continue;
+        }
+
+        if (ch === '.') {
+          const prevDigit = tokStart !== -1 && i > 0 && DIGIT_RE.test(chunk.chars[i - 1].char);
+          const nextDigit = i + 1 < len && DIGIT_RE.test(chunk.chars[i + 1].char);
+          if (prevDigit && nextDigit) {
+            continue;
+          }
+          if (tokStart !== -1) {
+            wordRanges.push([tokStart, i]);
+            tokStart = -1;
+          }
+          continue;
+        }
+
+        if (WHITESPACE_CHAR_RE.test(ch) || PDF_SPLIT_PUNCT.has(ch) || !ALNUM_RE.test(ch)) {
+          if (tokStart !== -1) {
+            wordRanges.push([tokStart, i]);
+            tokStart = -1;
+          }
+        }
+      }
+
+      if (tokStart !== -1) {
+        wordRanges.push([tokStart, len]);
+      }
+
+      let chunkLastWordIdx = -1;
+      let chunkLastWordEnd = -1;
+
+      for (const [start, end] of wordRanges) {
+        const rawText = chunk.chars
+          .slice(start, end)
+          .map((c) => c.char)
+          .join('');
+        const norm = normalizeMatchKey(rawText);
+        if (norm.length === 0) continue;
+
+        const wordCharXs = chunk.charXs.slice(start, end + 1);
+        const left = wordCharXs[0];
+        const width = Math.max(0, wordCharXs[wordCharXs.length - 1] - left);
+        const wordIndex = words.length;
+
+        words.push({
+          text: rawText,
+          norm,
+          left,
+          top: chunk.top,
+          width,
+          height: chunkHeight,
+          baselineY: line.baselineY,
+          lineIndex: lineIdx,
+          wordIndex,
+          gutterBefore: pendingGutter,
+          charXs: wordCharXs,
+        });
+        pendingGutter = false;
+        chunkLastWordIdx = wordIndex;
+        chunkLastWordEnd = end;
+
+        if (activeSeg === null) {
+          activeSeg = {
+            firstWordIdx: wordIndex,
+            lastWordIdx: wordIndex,
+            lastWordTrailingHyphen: false,
+            segLeft: left,
+            segRight: left + width,
+            baselineY: line.baselineY,
+            lineHeight: Math.max(line.height, chunkHeight, 10),
+          };
+        } else {
+          activeSeg.lastWordIdx = wordIndex;
+          activeSeg.lastWordTrailingHyphen = false;
+          activeSeg.segLeft = Math.min(activeSeg.segLeft, left);
+          activeSeg.segRight = Math.max(activeSeg.segRight, left + width);
+        }
+      }
+
+      // Check if chunk ends with a single true hyphen directly attached to chunkLastWordIdx
+      if (activeSeg !== null && chunkLastWordIdx !== -1 && chunkLastWordEnd < len) {
+        const firstAfter = chunk.chars[chunkLastWordEnd];
+        if (firstAfter.isTrueHyphen) {
+          let onlyTrailingSpaces = true;
+          for (let k = chunkLastWordEnd + 1; k < len; k++) {
+            if (!WHITESPACE_CHAR_RE.test(chunk.chars[k].char)) {
+              onlyTrailingSpaces = false;
+              break;
+            }
+          }
+          if (onlyTrailingSpaces && activeSeg.lastWordIdx === chunkLastWordIdx) {
+            activeSeg.lastWordTrailingHyphen = true;
+          }
+        }
+      }
+    }
+
+    if (activeSeg !== null) {
+      segmentsOnLine.push(activeSeg);
+    }
+    lineSegments.push(segmentsOnLine);
+  }
+
+  // Link cross-line TeX hyphenation across consecutive visual lines in the same column segment
+  for (let lineIdx = 0; lineIdx + 1 < lineSegments.length; lineIdx++) {
+    const segsCur = lineSegments[lineIdx];
+    const segsNext = lineSegments[lineIdx + 1];
+    if (segsCur.length === 0 || segsNext.length === 0) continue;
+
+    for (const seg of segsCur) {
+      if (!seg.lastWordTrailingHyphen) continue;
+      const lastWord = words[seg.lastWordIdx];
+      if (!lastWord || !LETTER_RE.test(lastWord.text[lastWord.text.length - 1] ?? '')) continue;
+
+      let targetNextSeg: LineWordCandidateInfo | null = null;
+      if (segsCur.length === 1 && segsNext.length === 1) {
+        targetNextSeg = segsNext[0];
+      } else {
+        for (const cand of segsNext) {
+          const overlaps =
+            cand.segLeft <= seg.segRight + 40 && cand.segRight >= seg.segLeft - 40;
+          if (overlaps) {
+            targetNextSeg = cand;
+            break;
+          }
+        }
+      }
+      if (!targetNextSeg) continue;
+
+      const firstNext = words[targetNextSeg.firstWordIdx];
+      if (!firstNext) continue;
+      if (!/^[a-z]/.test(firstNext.text)) continue;
+
+      const yJump = firstNext.baselineY - lastWord.baselineY;
+      if (yJump <= 0 || yJump > 2.2 * seg.lineHeight) continue;
+
+      // Also skip if single-column gutter check shows huge horizontal misalignment
+      if (segsCur.length === 1 && segsNext.length === 1 && firstNext.gutterBefore) continue;
+
+      const joinedNorm = normalizeMatchKey(lastWord.text + firstNext.text);
+      if (!joinedNorm) continue;
+
+      const prefixLen = lastWord.text.length;
+      lastWord.endsWithHyphen = true;
+      lastWord.splitPartnerIndex = firstNext.wordIndex;
+      lastWord.splitJoinedNorm = joinedNorm;
+      lastWord.splitPrefixLen = prefixLen;
+
+      firstNext.splitPartnerIndex = lastWord.wordIndex;
+      firstNext.splitJoinedNorm = joinedNorm;
+      firstNext.splitPrefixLen = prefixLen;
+    }
+  }
+
+  return words;
+}
+
+interface MathRunChunk {
+  chars: ExpandedSpanChar[];
+  charXs: number[];
+  top: number;
+  bottom: number;
+  right: number;
+  heightSum: number;
+  spanCount: number;
+  gutterBefore: boolean;
+  lastSpanHeight: number;
+  lastSpanBaselineY: number;
+  lastSpanAsciiLettersOnly: boolean;
+}
+
+function appendChunkChars(
+  prevChunk: {
+    chars: ExpandedSpanChar[];
+    charXs: number[];
+    top: number;
+    bottom: number;
+    right: number;
+    heightSum: number;
+    spanCount: number;
+  },
+  chars: ExpandedSpanChar[],
+  charXs: number[],
+  span: PdfTextSpan,
+): void {
+  const prevRight = prevChunk.charXs[prevChunk.charXs.length - 1];
+  const nextLeft = charXs[0];
+  const prevCharStart = prevChunk.charXs[Math.max(0, prevChunk.charXs.length - 2)];
+  const joinX =
+    nextLeft >= prevRight
+      ? 0.5 * (prevRight + nextLeft)
+      : Math.max(prevCharStart, nextLeft);
+
+  prevChunk.charXs[prevChunk.charXs.length - 1] = joinX;
+  for (let k = 1; k < charXs.length; k++) {
+    const clamped = Math.max(prevChunk.charXs[prevChunk.charXs.length - 1], charXs[k]);
+    prevChunk.charXs.push(clamped);
+  }
+  prevChunk.chars.push(...chars);
+  prevChunk.top = Math.min(prevChunk.top, span.top);
+  prevChunk.bottom = Math.max(prevChunk.bottom, span.top + Math.max(0, span.height));
+  prevChunk.right = Math.max(prevChunk.right, span.left + Math.max(0, span.width));
+  prevChunk.heightSum += Math.max(0, span.height);
+  prevChunk.spanCount += 1;
+}
+
+/**
+ * Tokenize PDF text spans for mathematical formulas, preserving atomic variables,
+ * Greek letters, math operators/relations, and right/left equation tags without
+ * merging bases with sub/superscripts.
+ */
+export function buildPdfMathTokens(
+  pageData: PdfPageTextData,
+  displayMathContext = false,
+): PdfMathToken[] {
+  if (!pageData || !pageData.spans || pageData.spans.length === 0) {
+    return [];
+  }
+
+  const filteredSpans = filterDecorativePdfSpans(pageData.spans);
+  if (filteredSpans.length === 0) return [];
+
+  const visualLines = groupSpansIntoLines(filteredSpans);
+  if (visualLines.length === 0) return [];
+
+  const tokens: PdfMathToken[] = [];
+
+  for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
+    const line = visualLines[lineIdx];
+    const lineSpans = [...line.spans].sort((a, b) => {
+      if (Math.abs(a.left - b.left) > 0.2) return a.left - b.left;
+      return a.top - b.top;
+    });
+
+    const chunks: MathRunChunk[] = [];
+    let current: MathRunChunk | null = null;
+    let sawWhitespaceSpan = false;
+
+    for (const span of lineSpans) {
+      const spanTrimmed = span.str.trim();
+      if (spanTrimmed.length === 0) {
+        sawWhitespaceSpan = true;
+        continue;
+      }
+
+      const { chars, charXs } = expandSpanChars(span);
+      if (chars.length === 0) continue;
+
+      const spanHeight = Math.max(0, span.height);
+      const spanBottom = span.top + spanHeight;
+      const spanRight = span.left + Math.max(0, span.width);
+      const curAsciiOnly = ASCII_LETTER_ONLY_SPAN_RE.test(span.str);
+      const curStartsUpper = /^[A-Z]/.test(span.str);
+
+      if (current !== null) {
+        const prevChunk: MathRunChunk = current;
+        const curAvgH = prevChunk.spanCount > 0 ? prevChunk.heightSum / prevChunk.spanCount : 10;
+        const avgH = Math.max(1, 0.5 * (curAvgH + spanHeight) || 10);
+        const gap = span.left - prevChunk.right;
+        const mergeLimit = Math.max(0.9, 0.18 * avgH);
+        const overlapLimit = -Math.max(4, 0.5 * avgH);
+        const sameHeightBand =
+          prevChunk.lastSpanHeight > 0 &&
+          spanHeight > 0 &&
+          Math.min(prevChunk.lastSpanHeight, spanHeight) > 0.78 * Math.max(prevChunk.lastSpanHeight, spanHeight);
+        const sameBaseline = Math.abs(span.baselineY - prevChunk.lastSpanBaselineY) <= 1.8;
+
+        if (
+          !sawWhitespaceSpan &&
+          gap <= mergeLimit &&
+          gap >= overlapLimit &&
+          sameHeightBand &&
+          sameBaseline &&
+          prevChunk.lastSpanAsciiLettersOnly &&
+          curAsciiOnly &&
+          !curStartsUpper
+        ) {
+          appendChunkChars(prevChunk, chars, charXs, span);
+          prevChunk.lastSpanHeight = spanHeight;
+          prevChunk.lastSpanBaselineY = span.baselineY;
+          prevChunk.lastSpanAsciiLettersOnly = curAsciiOnly;
+          sawWhitespaceSpan = false;
+          continue;
+        }
+
+        const gutterThreshold = Math.max(24, 3.8 * avgH);
+        chunks.push(prevChunk);
+        current = {
+          chars,
+          charXs,
+          top: span.top,
+          bottom: spanBottom,
+          right: spanRight,
+          heightSum: spanHeight,
+          spanCount: 1,
+          gutterBefore: gap > gutterThreshold,
+          lastSpanHeight: spanHeight,
+          lastSpanBaselineY: span.baselineY,
+          lastSpanAsciiLettersOnly: curAsciiOnly,
+        };
+        sawWhitespaceSpan = false;
+      } else {
+        current = {
+          chars,
+          charXs,
+          top: span.top,
+          bottom: spanBottom,
+          right: spanRight,
+          heightSum: spanHeight,
+          spanCount: 1,
+          gutterBefore: false,
+          lastSpanHeight: spanHeight,
+          lastSpanBaselineY: span.baselineY,
+          lastSpanAsciiLettersOnly: curAsciiOnly,
+        };
+        sawWhitespaceSpan = false;
+      }
+    }
+
+    if (current !== null) {
+      chunks.push(current);
+    }
+
+    let pendingGutter = false;
+
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx];
+      if (chunk.gutterBefore) {
+        pendingGutter = true;
+      }
+
+      const len = chunk.chars.length;
+      const chunkHeight = Math.max(0, chunk.bottom - chunk.top);
+
+      // Equation number tags like (1), (2), (3a), (2.1) horizontally separated from formula body
+      let trimStart = 0;
+      while (trimStart < len && WHITESPACE_CHAR_RE.test(chunk.chars[trimStart].char)) trimStart++;
+      let trimEnd = len;
+      while (trimEnd > trimStart && WHITESPACE_CHAR_RE.test(chunk.chars[trimEnd - 1].char)) trimEnd--;
+      const rawTrimmed = chunk.chars
+        .slice(trimStart, trimEnd)
+        .map((c) => c.char)
+        .join('');
+
+      if (/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(rawTrimmed)) {
+        const chunkLeft = chunk.charXs[trimStart] ?? chunk.charXs[0];
+        const chunkRight = chunk.charXs[trimEnd] ?? chunk.right;
+        const leftGap = cIdx > 0 ? chunkLeft - chunks[cIdx - 1].right : Number.POSITIVE_INFINITY;
+        const rightGap =
+          cIdx + 1 < chunks.length ? chunks[cIdx + 1].charXs[0] - chunkRight : Number.POSITIVE_INFINITY;
+        const separatedOnLine =
+          chunks.length >= 2
+            ? (cIdx === chunks.length - 1 && leftGap >= 32) ||
+              (cIdx === 0 && rightGap >= 32) ||
+              (leftGap >= 32 && rightGap >= 32)
+            : displayMathContext &&
+              Number.isFinite(pageData.viewportWidth) &&
+              pageData.viewportWidth > 0 &&
+              chunkLeft > pageData.viewportWidth * 0.65;
+
+        if (separatedOnLine) {
+          const tagCharXs = chunk.charXs.slice(trimStart, trimEnd + 1);
+          const left = tagCharXs[0];
+          const width = Math.max(0, tagCharXs[tagCharXs.length - 1] - left);
+          tokens.push({
+            text: rawTrimmed,
+            norm: rawTrimmed.replace(/[()]/g, '').toLowerCase(),
+            rawSym: rawTrimmed,
+            isEquationTag: true,
+            left,
+            top: chunk.top,
+            width,
+            height: chunkHeight,
+            baselineY: line.baselineY,
+            lineIndex: lineIdx,
+            wordIndex: tokens.length,
+            gutterBefore: pendingGutter,
+            charXs: tagCharXs,
+          });
+          pendingGutter = false;
+          continue;
+        }
+      }
+
+      const emitChunkSlice = (
+        start: number,
+        end: number,
+        text: string,
+        norm: string,
+        rawSym: string,
+        isMathSym: boolean,
+      ): void => {
+        if (!norm) return;
+        const sliceXs = chunk.charXs.slice(start, end + 1);
+        const left = sliceXs[0];
+        const width = Math.max(0, sliceXs[sliceXs.length - 1] - left);
+        tokens.push({
+          text,
+          norm,
+          rawSym,
+          isMathSym,
+          left,
+          top: chunk.top,
+          width,
+          height: chunkHeight,
+          baselineY: line.baselineY,
+          lineIndex: lineIdx,
+          wordIndex: tokens.length,
+          gutterBefore: pendingGutter,
+          charXs: sliceXs,
+        });
+        pendingGutter = false;
+      };
+
+      const isMathRunLetterAt = (idx: number): boolean => {
+        if (idx < 0 || idx >= len) return false;
+        const raw = chunk.chars[idx].char;
+        if (DIGIT_RE.test(raw) || WHITESPACE_CHAR_RE.test(raw)) return false;
+        const folded = foldMathChar(raw);
+        if (GREEK_CHAR_RE.test(folded) || MATH_SYMBOL_CHARS.has(folded)) return false;
+        return LETTER_RE.test(folded) || COMBINING_MARK_RE.test(raw);
+      };
+
+      let i = 0;
+      while (i < len) {
+        const rawCh = chunk.chars[i].char;
+        if (WHITESPACE_CHAR_RE.test(rawCh)) {
+          i++;
+          continue;
+        }
+
+        if (DIGIT_RE.test(rawCh)) {
+          const start = i;
+          i++;
+          while (i < len) {
+            const c = chunk.chars[i].char;
+            if (DIGIT_RE.test(c)) {
+              i++;
+              continue;
+            }
+            if (c === '.' && i + 1 < len && DIGIT_RE.test(chunk.chars[i + 1].char)) {
+              i++;
+              continue;
+            }
+            break;
+          }
+          const rawText = chunk.chars.slice(start, i).map((c) => c.char).join('');
+          const norm = normalizeMatchKey(rawText);
+          emitChunkSlice(start, i, rawText, norm, rawText, false);
+          continue;
+        }
+
+        const folded = foldMathChar(rawCh);
+        if (GREEK_CHAR_RE.test(folded) || MATH_SYMBOL_CHARS.has(folded)) {
+          emitChunkSlice(i, i + 1, rawCh, folded.toLowerCase(), folded, true);
+          i++;
+          continue;
+        }
+
+        if (LETTER_RE.test(folded) || COMBINING_MARK_RE.test(rawCh)) {
+          const start = i;
+          i++;
+          while (i < len) {
+            if (isMathRunLetterAt(i)) {
+              i++;
+              continue;
+            }
+            if (!displayMathContext && chunk.chars[i].char === "'" && isMathRunLetterAt(i + 1)) {
+              i++;
+              continue;
+            }
+            break;
+          }
+
+          const runText = chunk.chars.slice(start, i).map((c) => c.char).join('');
+          const shouldSplitMathAtoms =
+            displayMathContext &&
+            ASCII_LETTER_ONLY_SPAN_RE.test(runText) &&
+            !MATH_2LETTER_KEEP.has(runText) &&
+            !MATH_WORD_OPERATORS.has(runText) &&
+            !MATH_WORD_OPERATORS.has(runText.toLowerCase()) &&
+            (runText.length === 2 ||
+              (runText.length >= 3 &&
+                runText.length <= 5 &&
+                (/[a-z][A-Z]/.test(runText) || /[A-Z]{2}/.test(runText))));
+          if (shouldSplitMathAtoms) {
+            for (let k = start; k < i; k++) {
+              const ch = chunk.chars[k].char;
+              emitChunkSlice(k, k + 1, ch, ch.toLowerCase(), ch, false);
+            }
+          } else {
+            const norm = normalizeMatchKey(runText);
+            emitChunkSlice(start, i, runText, norm, runText, false);
+          }
+          continue;
+        }
+
+        i++;
+      }
+    }
+  }
+
+  return tokens;
+}
+
+function isCmexAliasMatch(
+  a: { rawSym?: string; norm: string },
+  b: { rawSym?: string; norm: string },
+): boolean {
+  const aRaw = a.rawSym ?? '';
+  const bRaw = b.rawSym ?? '';
+  return (
+    (aRaw === '∫' && b.norm === 'z') ||
+    (bRaw === '∫' && a.norm === 'z') ||
+    (aRaw === '∑' && b.norm === 'p') ||
+    (bRaw === '∑' && a.norm === 'p') ||
+    (aRaw === '∏' && b.norm === 'q') ||
+    (bRaw === '∏' && a.norm === 'q')
+  );
+}
+
+interface MathRowBand {
+  baselineY: number;
+  top: number;
+  bottom: number;
+  tokens: PdfMathToken[];
+}
+
+function clusterMathRowBands(tokens: ReadonlyArray<PdfMathToken>): MathRowBand[] {
+  const active = tokens.filter((t) => !t.isEquationTag);
+  if (active.length === 0) return [];
+
+  const sortedByBaseline = [...active].sort((a, b) => a.baselineY - b.baselineY);
+  interface MicroBaseline {
+    tokens: PdfMathToken[];
+    baselines: number[];
+    medianBaseline: number;
+    mainHeightCount: number;
+    minX: number;
+    maxX: number;
+  }
+
+  const micros: MicroBaseline[] = [];
+  for (const tok of sortedByBaseline) {
+    const last = micros[micros.length - 1];
+    if (last && Math.abs(tok.baselineY - last.medianBaseline) <= 5.5) {
+      last.tokens.push(tok);
+      last.baselines.push(tok.baselineY);
+      last.medianBaseline = medianOf(last.baselines);
+      if (tok.height >= 9.5) last.mainHeightCount += 1;
+      last.minX = Math.min(last.minX, tok.left);
+      last.maxX = Math.max(last.maxX, tok.left + tok.width);
+    } else {
+      micros.push({
+        tokens: [tok],
+        baselines: [tok.baselineY],
+        medianBaseline: tok.baselineY,
+        mainHeightCount: tok.height >= 9.5 ? 1 : 0,
+        minX: tok.left,
+        maxX: tok.left + tok.width,
+      });
+    }
+  }
+
+  const prioritized = [...micros].sort((a, b) => {
+    const scoreA = a.mainHeightCount * 2 + a.tokens.length;
+    const scoreB = b.mainHeightCount * 2 + b.tokens.length;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return b.maxX - b.minX - (a.maxX - a.minX);
+  });
+
+  const centers: Array<{ baselineY: number; isWideMainLine: boolean }> = [];
+  for (const micro of prioritized) {
+    const isWideMainLine = micro.mainHeightCount >= 4 && micro.maxX - micro.minX >= 40;
+    let absorbed = false;
+    for (const c of centers) {
+      const dist = Math.abs(micro.medianBaseline - c.baselineY);
+      if (dist <= 11.5) {
+        absorbed = true;
+        break;
+      }
+      if (dist <= 22 && (!isWideMainLine || !c.isWideMainLine)) {
+        absorbed = true;
+        break;
+      }
+    }
+    if (!absorbed) {
+      centers.push({ baselineY: micro.medianBaseline, isWideMainLine });
+    }
+  }
+
+  const buckets: PdfMathToken[][] = centers.map(() => []);
+  const extraBuckets: Array<{ baselineY: number; tokens: PdfMathToken[] }> = [];
+
+  for (const tok of active) {
+    let bestIdx = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < centers.length; i++) {
+      const d = Math.abs(tok.baselineY - centers[i].baselineY);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1 && bestDist <= 32) {
+      buckets[bestIdx].push(tok);
+    } else {
+      const existing = extraBuckets.find((b) => Math.abs(tok.baselineY - b.baselineY) <= 18);
+      if (existing) {
+        existing.tokens.push(tok);
+      } else {
+        extraBuckets.push({ baselineY: tok.baselineY, tokens: [tok] });
+      }
+    }
+  }
+
+  const rawLists = [...buckets.filter((b) => b.length > 0), ...extraBuckets.map((e) => e.tokens)];
+  const bands: MathRowBand[] = rawLists.map((list) => {
+    const mainBs = list.filter((t) => t.height >= 9.5).map((t) => t.baselineY);
+    const baselineY = medianOf(mainBs.length > 0 ? mainBs : list.map((t) => t.baselineY));
+    let top = Number.POSITIVE_INFINITY;
+    let bottom = Number.NEGATIVE_INFINITY;
+    for (const t of list) {
+      top = Math.min(top, t.top);
+      bottom = Math.max(bottom, t.top + t.height);
+    }
+    list.sort((a, b) => {
+      const acx = a.left + a.width * 0.5;
+      const bcx = b.left + b.width * 0.5;
+      if (Math.abs(acx - bcx) > 0.5) return acx - bcx;
+      return a.top - b.top;
+    });
+    return { baselineY, top, bottom, tokens: list };
+  });
+
+  bands.sort((a, b) => a.baselineY - b.baselineY);
+  return bands;
+}
+
+function getSpatialMathNeighbors(
+  bands: ReadonlyArray<MathRowBand>,
+  targetTok: PdfMathToken,
+): { left: PdfMathToken[]; right: PdfMathToken[]; band: MathRowBand | null } {
+  let band: MathRowBand | null =
+    bands.find((b) => b.tokens.some((t) => t.wordIndex === targetTok.wordIndex)) ?? null;
+  if (!band && bands.length > 0) {
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const b of bands) {
+      const d = Math.abs(targetTok.baselineY - b.baselineY);
+      if (d <= 26 && d < bestDist) {
+        bestDist = d;
+        band = b;
+      }
+    }
+  }
+  if (!band) {
+    return { left: [], right: [], band: null };
+  }
+
+  let targetIdx = band.tokens.findIndex((t) => t.wordIndex === targetTok.wordIndex);
+  if (targetIdx === -1) {
+    const targetCx = targetTok.left + targetTok.width * 0.5;
+    let left = band.tokens.filter((t) => t.left + t.width * 0.5 < targetCx).reverse();
+    let right = band.tokens.filter((t) => t.left + t.width * 0.5 > targetCx);
+    return { left, right, band };
+  }
+
+  return {
+    left: band.tokens.slice(0, targetIdx).reverse(),
+    right: band.tokens.slice(targetIdx + 1),
+    band,
+  };
+}
+
+function scoreMathRowAgainstLine(
+  rowTokens: ReadonlyArray<PdfMathToken>,
+  lineTokens: ReadonlyArray<SourceToken>,
+): number {
+  const rowActive = rowTokens.filter((t) => !t.isEquationTag && t.norm.length > 0);
+  const lineActive = lineTokens.filter((t) => t.kind !== 'macro' && t.norm.length > 0);
+  if (rowActive.length === 0 || lineActive.length === 0) return 0;
+
+  const usedRow = new Uint8Array(rowActive.length);
+  const usedLine = new Uint8Array(lineActive.length);
+  let matchedWeight = 0;
+
+  // Pass 1: exact raw symbol matches
+  for (let li = 0; li < lineActive.length; li++) {
+    const lt = lineActive[li];
+    const lRaw = lt.rawSym ?? lt.text;
+    for (let ri = 0; ri < rowActive.length; ri++) {
+      if (usedRow[ri]) continue;
+      const rt = rowActive[ri];
+      const rRaw = rt.rawSym ?? rt.text;
+      if (lRaw === rRaw || lt.text === rt.text) {
+        usedLine[li] = 1;
+        usedRow[ri] = 1;
+        matchedWeight += 1.0;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: case-insensitive norm matches
+  for (let li = 0; li < lineActive.length; li++) {
+    if (usedLine[li]) continue;
+    const lt = lineActive[li];
+    for (let ri = 0; ri < rowActive.length; ri++) {
+      if (usedRow[ri]) continue;
+      if (lt.norm === rowActive[ri].norm) {
+        usedLine[li] = 1;
+        usedRow[ri] = 1;
+        matchedWeight += 0.85;
+        break;
+      }
+    }
+  }
+
+  // Pass 3: Computer Modern cmex big-operator aliases (\int <-> Z, \sum <-> P, \prod <-> Q)
+  for (let li = 0; li < lineActive.length; li++) {
+    if (usedLine[li]) continue;
+    const lt = lineActive[li];
+    for (let ri = 0; ri < rowActive.length; ri++) {
+      if (usedRow[ri]) continue;
+      if (isCmexAliasMatch(lt, rowActive[ri])) {
+        usedLine[li] = 1;
+        usedRow[ri] = 1;
+        matchedWeight += 0.75;
+        break;
+      }
+    }
+  }
+
+  return 0.5 * (matchedWeight / lineActive.length + matchedWeight / rowActive.length);
+}
+
+function rectsOverlapWithPadding(a: SyncTexRect, b: SyncTexRect, padX: number, padY: number): boolean {
+  return (
+    a.left <= b.left + b.width + padX &&
+    a.left + a.width >= b.left - padX &&
+    a.top <= b.top + b.height + padY &&
+    a.top + a.height >= b.top - padY
+  );
+}
+
+function getPdfLeftNeighbors(words: ReadonlyArray<PdfWord>, wordIdx: number, count: number): PdfWord[] {
+  const result: PdfWord[] = [];
+  if (wordIdx < 0 || wordIdx >= words.length) return result;
+  if (words[wordIdx].gutterBefore) return result;
+
+  for (let i = wordIdx - 1; i >= 0 && result.length < count; i--) {
+    result.push(words[i]);
+    if (words[i].gutterBefore) break;
+  }
+  return result;
+}
+
+function getPdfRightNeighbors(words: ReadonlyArray<PdfWord>, wordIdx: number, count: number): PdfWord[] {
+  const result: PdfWord[] = [];
+  for (let i = wordIdx + 1; i < words.length && result.length < count; i++) {
+    if (words[i].gutterBefore) break;
+    result.push(words[i]);
+  }
+  return result;
+}
+
+function normSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1.0;
+  if (a.length >= 3 && b.length >= 3 && (a.startsWith(b) || b.startsWith(a))) return 0.6;
+  return 0;
+}
+
+function normMathSimilarity(a: string, b: string): number {
+  const s = normSimilarity(a, b);
+  if (s > 0) return s;
+  if (isCmexAliasMatch({ norm: a, rawSym: a }, { norm: b, rawSym: b })) return 0.75;
+  return 0;
+}
+
+function scoreContextAlignment(
+  expectedNorms: ReadonlyArray<string>,
+  actualNorms: ReadonlyArray<string>,
+  weights: ReadonlyArray<number>,
+  allowCmexAlias = false,
+): number {
+  let score = 0;
+  let actualCursor = 0;
+  const maxActual = actualNorms.length;
+
+  for (let k = 0; k < expectedNorms.length && k < weights.length; k++) {
+    const exp = expectedNorms[k];
+    if (!exp) continue;
+
+    let bestMatchIdx = -1;
+    let bestSim = 0;
+    const lookLimit = Math.min(maxActual, actualCursor + 3);
+    for (let j = actualCursor; j < lookLimit; j++) {
+      const sim = allowCmexAlias
+        ? normMathSimilarity(exp, actualNorms[j])
+        : normSimilarity(exp, actualNorms[j]);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestMatchIdx = j;
+        if (sim === 1.0) break;
+      }
+    }
+
+    if (bestMatchIdx !== -1 && bestSim > 0) {
+      const skipPenalty = bestMatchIdx === actualCursor ? 1.0 : 0.85;
+      score += weights[k] * bestSim * skipPenalty;
+      actualCursor = bestMatchIdx + 1;
+    }
+  }
+  return score;
+}
+
+function pickActiveSourceToken(tokens: ReadonlyArray<SourceToken>, cursorCol: number): SourceToken | null {
+  if (tokens.length === 0) return null;
+
+  let insideMatch: SourceToken | null = null;
+  for (const tok of tokens) {
+    if (cursorCol >= tok.startCol && cursorCol <= tok.endCol) {
+      if (
+        !insideMatch ||
+        (cursorCol < tok.endCol && insideMatch.endCol === cursorCol)
+      ) {
+        insideMatch = tok;
+      }
+    }
+  }
+  if (insideMatch) return insideMatch;
+
+  let closest: SourceToken = tokens[0];
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const tok of tokens) {
+    const dist =
+      cursorCol < tok.startCol
+        ? tok.startCol - cursorCol
+        : cursorCol - tok.endCol;
+    const isPreceding = tok.endCol <= cursorCol;
+    // Slight tie-breaker preference for preceding token (e.g. caret right after space)
+    const adjustedDist = isPreceding ? dist - 0.1 : dist;
+    if (adjustedDist < bestDist) {
+      bestDist = adjustedDist;
+      closest = tok;
+    }
+  }
+  return closest;
+}
+
+function buildSingleBoxFallback(
+  vpSyncRects: ReadonlyArray<SyncTexRect>,
+  sourceLineText: string,
+  cursorCol: number,
+  opts?: ForwardRefineOptions,
+): RefinedForwardTarget {
+  const sorted = [...vpSyncRects].sort((a, b) => {
+    if (Math.abs(a.top - b.top) > 4) return a.top - b.top;
+    return a.left - b.left;
+  });
+
+  let rowRects = sorted;
+  if (opts?.mathMode && opts.blockLineCount && opts.blockLineCount > 1 && sorted.length > 1) {
+    const rows: SyncTexRect[][] = [];
+    for (const r of sorted) {
+      const rCy = r.top + r.height * 0.5;
+      const lastRow = rows[rows.length - 1];
+      if (lastRow) {
+        const ref = lastRow[0];
+        const refCy = ref.top + ref.height * 0.5;
+        if (Math.abs(rCy - refCy) <= Math.max(8, Math.max(r.height, ref.height) * 0.6)) {
+          lastRow.push(r);
+          continue;
+        }
+      }
+      rows.push([r]);
+    }
+    if (rows.length > 1) {
+      const lineIdx = Math.max(0, opts.blockLineIndex ?? 0);
+      const frac = lineIdx / Math.max(1, opts.blockLineCount - 1);
+      const chosenRowIdx = Math.max(0, Math.min(rows.length - 1, Math.round(frac * (rows.length - 1))));
+      rowRects = rows[chosenRowIdx];
+    }
+  }
+
+  const widths = rowRects.map((r) => Math.max(6, r.width));
+  const totalWidth = widths.reduce((sum, w) => sum + w, 0);
+  const lineFraction = Math.max(0, Math.min(1, cursorCol / Math.max(1, sourceLineText.length)));
+  const targetDist = lineFraction * totalWidth;
+
+  let acc = 0;
+  let chosenIdx = rowRects.length - 1;
+  let localFrac = 1;
+
+  for (let i = 0; i < rowRects.length; i++) {
+    const w = widths[i];
+    if (acc + w >= targetDist || i === rowRects.length - 1) {
+      chosenIdx = i;
+      localFrac = w > 0 ? Math.max(0, Math.min(1, (targetDist - acc) / w)) : 0;
+      break;
+    }
+    acc += w;
+  }
+
+  const chosen = rowRects[chosenIdx];
+  const rectWidth = Math.max(6, chosen.width);
+  const rectHeight = Math.max(10, chosen.height);
+  const caretX = chosen.left + localFrac * rectWidth;
+
+  return {
+    viewportRect: {
+      left: chosen.left,
+      top: chosen.top,
+      width: rectWidth,
+      height: rectHeight,
+    },
+    caret: {
+      x: caretX,
+      top: chosen.top,
+      height: rectHeight,
+    },
+    matchedWord: false,
+  };
+}
+
+function scoreBaseTokenPair(
+  srcTok: { norm: string; rawSym?: string },
+  pdfTok: { norm: string; rawSym?: string; splitJoinedNorm?: string },
+  isMath: boolean,
+): number {
+  if (isMath) {
+    if (srcTok.rawSym && pdfTok.rawSym && srcTok.rawSym === pdfTok.rawSym) {
+      return 105;
+    }
+    if (pdfTok.norm === srcTok.norm) {
+      return 95;
+    }
+    if (pdfTok.splitJoinedNorm && pdfTok.splitJoinedNorm === srcTok.norm) {
+      return 95;
+    }
+    if (isCmexAliasMatch(srcTok, pdfTok)) {
+      return 70;
+    }
+  } else {
+    if (pdfTok.norm === srcTok.norm) {
+      return 100;
+    }
+    if (pdfTok.splitJoinedNorm && pdfTok.splitJoinedNorm === srcTok.norm) {
+      return 95;
+    }
+  }
+
+  if (pdfTok.norm.length >= 3 && srcTok.norm.length >= 3) {
+    if (pdfTok.norm.startsWith(srcTok.norm) || srcTok.norm.startsWith(pdfTok.norm)) {
+      return 55;
+    }
+    if (
+      pdfTok.norm.length >= 4 &&
+      srcTok.norm.length >= 4 &&
+      (pdfTok.norm.includes(srcTok.norm) || srcTok.norm.includes(pdfTok.norm))
+    ) {
+      return 40;
+    }
+  }
+
+  return 0;
+}
+
+/**
+ * Refine a forward SyncTeX highlight to a single PDF word/symbol and sub-character caret,
+ * falling back cleanly to a single proportionally-placed SyncTeX rectangle.
+ */
+export function refineForwardSyncTarget(
+  vpSyncRects: ReadonlyArray<SyncTexRect>,
+  pageTextData: PdfPageTextData | null | undefined,
+  sourceLineText: string,
+  cursorCol: number,
+  opts?: ForwardRefineOptions,
+): RefinedForwardTarget | null {
+  if (!vpSyncRects || vpSyncRects.length === 0) {
+    return null;
+  }
+
+  const safeCol = Number.isFinite(cursorCol)
+    ? Math.max(0, Math.min(Math.round(cursorCol), sourceLineText.length))
+    : 0;
+
+  if (!pageTextData || !pageTextData.spans || pageTextData.spans.length === 0) {
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  const wantMath = Boolean(opts?.mathMode || hasInlineMathSyntax(sourceLineText));
+  let tokens = tokenizeLatexLine(
+    sourceLineText,
+    undefined,
+    wantMath ? { includeMathSymbols: true, mathMode: Boolean(opts?.mathMode) } : undefined,
+  );
+  let activeToken = pickActiveSourceToken(tokens, safeCol);
+  if (!activeToken) {
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  // If the cursor is on a prose word of a mixed prose + inline-math line, preserve exact prose matching.
+  let useMath = wantMath;
+  if (wantMath && !opts?.mathMode && !activeToken.inMath) {
+    useMath = false;
+    tokens = tokenizeLatexLine(sourceLineText);
+    activeToken = pickActiveSourceToken(tokens, safeCol);
+    if (!activeToken) {
+      return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+    }
+  }
+
+  const mathAllTokens = useMath
+    ? buildPdfMathTokens(pageTextData, Boolean(opts?.mathMode))
+    : null;
+  const words: PdfWord[] = mathAllTokens
+    ? mathAllTokens.filter((t) => !t.isEquationTag)
+    : buildPdfTextWords(pageTextData);
+
+  if (words.length === 0) {
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  const padTightX = useMath ? 14 : 12;
+  const padTightY = useMath ? 10 : 6;
+  const padWideX = useMath ? 26 : 24;
+  const padWideY = useMath ? 18 : 14;
+
+  let candidateIndices: number[] = [];
+  for (let i = 0; i < words.length; i++) {
+    if (vpSyncRects.some((r) => rectsOverlapWithPadding(words[i], r, padTightX, padTightY))) {
+      candidateIndices.push(i);
+    }
+  }
+  if (candidateIndices.length === 0) {
+    for (let i = 0; i < words.length; i++) {
+      if (vpSyncRects.some((r) => rectsOverlapWithPadding(words[i], r, padWideX, padWideY))) {
+        candidateIndices.push(i);
+      }
+    }
+  }
+
+  if (candidateIndices.length === 0) {
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  const rowBands = useMath ? clusterMathRowBands(words as PdfMathToken[]) : null;
+  const rowBonusByWordIndex = new Map<number, number>();
+  const bandFracByWordIndex = new Map<number, number>();
+  if (useMath && opts?.mathMode && candidateIndices.length > 0) {
+    const candBands = clusterMathRowBands(candidateIndices.map((i) => words[i] as PdfMathToken));
+    if (candBands.length > 1) {
+      for (let bIdx = 0; bIdx < candBands.length; bIdx++) {
+        const band = candBands[bIdx];
+        const overlap = scoreMathRowAgainstLine(band.tokens, tokens) * 120;
+        let posTie = 0;
+        if (opts.blockLineCount && opts.blockLineCount > 1 && opts.blockLineIndex !== undefined) {
+          const srcFrac = Math.max(0, Math.min(1, opts.blockLineIndex / (opts.blockLineCount - 1)));
+          const bandFrac = bIdx / (candBands.length - 1);
+          posTie = 16 * (1 - Math.abs(srcFrac - bandFrac));
+        }
+        const bonus = overlap + posTie;
+        for (let tIdx = 0; tIdx < band.tokens.length; tIdx++) {
+          const tok = band.tokens[tIdx];
+          rowBonusByWordIndex.set(tok.wordIndex, bonus);
+          bandFracByWordIndex.set(
+            tok.wordIndex,
+            band.tokens.length > 1 ? tIdx / (band.tokens.length - 1) : 0.5,
+          );
+        }
+      }
+    }
+  }
+
+  const getNeighborsForIdx = (idx: number, count: number): { left: string[]; right: string[] } => {
+    if (rowBands) {
+      const sp = getSpatialMathNeighbors(rowBands, words[idx] as PdfMathToken);
+      return {
+        left: sp.left.slice(0, count).map((n) => n.norm),
+        right: sp.right.slice(0, count).map((n) => n.norm),
+      };
+    }
+    return {
+      left: getPdfLeftNeighbors(words, idx, count).map((n) => n.norm),
+      right: getPdfRightNeighbors(words, idx, count).map((n) => n.norm),
+    };
+  };
+
+  const tokLen = Math.max(1, activeToken.endCol - activeToken.startCol);
+  const charInToken = Math.max(0, Math.min(tokLen, safeCol - activeToken.startCol));
+  const charRatio = charInToken / tokLen;
+
+  const activeTokIdx = tokens.indexOf(activeToken);
+
+  if (activeToken.kind === 'macro') {
+    let prevWordTok: SourceToken | null = null;
+    for (let i = activeTokIdx - 1; i >= 0; i--) {
+      if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
+        prevWordTok = tokens[i];
+        break;
+      }
+    }
+    let nextWordTok: SourceToken | null = null;
+    for (let i = activeTokIdx + 1; i < tokens.length; i++) {
+      if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
+        nextWordTok = tokens[i];
+        break;
+      }
+    }
+
+    let bestIdx = -1;
+    let bestScore = -1;
+    for (const idx of candidateIndices) {
+      const w = words[idx];
+      let score = 0;
+      const { left: leftN, right: rightN } = getNeighborsForIdx(idx, 2);
+
+      if (prevWordTok) {
+        if (leftN[0] === prevWordTok.norm) score += 50;
+        else if (leftN[1] === prevWordTok.norm) score += 30;
+      }
+      if (nextWordTok) {
+        if (rightN[0] === nextWordTok.norm) score += 50;
+        else if (rightN[1] === nextWordTok.norm) score += 30;
+      }
+      if (score === 0) continue;
+
+      if (/^\d+[a-z]?$/i.test(w.text) || w.text.length <= 4) {
+        score += 20;
+      }
+      if (vpSyncRects.some((r) => rectsOverlapWithPadding(w, r, 2, 2))) {
+        score += 10;
+      }
+      score += rowBonusByWordIndex.get(w.wordIndex) ?? 0;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+
+    if (bestIdx !== -1 && bestScore >= 45) {
+      const matched = words[bestIdx];
+      const caretIdx = Math.max(0, Math.min(matched.text.length, Math.round(charRatio * matched.text.length)));
+      const caretX = matched.charXs[caretIdx] ?? matched.left;
+      return {
+        viewportRect: {
+          left: matched.left - 1.5,
+          top: matched.top - 1,
+          width: matched.width + 3,
+          height: matched.height + 2,
+        },
+        caret: {
+          x: caretX,
+          top: matched.top - 1,
+          height: matched.height + 2,
+        },
+        matchedWord: true,
+        matchedText: matched.text,
+      };
+    }
+
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  // Case B: word / number / math token
+  if (!activeToken.norm) {
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  const leftSrcNorms: string[] = [];
+  for (let i = activeTokIdx - 1; i >= 0 && leftSrcNorms.length < 3; i--) {
+    if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
+      leftSrcNorms.push(tokens[i].norm);
+    }
+  }
+  const rightSrcNorms: string[] = [];
+  for (let i = activeTokIdx + 1; i < tokens.length && rightSrcNorms.length < 3; i++) {
+    if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
+      rightSrcNorms.push(tokens[i].norm);
+    }
+  }
+
+  const wordTokens = tokens.filter((t) => t.norm.length > 0);
+  const posInWordTokens = wordTokens.indexOf(activeToken);
+  const srcFrac = wordTokens.length > 1 && posInWordTokens >= 0
+    ? posInWordTokens / (wordTokens.length - 1)
+    : 0.5;
+
+  let bestCandPos = -1;
+  let bestScore = -1;
+  let bestHasContext = false;
+  let bestBaseScore = 0;
+
+  for (let candPos = 0; candPos < candidateIndices.length; candPos++) {
+    const idx = candidateIndices[candPos];
+    const w = words[idx];
+
+    const baseScore = scoreBaseTokenPair(activeToken, w as PdfMathToken, useMath);
+    const { left: leftNeighbors, right: rightNeighbors } = getNeighborsForIdx(idx, 5);
+    const contextScore =
+      scoreContextAlignment(leftSrcNorms, leftNeighbors, [35, 22, 12], useMath) +
+      scoreContextAlignment(rightSrcNorms, rightNeighbors, [35, 22, 12], useMath);
+
+    if (baseScore === 0 && contextScore < 50) {
+      continue;
+    }
+
+    const candFrac =
+      bandFracByWordIndex.get(w.wordIndex) ??
+      (candidateIndices.length > 1 ? candPos / (candidateIndices.length - 1) : 0.5);
+    const posBonus = 10 * (1 - Math.abs(srcFrac - candFrac));
+    const rowBonus = rowBonusByWordIndex.get(w.wordIndex) ?? 0;
+    const totalScore = baseScore + contextScore + posBonus + rowBonus;
+
+    if (totalScore > bestScore) {
+      bestScore = totalScore;
+      bestCandPos = candPos;
+      bestHasContext = contextScore > 0;
+      bestBaseScore = baseScore;
+    }
+  }
+
+  const meetsThreshold =
+    bestCandPos !== -1 &&
+    (bestScore >= 50 || (bestHasContext && bestScore >= 35 && bestBaseScore > 0));
+
+  if (!meetsThreshold) {
+    return buildSingleBoxFallback(vpSyncRects, sourceLineText, safeCol, opts);
+  }
+
+  let targetWord = words[candidateIndices[bestCandPos]];
+  let caretIdx = Math.max(
+    0,
+    Math.min(targetWord.text.length, Math.round(charRatio * targetWord.text.length)),
+  );
+
+  // Split cross-line hyphenated match: select exact half containing charRatio
+  if (
+    targetWord.splitJoinedNorm &&
+    targetWord.splitJoinedNorm === activeToken.norm &&
+    targetWord.norm !== activeToken.norm &&
+    targetWord.splitPartnerIndex !== undefined &&
+    targetWord.splitPrefixLen !== undefined
+  ) {
+    const partner = words[targetWord.splitPartnerIndex];
+    if (partner) {
+      const firstHalf = targetWord.endsWithHyphen ? targetWord : partner;
+      const secondHalf = targetWord.endsWithHyphen ? partner : targetWord;
+      const totalJoinedLen = Math.max(1, firstHalf.text.length + secondHalf.text.length);
+      const splitFrac = firstHalf.text.length / totalJoinedLen;
+
+      if (charRatio <= splitFrac) {
+        targetWord = firstHalf;
+        const localRatio = splitFrac > 0 ? charRatio / splitFrac : 0;
+        caretIdx = Math.max(
+          0,
+          Math.min(firstHalf.text.length, Math.round(localRatio * firstHalf.text.length)),
+        );
+      } else {
+        targetWord = secondHalf;
+        const remFrac = 1 - splitFrac;
+        const localRatio = remFrac > 0 ? (charRatio - splitFrac) / remFrac : 0;
+        caretIdx = Math.max(
+          0,
+          Math.min(secondHalf.text.length, Math.round(localRatio * secondHalf.text.length)),
+        );
+      }
+    }
+  }
+
+  const caretX = targetWord.charXs[caretIdx] ?? targetWord.left;
+  return {
+    viewportRect: {
+      left: targetWord.left - 1.5,
+      top: targetWord.top - 1,
+      width: targetWord.width + 3,
+      height: targetWord.height + 2,
+    },
+    caret: {
+      x: caretX,
+      top: targetWord.top - 1,
+      height: targetWord.height + 2,
+    },
+    matchedWord: true,
+    matchedText: targetWord.text,
+  };
+}
+
+function pointToRectDistance(x: number, y: number, w: PdfWord): number {
+  const dx = x < w.left ? w.left - x : x > w.left + w.width ? x - (w.left + w.width) : 0;
+  const dy = y < w.top ? w.top - y : y > w.top + w.height ? y - (w.top + w.height) : 0;
+  return Math.hypot(dx, dy);
+}
+
+function findClickedPdfWord(words: ReadonlyArray<PdfWord>, vpX: number, vpY: number): PdfWord | null {
+  let bestHit: PdfWord | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  let bestCenterDist = Number.POSITIVE_INFINITY;
+
+  for (const w of words) {
+    if (
+      vpX >= w.left - 4 &&
+      vpX <= w.left + w.width + 4 &&
+      vpY >= w.top - 3 &&
+      vpY <= w.top + w.height + 3
+    ) {
+      const dist = pointToRectDistance(vpX, vpY, w);
+      const centerDist = Math.hypot(vpX - (w.left + w.width / 2), vpY - (w.top + w.height / 2));
+      if (
+        dist < bestDist - 1e-6 ||
+        (Math.abs(dist - bestDist) <= 1e-6 && centerDist < bestCenterDist)
+      ) {
+        bestHit = w;
+        bestDist = dist;
+        bestCenterDist = centerDist;
+      }
+    }
+  }
+  if (bestHit) return bestHit;
+
+  // Fallback: nearest word on same visual line within 16pt horizontally
+  let bestSameLine: PdfWord | null = null;
+  let bestDx = Number.POSITIVE_INFINITY;
+  let bestDy = Number.POSITIVE_INFINITY;
+
+  for (const w of words) {
+    const centerY = w.top + w.height / 2;
+    const dy = Math.abs(vpY - centerY);
+    if (dy > 0.7 * w.height + 4) continue;
+    const dx = vpX < w.left ? w.left - vpX : vpX > w.left + w.width ? vpX - (w.left + w.width) : 0;
+    if (dx <= 16 && (dx < bestDx - 1e-6 || (Math.abs(dx - bestDx) <= 1e-6 && dy < bestDy))) {
+      bestSameLine = w;
+      bestDx = dx;
+      bestDy = dy;
+    }
+  }
+
+  return bestSameLine;
+}
+
+function getSourceNeighborNorms(
+  tokens: ReadonlyArray<SourceToken>,
+  idx: number,
+  direction: -1 | 1,
+  maxNorms: number,
+  maxStep: number,
+): string[] {
+  const norms: string[] = [];
+  for (
+    let i = idx + direction, steps = 0;
+    i >= 0 && i < tokens.length && steps < maxStep && norms.length < maxNorms;
+    i += direction, steps++
+  ) {
+    if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
+      norms.push(tokens[i].norm);
+    }
+  }
+  return norms;
+}
+
+function findNormIndex(
+  pdfNorms: ReadonlyArray<string>,
+  tok: { norm: string; rawSym?: string },
+  allowCmexAlias: boolean,
+): number {
+  const exact = pdfNorms.indexOf(tok.norm);
+  if (exact !== -1) return exact;
+  if (allowCmexAlias) {
+    for (let i = 0; i < pdfNorms.length; i++) {
+      if (isCmexAliasMatch(tok, { norm: pdfNorms[i], rawSym: pdfNorms[i] })) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Refine an inverse SyncTeX jump to exact `[fromCol, toCol]` word bounds and `cursorCol`
+ * inside the source file using PDF text geometry and surrounding token context.
+ */
+export function refineInverseSyncTarget(
+  pageTextData: PdfPageTextData | null | undefined,
+  vpX: number,
+  vpY: number,
+  sourceFileText: string,
+  syncTexLine: number,
+  opts?: { fromKeyboard?: boolean },
+): RefinedInverseTarget {
+  const lines = sourceFileText.split(/\r\n|\r|\n/);
+  const lineCount = Math.max(1, lines.length);
+  const baseLine = Math.max(
+    1,
+    Math.min(Number.isFinite(syncTexLine) ? Math.round(syncTexLine) : 1, lineCount),
+  );
+  const baseLineText = lines[baseLine - 1] ?? '';
+  const firstNonWsFor = (ln: number): number => {
+    const idx = (lines[ln - 1] ?? '').search(/\S/);
+    return idx === -1 ? 0 : idx;
+  };
+
+  const collapsedFallbackFor = (
+    targetLine: number,
+    extra?: { clickedWordRect?: SyncTexRect; clickedCaret?: PdfSyncCaret },
+  ): RefinedInverseTarget => {
+    const col = firstNonWsFor(targetLine);
+    return {
+      line: targetLine,
+      fromCol: col,
+      toCol: col,
+      cursorCol: col,
+      matchedWord: false,
+      ...extra,
+    };
+  };
+
+  if (
+    !pageTextData ||
+    !pageTextData.spans ||
+    pageTextData.spans.length === 0 ||
+    !Number.isFinite(vpX) ||
+    !Number.isFinite(vpY)
+  ) {
+    return collapsedFallbackFor(baseLine);
+  }
+
+  // Keep opts typed/consumed cleanly (keyboard jumps still match if a word sits near center,
+  // and fall back cleanly to beginning of baseLine when center hits whitespace)
+  void opts;
+
+  const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
+  let minLine = Math.max(1, baseLine - 2);
+  let maxLine = Math.min(lineCount, baseLine + 2);
+  if (displayBlock) {
+    minLine = Math.min(minLine, displayBlock.startLine);
+    maxLine = Math.max(maxLine, displayBlock.endLine);
+  }
+
+  let hasMathInWindow = displayBlock !== null;
+  if (!hasMathInWindow) {
+    for (let ln = minLine; ln <= maxLine; ln++) {
+      if (hasInlineMathSyntax(lines[ln - 1] ?? '')) {
+        hasMathInWindow = true;
+        break;
+      }
+    }
+  }
+
+  const words: PdfWord[] = hasMathInWindow
+    ? buildPdfMathTokens(pageTextData, displayBlock !== null)
+    : buildPdfTextWords(pageTextData);
+
+  if (words.length === 0) {
+    return collapsedFallbackFor(baseLine);
+  }
+
+  let clickedWord = findClickedPdfWord(words, vpX, vpY);
+  let proseWordsCache: PdfWord[] | null = hasMathInWindow ? null : words;
+  if (!clickedWord && hasMathInWindow) {
+    proseWordsCache = buildPdfTextWords(pageTextData);
+    clickedWord = findClickedPdfWord(proseWordsCache, vpX, vpY);
+  }
+
+  const pickBestBodyLine = (rowScoreByLine?: Map<number, number>): number => {
+    if (!displayBlock) return baseLine;
+    let bestLn = -1;
+    let bestScore = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+      const txt = lines[ln - 1] ?? '';
+      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+      const s = rowScoreByLine?.get(ln) ?? 0;
+      const dist = Math.abs(ln - baseLine);
+      if (bestLn === -1 || s > bestScore + 1e-6 || (Math.abs(s - bestScore) <= 1e-6 && dist < bestDist)) {
+        bestLn = ln;
+        bestScore = s;
+        bestDist = dist;
+      }
+    }
+    return bestLn !== -1 ? bestLn : baseLine;
+  };
+
+  const baseIsPureDelimiter = Boolean(displayBlock && isPureMathDelimiterLine(baseLineText));
+
+  if (!clickedWord) {
+    return collapsedFallbackFor(baseIsPureDelimiter ? pickBestBodyLine() : baseLine);
+  }
+
+  let clickedCharIdx = 0;
+  let minCharDx = Number.POSITIVE_INFINITY;
+  for (let c = 0; c < clickedWord.charXs.length; c++) {
+    const dx = Math.abs(vpX - clickedWord.charXs[c]);
+    if (dx < minCharDx) {
+      minCharDx = dx;
+      clickedCharIdx = c;
+    }
+  }
+  const clickedCharRatio =
+    clickedWord.text.length > 0 ? clickedCharIdx / clickedWord.text.length : 0;
+
+  const clickedWordRect: SyncTexRect = {
+    left: clickedWord.left - 1.5,
+    top: clickedWord.top - 1,
+    width: clickedWord.width + 3,
+    height: clickedWord.height + 2,
+  };
+  const clickedCaret: PdfSyncCaret = {
+    x: clickedWord.charXs[clickedCharIdx] ?? clickedWord.left,
+    top: clickedWord.top - 1,
+    height: clickedWord.height + 2,
+  };
+
+  const tokensByLine = new Map<number, SourceToken[]>();
+  const windowTokens: SourceToken[] = [];
+  for (let ln = minLine; ln <= maxLine; ln++) {
+    const lineInDisplayMath = Boolean(
+      displayBlock && ln >= displayBlock.startLine && ln <= displayBlock.endLine,
+    );
+    const lineTokens = tokenizeLatexLine(
+      lines[ln - 1] ?? '',
+      ln,
+      hasMathInWindow ? { includeMathSymbols: true, mathMode: lineInDisplayMath } : undefined,
+    );
+    tokensByLine.set(ln, lineTokens);
+    windowTokens.push(...lineTokens);
+  }
+
+  const rowBands = hasMathInWindow ? clusterMathRowBands(words as PdfMathToken[]) : null;
+  const clickedMathTok = clickedWord as PdfMathToken;
+
+  // Clicking a right/left margin equation number (e.g. (1), (2), (3)) jumps to that equation row
+  if (hasMathInWindow && clickedMathTok.isEquationTag && rowBands) {
+    const clickedCy = clickedMathTok.top + clickedMathTok.height * 0.5;
+    let tagBand: MathRowBand | null = null;
+    let bestDy = Number.POSITIVE_INFINITY;
+    for (const b of rowBands) {
+      const dy = Math.abs(b.baselineY - clickedMathTok.baselineY);
+      if (dy <= 26 && dy < bestDy) {
+        bestDy = dy;
+        tagBand = b;
+      }
+    }
+    const rowTokens =
+      tagBand?.tokens ??
+      (words as PdfMathToken[]).filter(
+        (t) =>
+          !t.isEquationTag &&
+          Math.abs(t.top + t.height * 0.5 - clickedCy) <= 18,
+      );
+
+    const candStart = displayBlock ? displayBlock.startLine : minLine;
+    const candEnd = displayBlock ? displayBlock.endLine : maxLine;
+    let bestLn = -1;
+    let bestRowScore = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let ln = candStart; ln <= candEnd; ln++) {
+      const txt = lines[ln - 1] ?? '';
+      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+      const lineToks = tokensByLine.get(ln) ?? [];
+      const rowScore = scoreMathRowAgainstLine(rowTokens, lineToks);
+      const dist = Math.abs(ln - baseLine);
+      if (
+        bestLn === -1 ||
+        rowScore > bestRowScore + 1e-6 ||
+        (Math.abs(rowScore - bestRowScore) <= 1e-6 && dist < bestDist)
+      ) {
+        bestLn = ln;
+        bestRowScore = rowScore;
+        bestDist = dist;
+      }
+    }
+
+    if (bestLn !== -1) {
+      const lineToks = (tokensByLine.get(bestLn) ?? []).filter(
+        (t) => t.kind !== 'macro' && t.norm.length > 0,
+      );
+      const firstTok = lineToks[0];
+      const fallbackCol = firstNonWsFor(bestLn);
+      return {
+        line: bestLn,
+        fromCol: firstTok ? firstTok.startCol : fallbackCol,
+        toCol: firstTok ? firstTok.endCol : fallbackCol,
+        cursorCol: firstTok ? firstTok.startCol : fallbackCol,
+        matchedWord: true,
+        clickedWordRect,
+        clickedCaret,
+      };
+    }
+
+    return collapsedFallbackFor(baseIsPureDelimiter ? pickBestBodyLine() : baseLine, {
+      clickedWordRect,
+      clickedCaret,
+    });
+  }
+
+  let leftPdfNorms: string[];
+  let rightPdfNorms: string[];
+  let clickedBand: MathRowBand | null = null;
+  if (rowBands) {
+    const spatial = getSpatialMathNeighbors(rowBands, clickedMathTok);
+    leftPdfNorms = spatial.left.slice(0, 4).map((w) => w.norm);
+    rightPdfNorms = spatial.right.slice(0, 4).map((w) => w.norm);
+    clickedBand = spatial.band;
+  } else {
+    leftPdfNorms = getPdfLeftNeighbors(words, clickedWord.wordIndex, 3).map((w) => w.norm);
+    rightPdfNorms = getPdfRightNeighbors(words, clickedWord.wordIndex, 3).map((w) => w.norm);
+  }
+
+  const rowScoreByLine = new Map<number, number>();
+  if (displayBlock && clickedBand) {
+    for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+      if (isPureMathDelimiterLine(lines[ln - 1] ?? '')) continue;
+      rowScoreByLine.set(
+        ln,
+        scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75,
+      );
+    }
+  }
+
+  if (windowTokens.length === 0) {
+    return collapsedFallbackFor(
+      baseIsPureDelimiter ? pickBestBodyLine(rowScoreByLine) : baseLine,
+      { clickedWordRect, clickedCaret },
+    );
+  }
+
+  // Only consult prose hyphen-split partner when clicking a multi-letter non-symbol word
+  let hyphenProseWord: PdfWord | null = clickedWord.splitJoinedNorm ? clickedWord : null;
+  if (
+    hasMathInWindow &&
+    !hyphenProseWord &&
+    !clickedMathTok.isMathSym &&
+    clickedWord.norm.length >= 3
+  ) {
+    if (!proseWordsCache) {
+      proseWordsCache = buildPdfTextWords(pageTextData);
+    }
+    const foundProse = findClickedPdfWord(proseWordsCache, vpX, vpY);
+    if (foundProse?.splitJoinedNorm && foundProse.norm === clickedWord.norm) {
+      hyphenProseWord = foundProse;
+    }
+  }
+
+  let bestTok: SourceToken | null = null;
+  let bestScore = -1;
+  const looksShortOrNumeric =
+    /^\d+$/.test(clickedWord.text) || clickedWord.text.length <= 4;
+
+  for (let idx = 0; idx < windowTokens.length; idx++) {
+    const tok = windowTokens[idx];
+    const tokLine = tok.line ?? baseLine;
+    const delta = Math.abs(tokLine - baseLine);
+    const lineBonus = baseIsPureDelimiter ? 0 : delta === 0 ? 25 : delta === 1 ? 10 : 0;
+    const rowScore = rowScoreByLine.get(tokLine) ?? 0;
+
+    if (tok.kind === 'macro') {
+      if (!looksShortOrNumeric) continue;
+      const srcLeft = getSourceNeighborNorms(windowTokens, idx, -1, 2, 3);
+      const srcRight = getSourceNeighborNorms(windowTokens, idx, 1, 2, 3);
+      const leftMatch =
+        srcLeft.length > 0 &&
+        (leftPdfNorms[0] === srcLeft[0] ||
+          (leftPdfNorms.length > 1 && leftPdfNorms[1] === srcLeft[0]));
+      const rightMatch =
+        srcRight.length > 0 &&
+        (rightPdfNorms[0] === srcRight[0] ||
+          (rightPdfNorms.length > 1 && rightPdfNorms[1] === srcRight[0]));
+
+      if (!leftMatch && !rightMatch) continue;
+      const score = (leftMatch && rightMatch ? 110 : 70) + lineBonus + rowScore;
+      if (score > bestScore) {
+        bestScore = score;
+        bestTok = tok;
+      }
+      continue;
+    }
+
+    const activeClickedPdf = hyphenProseWord
+      ? {
+          norm: clickedWord.norm,
+          rawSym: clickedMathTok.rawSym,
+          splitJoinedNorm: hyphenProseWord.splitJoinedNorm,
+        }
+      : clickedMathTok;
+    const base = scoreBaseTokenPair(tok, activeClickedPdf, hasMathInWindow);
+    if (base === 0) continue;
+
+    const srcLeft = getSourceNeighborNorms(windowTokens, idx, -1, 5, 6);
+    const srcRight = getSourceNeighborNorms(windowTokens, idx, 1, 5, 6);
+    const contextScore =
+      scoreContextAlignment(leftPdfNorms, srcLeft, [35, 20, 10], hasMathInWindow) +
+      scoreContextAlignment(rightPdfNorms, srcRight, [35, 20, 10], hasMathInWindow);
+
+    const score = base + contextScore + lineBonus + rowScore;
+    if (score > bestScore) {
+      bestScore = score;
+      bestTok = tok;
+    }
+  }
+
+  if (bestTok !== null && bestScore >= 65) {
+    let cursorCol: number;
+    if (bestTok.kind === 'macro') {
+      cursorCol = bestTok.startCol;
+    } else if (
+      hyphenProseWord?.splitJoinedNorm &&
+      bestTok.norm === hyphenProseWord.splitJoinedNorm &&
+      bestTok.norm !== hyphenProseWord.norm &&
+      hyphenProseWord.splitPartnerIndex !== undefined &&
+      hyphenProseWord.splitPrefixLen !== undefined
+    ) {
+      const partnerSource = proseWordsCache ?? words;
+      const partner = partnerSource[hyphenProseWord.splitPartnerIndex];
+      const totalJoinedLen = partner
+        ? hyphenProseWord.endsWithHyphen
+          ? hyphenProseWord.text.length + partner.text.length
+          : partner.text.length + hyphenProseWord.text.length
+        : Math.max(1, hyphenProseWord.splitPrefixLen + hyphenProseWord.text.length);
+      const joinedRatio = hyphenProseWord.endsWithHyphen
+        ? clickedCharIdx / Math.max(1, totalJoinedLen)
+        : (hyphenProseWord.splitPrefixLen + clickedCharIdx) / Math.max(1, totalJoinedLen);
+      cursorCol =
+        bestTok.startCol +
+        Math.round(Math.max(0, Math.min(1, joinedRatio)) * (bestTok.endCol - bestTok.startCol));
+    } else {
+      cursorCol =
+        bestTok.startCol +
+        Math.round(clickedCharRatio * (bestTok.endCol - bestTok.startCol));
+    }
+    cursorCol = Math.max(bestTok.startCol, Math.min(bestTok.endCol, cursorCol));
+
+    return {
+      line: bestTok.line ?? baseLine,
+      fromCol: bestTok.startCol,
+      toCol: bestTok.endCol,
+      cursorCol,
+      matchedWord: true,
+      clickedWordRect,
+      clickedCaret,
+    };
+  }
+
+  // \DIFdel / absent-word context fallback: anchor between matching leftWord and rightWord
+  if (leftPdfNorms.length > 0 && rightPdfNorms.length > 0) {
+    let bestPair: { iL: number; iR: number; score: number } | null = null;
+
+    for (let iL = 0; iL < windowTokens.length; iL++) {
+      const tokL = windowTokens[iL];
+      if (tokL.kind === 'macro' || !tokL.norm) continue;
+      const leftIdx = findNormIndex(leftPdfNorms, tokL, hasMathInWindow);
+      if (leftIdx === -1) continue;
+
+      const maxR = Math.min(windowTokens.length - 1, iL + 6);
+      for (let iR = iL + 1; iR <= maxR; iR++) {
+        const tokR = windowTokens[iR];
+        if (tokR.kind === 'macro' || !tokR.norm) continue;
+        const rightIdx = findNormIndex(rightPdfNorms, tokR, hasMathInWindow);
+        if (rightIdx === -1) continue;
+
+        const gap = iR - iL;
+        const tokLLine = tokL.line ?? baseLine;
+        const lineDist = Math.abs(tokLLine - baseLine);
+        const linePenalty = baseIsPureDelimiter ? 0 : lineDist * 5;
+        const rowScore = rowScoreByLine.get(tokLLine) ?? 0;
+        const pairScore =
+          100 - leftIdx * 20 - rightIdx * 20 - gap * 4 - linePenalty + rowScore;
+        if (!bestPair || pairScore > bestPair.score) {
+          bestPair = { iL, iR, score: pairScore };
+        }
+      }
+    }
+
+    if (bestPair) {
+      const tokL = windowTokens[bestPair.iL];
+      const tokR = windowTokens[bestPair.iR];
+      const between = windowTokens.slice(bestPair.iL + 1, bestPair.iR);
+
+      if (between.length > 0) {
+        const rep = between.find((t) => t.kind !== 'macro' && t.norm.length > 0) ?? between[0];
+        return {
+          line: rep.line ?? baseLine,
+          fromCol: rep.startCol,
+          toCol: rep.endCol,
+          cursorCol: rep.startCol,
+          matchedWord: true,
+          clickedWordRect,
+          clickedCaret,
+        };
+      }
+
+      const useRightLine =
+        tokL.line !== tokR.line && tokR.line === baseLine;
+      const gapLine = useRightLine ? (tokR.line ?? baseLine) : (tokL.line ?? baseLine);
+      const gapCol = useRightLine ? tokR.startCol : tokL.endCol;
+      return {
+        line: gapLine,
+        fromCol: gapCol,
+        toCol: gapCol,
+        cursorCol: gapCol,
+        matchedWord: true,
+        clickedWordRect,
+        clickedCaret,
+      };
+    }
+  }
+
+  return collapsedFallbackFor(
+    baseIsPureDelimiter ? pickBestBodyLine(rowScoreByLine) : baseLine,
+    { clickedWordRect, clickedCaret },
+  );
+}

@@ -1,13 +1,18 @@
 import {
+  AbortException,
   GlobalWorkerOptions,
   RenderingCancelledException,
+  TextLayer,
+  Util,
   getDocument,
   type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
   type PageViewport,
   type RenderTask,
 } from 'pdfjs-dist';
+import type { TextContent, TextItem } from 'pdfjs-dist/types/src/display/api';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import type { PdfPageTextData, PdfTextSpan } from './types';
 export { extractPdfPageMediaBoxes } from './pdf-boxes';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -26,6 +31,7 @@ export interface RenderedPageResult {
   height: number;
   cancelled: boolean;
   baseViewport: PageViewport | null;
+  textData: PdfPageTextData | null;
 }
 
 export interface PdfRenderHandle {
@@ -85,17 +91,117 @@ export async function getPdfPageBaseSize(
 }
 
 /**
- * Render a single PDF page onto a canvas with HiDPI scaling (clamped to <= 4M pixels)
- * and cooperative cancellation.
+ * Extract normalized span bounding boxes (in unscaled `scale = 1` top-left CSS px)
+ * from PDF.js `TextContent` using `baseViewport.transform`.
+ */
+export function extractPageTextData(
+  pageNum: number,
+  textContent: TextContent,
+  baseViewport: PageViewport,
+): PdfPageTextData {
+  const spans: PdfTextSpan[] = [];
+  const userUnit = baseViewport.userUnit ?? 1;
+
+  for (const item of textContent.items) {
+    if (!('str' in item) || typeof item.str !== 'string' || item.str.length === 0) {
+      continue;
+    }
+    const textItem: TextItem = item;
+    if (!Array.isArray(textItem.transform) || textItem.transform.length < 6) {
+      continue;
+    }
+
+    const t = Util.transform(baseViewport.transform, textItem.transform);
+    const normX = Math.hypot(t[0], t[1]);
+    const ux = normX > 1e-6 ? t[0] / normX : 1;
+    const uy = normX > 1e-6 ? t[1] / normX : 0;
+
+    const normY = Math.hypot(t[2], t[3]);
+    const vx = normY > 1e-6 ? t[2] / normY : 0;
+    const vy = normY > 1e-6 ? t[3] / normY : -1;
+
+    const fontH = normY > 0.5 ? normY : textItem.height > 0 ? textItem.height : 10;
+    const adv = Math.max(0, textItem.width) * userUnit;
+
+    // In Y-down viewport space, +Y_pdf maps to (vx, vy) pointing visually upward.
+    const asc = 0.85 * fontH;
+    const desc = 0.2 * fontH;
+    const bx = t[4];
+    const by = t[5];
+
+    const x0 = bx + vx * asc;
+    const y0 = by + vy * asc;
+    const x1 = bx + ux * adv + vx * asc;
+    const y1 = by + uy * adv + vy * asc;
+    const x2 = bx - vx * desc;
+    const y2 = by - vy * desc;
+    const x3 = bx + ux * adv - vx * desc;
+    const y3 = by + uy * adv - vy * desc;
+
+    const minX = Math.min(x0, x1, x2, x3);
+    const maxX = Math.max(x0, x1, x2, x3);
+    const minY = Math.min(y0, y1, y2, y3);
+    const maxY = Math.max(y0, y1, y2, y3);
+
+    spans.push({
+      str: textItem.str,
+      left: minX,
+      top: minY,
+      width: maxX - minX,
+      height: maxY - minY,
+      baselineY: by,
+      hasEOL: Boolean(textItem.hasEOL),
+    });
+  }
+
+  return {
+    pageNum,
+    viewportWidth: baseViewport.width,
+    viewportHeight: baseViewport.height,
+    spans,
+  };
+}
+
+/**
+ * Fetch a page's unscaled viewport (`scale = 1`) and extracted text span geometry.
+ */
+export async function getPdfPageTextData(
+  doc: PDFDocumentProxy,
+  pageNum: number,
+): Promise<{ baseViewport: PageViewport; textData: PdfPageTextData }> {
+  const page = await doc.getPage(pageNum);
+  try {
+    const baseViewport = page.getViewport({ scale: 1 });
+    const textContent = await page.getTextContent();
+    const textData = extractPageTextData(pageNum, textContent, baseViewport);
+    return { baseViewport, textData };
+  } finally {
+    page.cleanup();
+  }
+}
+
+/**
+ * Render a single PDF page onto a canvas with HiDPI scaling (clamped to <= 4M pixels),
+ * optionally build and populate a selectable PDF.js `TextLayer`, and support cooperative cancellation.
  */
 export function renderPdfPage(
   doc: PDFDocumentProxy,
   pageNum: number,
   canvas: HTMLCanvasElement,
   scale: number,
+  textLayerEl?: HTMLDivElement | null,
 ): PdfRenderHandle {
   let cancelled = false;
   let activeTask: RenderTask | null = null;
+  let activeTextLayer: TextLayer | null = null;
+
+  const cancelledResult = (): RenderedPageResult => ({
+    width: 0,
+    height: 0,
+    cancelled: true,
+    baseViewport: null,
+    textData: null,
+  });
 
   const cancel = () => {
     cancelled = true;
@@ -107,6 +213,14 @@ export function renderPdfPage(
       }
       activeTask = null;
     }
+    if (activeTextLayer) {
+      try {
+        activeTextLayer.cancel();
+      } catch {
+        // Ignore cancellation errors if text layer render already finished
+      }
+      activeTextLayer = null;
+    }
   };
 
   const promise = (async (): Promise<RenderedPageResult> => {
@@ -114,7 +228,7 @@ export function renderPdfPage(
     const scratch = document.createElement('canvas');
     try {
       if (cancelled) {
-        return { width: 0, height: 0, cancelled: true, baseViewport: null };
+        return cancelledResult();
       }
 
       const baseViewport = page.getViewport({ scale: 1 });
@@ -149,7 +263,29 @@ export function renderPdfPage(
       activeTask = null;
 
       if (cancelled) {
-        return { width: 0, height: 0, cancelled: true, baseViewport: null };
+        return cancelledResult();
+      }
+
+      const textContent = await page.getTextContent();
+      if (cancelled) {
+        return cancelledResult();
+      }
+      const textData = extractPageTextData(pageNum, textContent, baseViewport);
+
+      let staging: HTMLDivElement | null = null;
+      if (textLayerEl) {
+        staging = document.createElement('div');
+        activeTextLayer = new TextLayer({
+          textContentSource: textContent,
+          container: staging,
+          viewport,
+        });
+        await activeTextLayer.render();
+        activeTextLayer = null;
+
+        if (cancelled) {
+          return cancelledResult();
+        }
       }
 
       const dstCtx = canvas.getContext('2d', { alpha: false });
@@ -166,15 +302,36 @@ export function renderPdfPage(
       canvas.style.height = `${viewport.height}px`;
       dstCtx.drawImage(scratch, 0, 0);
 
+      if (textLayerEl && staging) {
+        const mainRotation = staging.getAttribute('data-main-rotation');
+        if (mainRotation !== null) {
+          textLayerEl.setAttribute('data-main-rotation', mainRotation);
+        } else {
+          textLayerEl.removeAttribute('data-main-rotation');
+        }
+        textLayerEl.style.width = staging.style.width;
+        textLayerEl.style.height = staging.style.height;
+        const minFontSize = staging.style.getPropertyValue('--min-font-size');
+        if (minFontSize) {
+          textLayerEl.style.setProperty('--min-font-size', minFontSize);
+        }
+        textLayerEl.replaceChildren(...staging.childNodes);
+      }
+
       return {
         width: viewport.width,
         height: viewport.height,
         cancelled: false,
         baseViewport,
+        textData,
       };
     } catch (err) {
-      if (cancelled || err instanceof RenderingCancelledException) {
-        return { width: 0, height: 0, cancelled: true, baseViewport: null };
+      if (
+        cancelled ||
+        err instanceof RenderingCancelledException ||
+        err instanceof AbortException
+      ) {
+        return cancelledResult();
       }
       if (activeTask) {
         try {
@@ -184,9 +341,18 @@ export function renderPdfPage(
         }
         activeTask = null;
       }
+      if (activeTextLayer) {
+        try {
+          activeTextLayer.cancel();
+        } catch {
+          // Ignore text layer cancellation errors on mid-render failures
+        }
+        activeTextLayer = null;
+      }
       throw err;
     } finally {
       activeTask = null;
+      activeTextLayer = null;
       scratch.width = 0;
       scratch.height = 0;
       page.cleanup();

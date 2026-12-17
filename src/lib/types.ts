@@ -104,6 +104,53 @@ export interface SyncTexInverseMatch {
   exact: boolean;
 }
 
+export interface PdfTextSpan {
+  str: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  baselineY: number;
+  hasEOL: boolean;
+}
+
+export interface PdfPageTextData {
+  pageNum: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  spans: PdfTextSpan[];
+}
+
+export interface PdfSyncCaret {
+  x: number;
+  top: number;
+  height: number;
+}
+
+export interface PdfSyncHighlight {
+  page: number;
+  viewportRect?: SyncTexRect;
+  caret?: PdfSyncCaret;
+  rects: SyncTexRect[];
+  id: number;
+  subtle?: boolean;
+}
+
+export interface PdfInverseSyncPayload {
+  page: number;
+  xPt: number;
+  yPt: number;
+  vpX: number;
+  vpY: number;
+  fromKeyboard: boolean;
+}
+
+export interface EditorJumpTarget {
+  fromCol: number;
+  toCol: number;
+  cursorCol: number;
+}
+
 export interface CompileResult {
   success: boolean;
   pdf: Uint8Array | null;

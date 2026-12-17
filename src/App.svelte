@@ -29,7 +29,21 @@
     shouldPublishIntermediateLivePdf,
     type CachedAuxFile,
   } from './lib/live-preview';
-  import { forwardSync, inverseSync, type SyncTexIndex } from './lib/synctex';
+  import {
+    forwardSync,
+    forwardSyncLineRange,
+    inverseSync,
+    syncTexRectToViewportRect,
+    type SyncTexIndex,
+  } from './lib/synctex';
+  import {
+    findEnclosingDisplayMathBlock,
+    isPureMathDelimiterLine,
+    refineForwardSyncTarget,
+    refineInverseSyncTarget,
+    type ForwardRefineOptions,
+    type RefinedForwardTarget,
+  } from './lib/synctex-text';
   import {
     DEFAULT_DIFF_OPTIONS,
     type BibBackend,
@@ -38,9 +52,11 @@
     type DiffOptions,
     type DiffResult,
     type EngineKind,
+    type PdfInverseSyncPayload,
+    type PdfSyncHighlight,
     type ProjectFile,
     type ProjectTree,
-    type SyncTexRect,
+    type SyncTexForwardMatch,
   } from './lib/types';
 
   const THEME_STORAGE_KEY = 'difftexr-theme';
@@ -365,7 +381,7 @@
   let usedPrecompiledPreamble = $state(false);
   let isTransientLiveError = $state(false);
   let liveErrorLabel = $state('⚠ Preview error');
-  let liveCursorTarget = $state<{ path: string; line: number } | null>(null);
+  let liveCursorTarget = $state<{ path: string; line: number; column: number } | null>(null);
   let pendingFollowAfterCompile = $state(false);
 
   let latestPdfBytes = $state<Uint8Array | null>(null);
@@ -381,12 +397,7 @@
   let syncTexDiffPath = $state<string | null>(null);
   let pdfCompileId = $state(0);
   let pdfLoadedCompileId = $state(0);
-  let pdfSyncHighlight = $state<{
-    page: number;
-    rects: SyncTexRect[];
-    id: number;
-    subtle?: boolean;
-  } | null>(null);
+  let pdfSyncHighlight = $state<PdfSyncHighlight | null>(null);
   let syncNotice = $state<string | null>(null);
 
   let isPdfStale = $derived(
@@ -510,7 +521,7 @@
     ) {
       const target = liveCursorTarget;
       pendingFollowAfterCompile = false;
-      void runGentleCursorFollow(target.path, target.line);
+      void runGentleCursorFollow(target.path, target.line, target.column);
     }
   });
 
@@ -587,18 +598,18 @@
     syncNotice = null;
   }
 
-  function flashPdfHighlight(page: number, rects: SyncTexRect[], subtle = false): void {
+  function flashPdfHighlight(highlight: Omit<PdfSyncHighlight, 'id'>): void {
     if (syncHighlightTimer !== undefined) {
       clearTimeout(syncHighlightTimer);
       syncHighlightTimer = undefined;
     }
-    if (rects.length === 0) {
+    if (!highlight.viewportRect && !highlight.caret && highlight.rects.length === 0) {
       pdfSyncHighlight = null;
       return;
     }
     syncHighlightSeq += 1;
     const activeId = syncHighlightSeq;
-    pdfSyncHighlight = { page, rects, id: activeId, subtle };
+    pdfSyncHighlight = { ...highlight, id: activeId };
     syncHighlightTimer = setTimeout(() => {
       syncHighlightTimer = undefined;
       if (pdfSyncHighlight?.id === activeId) {
@@ -1918,7 +1929,11 @@
         isSourceSyncReady &&
         outputTab !== 'source'
       ) {
-        void runGentleCursorFollow(liveCursorTarget.path, liveCursorTarget.line);
+        void runGentleCursorFollow(
+          liveCursorTarget.path,
+          liveCursorTarget.line,
+          liveCursorTarget.column,
+        );
       }
     } else {
       clearFinalizeTimer();
@@ -1945,7 +1960,7 @@
         null;
       if (loc && loc.path === newActiveFile) {
         liveCursorTarget = loc;
-        void runGentleCursorFollow(loc.path, loc.line);
+        void runGentleCursorFollow(loc.path, loc.line, loc.column);
       }
     }
   }
@@ -2128,7 +2143,104 @@
     newEditorRef?.scrollToLine(resolved.line);
   }
 
-  async function handleForwardSyncFromNew(path: string, line: number): Promise<void> {
+  function getLineText(text: string | undefined, line: number): string {
+    if (!text || !Number.isFinite(line) || line < 1) return '';
+    const lines = text.split(/\r\n|\r|\n/);
+    return lines[Math.floor(line) - 1] ?? '';
+  }
+
+  function resolveForwardMatchContext(
+    index: SyncTexIndex,
+    filePath: string,
+    fileText: string | undefined,
+    line: number,
+    column: number,
+  ): {
+    match: SyncTexForwardMatch;
+    lineText: string;
+    cursorCol: number;
+    refineOpts?: ForwardRefineOptions;
+  } | null {
+    const displayBlock = fileText ? findEnclosingDisplayMathBlock(fileText, line) : null;
+    if (displayBlock && fileText) {
+      const match =
+        forwardSyncLineRange(index, filePath, line, displayBlock.startLine, displayBlock.endLine) ??
+        forwardSync(index, filePath, line);
+      if (!match) return null;
+
+      const lines = fileText.split(/\r\n|\r|\n/);
+      const bodyLines: number[] = [];
+      for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+        const txt = lines[ln - 1] ?? '';
+        if (txt.trim().length > 0 && !isPureMathDelimiterLine(txt)) {
+          bodyLines.push(ln);
+        }
+      }
+      if (bodyLines.length === 0) {
+        for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+          bodyLines.push(ln);
+        }
+      }
+
+      const clampedLine = Math.max(1, Math.floor(line));
+      let blockLineIndex = bodyLines.indexOf(clampedLine);
+      if (blockLineIndex === -1) {
+        let bestIdx = 0;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < bodyLines.length; i++) {
+          const d = Math.abs(bodyLines[i] - clampedLine);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        blockLineIndex = bestIdx;
+      }
+
+      return {
+        match,
+        lineText: getLineText(fileText, clampedLine),
+        cursorCol: column,
+        refineOpts: {
+          mathMode: true,
+          blockLineIndex,
+          blockLineCount: bodyLines.length,
+        },
+      };
+    }
+
+    const match = forwardSync(index, filePath, line);
+    if (!match) return null;
+    const targetLine = match.exact ? line : match.matchedLine;
+    const targetCol = match.matchedLine === line ? column : 0;
+    return {
+      match,
+      lineText: getLineText(fileText, targetLine),
+      cursorCol: targetCol,
+    };
+  }
+
+  async function resolveRefinedForwardTarget(
+    match: SyncTexForwardMatch,
+    sourceLineText: string,
+    cursorCol: number,
+    opts?: ForwardRefineOptions,
+  ): Promise<RefinedForwardTarget | null> {
+    const ctx = await pdfPreviewRef?.getPageTextContext(match.page);
+    if (!ctx?.baseViewport || match.rects.length === 0) {
+      return null;
+    }
+    const vpRects = match.rects.map((r) =>
+      syncTexRectToViewportRect(r, ctx.baseViewport!, ctx.mediaBox),
+    );
+    return refineForwardSyncTarget(vpRects, ctx.textData, sourceLineText, cursorCol, opts);
+  }
+
+  async function handleForwardSyncFromNew(
+    path: string,
+    line: number,
+    column = 0,
+  ): Promise<void> {
     cancelPendingCursorFollow();
     if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
@@ -2143,26 +2255,44 @@
       return;
     }
     const targetPdfId = pdfCompileId;
-    const match = forwardSync(sourceSyncTexIndex, path, line);
-    if (!match) {
+    const fileText = newProject.files.find((f) => f.path === path && f.kind === 'text')?.text;
+    const fwdCtx = resolveForwardMatchContext(sourceSyncTexIndex, path, fileText, line, column);
+    if (!fwdCtx) {
       showSyncNotice(`No PDF location for ${path}:${line}`);
       return;
     }
+    const { match, lineText, cursorCol, refineOpts } = fwdCtx;
+
     if (outputTab === 'source') {
       outputTab = 'pdf';
       await tick();
     }
-    if (pdfCompileId !== targetPdfId || isPdfStale) return;
-    flashPdfHighlight(match.page, match.rects);
+    if (unmounted || pdfCompileId !== targetPdfId || isPdfStale || pdfLoadedCompileId !== targetPdfId) {
+      return;
+    }
+    const refined = await resolveRefinedForwardTarget(match, lineText, cursorCol, refineOpts);
+    if (unmounted || pdfCompileId !== targetPdfId || isPdfStale || pdfLoadedCompileId !== targetPdfId) {
+      return;
+    }
+
+    const fallbackRects = match.rects.slice(0, 1);
+    flashPdfHighlight({
+      page: match.page,
+      viewportRect: refined?.viewportRect,
+      caret: refined?.caret,
+      rects: fallbackRects,
+    });
     showSyncNotice(
-      match.exact
+      match.exact || refined?.matchedWord
         ? `${path}:${line} → p.${match.page}`
         : `${path}:${line} (≈${match.matchedLine}) → p.${match.page}`,
     );
-    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId);
+    await pdfPreviewRef?.scrollToSyncTarget(match.page, fallbackRects, targetPdfId, {
+      viewportRect: refined?.viewportRect,
+    });
   }
 
-  async function handleForwardSyncFromDiff(compiledLine: number): Promise<void> {
+  async function handleForwardSyncFromDiff(compiledLine: number, column = 0): Promise<void> {
     cancelPendingCursorFollow();
     if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
@@ -2182,26 +2312,70 @@
       return;
     }
     const targetPdfId = pdfCompileId;
-    const match = forwardSync(diffSyncTexIndex, syncTexDiffPath, compiledLine);
-    if (!match) {
+    const diffText = diffProjectSnapshot?.result.compilableText;
+    const fwdCtx = resolveForwardMatchContext(
+      diffSyncTexIndex,
+      syncTexDiffPath,
+      diffText,
+      compiledLine,
+      column,
+    );
+    if (!fwdCtx) {
       showSyncNotice(`No PDF location for ${syncTexDiffPath}:${compiledLine}`);
       return;
     }
+    const { match, lineText, cursorCol, refineOpts } = fwdCtx;
+
     if (outputTab === 'source') {
       outputTab = 'pdf';
       await tick();
     }
-    if (pdfCompileId !== targetPdfId || isPdfStale) return;
-    flashPdfHighlight(match.page, match.rects);
+    if (
+      unmounted ||
+      pdfCompileId !== targetPdfId ||
+      isPdfStale ||
+      diffRevision !== pdfRevision ||
+      pdfLoadedCompileId !== targetPdfId
+    ) {
+      return;
+    }
+    const refined = await resolveRefinedForwardTarget(match, lineText, cursorCol, refineOpts);
+    if (
+      unmounted ||
+      pdfCompileId !== targetPdfId ||
+      isPdfStale ||
+      diffRevision !== pdfRevision ||
+      pdfLoadedCompileId !== targetPdfId
+    ) {
+      return;
+    }
+
+    const fallbackRects = match.rects.slice(0, 1);
+    flashPdfHighlight({
+      page: match.page,
+      viewportRect: refined?.viewportRect,
+      caret: refined?.caret,
+      rects: fallbackRects,
+    });
     showSyncNotice(
-      match.exact
+      match.exact || refined?.matchedWord
         ? `${syncTexDiffPath}:${compiledLine} → p.${match.page}`
         : `${syncTexDiffPath}:${compiledLine} (≈${match.matchedLine}) → p.${match.page}`,
     );
-    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId);
+    await pdfPreviewRef?.scrollToSyncTarget(match.page, fallbackRects, targetPdfId, {
+      viewportRect: refined?.viewportRect,
+    });
   }
 
-  async function runGentleCursorFollow(path: string, line: number): Promise<void> {
+  function isOutputSourceTab(): boolean {
+    return outputTab === 'source';
+  }
+
+  async function runGentleCursorFollow(
+    path: string,
+    line: number,
+    column = 0,
+  ): Promise<void> {
     if (
       !livePreview ||
       !liveFollowCursor ||
@@ -2212,33 +2386,56 @@
       pdfLoadedCompileId <= 0 ||
       pdfLoadedCompileId !== pdfCompileId ||
       !sourceSyncTexIndex ||
-      outputTab === 'source'
+      isOutputSourceTab()
     ) {
       return;
     }
     const myFollowSeq = ++followSeq;
     const targetPdfId = pdfCompileId;
-    const match = forwardSync(sourceSyncTexIndex, path, line);
-    if (!match) return;
+    const fileText = newProject.files.find((f) => f.path === path && f.kind === 'text')?.text;
+    const fwdCtx = resolveForwardMatchContext(sourceSyncTexIndex, path, fileText, line, column);
+    if (!fwdCtx) return;
+    const { match, lineText, cursorCol, refineOpts } = fwdCtx;
+
+    const refined = await resolveRefinedForwardTarget(match, lineText, cursorCol, refineOpts);
     if (
+      unmounted ||
       myFollowSeq !== followSeq ||
       path !== newActiveFile ||
       pdfCompileId !== targetPdfId ||
+      pdfLoadedCompileId !== targetPdfId ||
       isPdfStale ||
       !livePreview ||
-      !liveFollowCursor
+      !liveFollowCursor ||
+      isOutputSourceTab()
     ) {
       return;
     }
-    flashPdfHighlight(match.page, match.rects, true);
-    await pdfPreviewRef?.scrollToSyncTarget(match.page, match.rects, targetPdfId, { gentle: true });
+
+    const fallbackRects = match.rects.slice(0, 1);
+    flashPdfHighlight({
+      page: match.page,
+      viewportRect: refined?.viewportRect,
+      caret: refined?.caret,
+      rects: fallbackRects,
+      subtle: true,
+    });
+    await pdfPreviewRef?.scrollToSyncTarget(match.page, fallbackRects, targetPdfId, {
+      gentle: true,
+      viewportRect: refined?.viewportRect,
+    });
   }
 
-  function handleNewCursorChange(path: string, line: number, fromEdit: boolean): void {
+  function handleNewCursorChange(
+    path: string,
+    line: number,
+    column: number,
+    fromEdit: boolean,
+  ): void {
     if (path !== newActiveFile) {
       return;
     }
-    liveCursorTarget = { path, line };
+    liveCursorTarget = { path, line, column };
     if (!livePreview || !liveFollowCursor) {
       return;
     }
@@ -2266,19 +2463,16 @@
         outputTab !== 'source' &&
         path === newActiveFile &&
         liveCursorTarget?.path === path &&
-        liveCursorTarget?.line === line
+        liveCursorTarget?.line === line &&
+        liveCursorTarget?.column === column
       ) {
-        void runGentleCursorFollow(path, line);
+        void runGentleCursorFollow(path, line, column);
       }
     }, LIVE_CURSOR_FOLLOW_DEBOUNCE_MS);
   }
 
-  async function handleInverseSync(
-    page: number,
-    xPt: number,
-    yPt: number,
-    fromKeyboard = false,
-  ): Promise<void> {
+  async function handleInverseSync(payload: PdfInverseSyncPayload): Promise<void> {
+    const { page, xPt, yPt, vpX, vpY, fromKeyboard } = payload;
     cancelPendingCursorFollow();
     if (!isPdfSyncReady) {
       showSyncNotice(
@@ -2289,6 +2483,7 @@
       return;
     }
 
+    const targetPdfId = pdfCompileId;
     const editableNewFiles = new Set(
       newProject.files.filter((f) => f.kind === 'text').map((f) => f.path),
     );
@@ -2299,17 +2494,44 @@
         ? inverseSync(sourceSyncTexIndex, page, xPt, yPt, editableNewFiles, invOpts)
         : null;
     if (srcMatch) {
-      if (srcMatch.rect) {
-        flashPdfHighlight(page, [srcMatch.rect]);
+      const targetText =
+        newProject.files.find((f) => f.path === srcMatch.file && f.kind === 'text')?.text ?? '';
+      const ctx = await pdfPreviewRef?.getPageTextContext(page);
+      if (
+        unmounted ||
+        !isPdfSyncReady ||
+        pdfCompileId !== targetPdfId ||
+        pdfLoadedCompileId !== targetPdfId
+      ) {
+        return;
       }
+      const refined = refineInverseSyncTarget(
+        ctx?.textData ?? null,
+        vpX,
+        vpY,
+        targetText,
+        srcMatch.line,
+        { fromKeyboard },
+      );
+      flashPdfHighlight({
+        page,
+        viewportRect: refined.clickedWordRect,
+        caret: refined.clickedCaret,
+        rects: srcMatch.rect ? [srcMatch.rect] : [],
+      });
       showSyncNotice(
-        srcMatch.exact
-          ? `${srcMatch.file}:${srcMatch.line}`
-          : `${srcMatch.file}:≈${srcMatch.line}`,
+        srcMatch.exact || refined.matchedWord
+          ? `${srcMatch.file}:${refined.line}`
+          : `${srcMatch.file}:≈${refined.line}`,
       );
       newActiveFile = srcMatch.file;
       await tick();
-      newEditorRef?.scrollToLine(srcMatch.line);
+      if (unmounted) return;
+      newEditorRef?.scrollToLine(refined.line, {
+        fromCol: refined.fromCol,
+        toCol: refined.toCol,
+        cursorCol: refined.cursorCol,
+      });
       return;
     }
 
@@ -2325,19 +2547,45 @@
           )
         : null;
     if (diffMatch) {
-      if (diffMatch.rect) {
-        flashPdfHighlight(page, [diffMatch.rect]);
+      const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
+      const ctx = await pdfPreviewRef?.getPageTextContext(page);
+      if (
+        unmounted ||
+        !isPdfSyncReady ||
+        pdfCompileId !== targetPdfId ||
+        pdfLoadedCompileId !== targetPdfId
+      ) {
+        return;
       }
+      const refined = refineInverseSyncTarget(
+        ctx?.textData ?? null,
+        vpX,
+        vpY,
+        targetDiffText,
+        diffMatch.line,
+        { fromKeyboard },
+      );
+      flashPdfHighlight({
+        page,
+        viewportRect: refined.clickedWordRect,
+        caret: refined.clickedCaret,
+        rects: diffMatch.rect ? [diffMatch.rect] : [],
+      });
       showSyncNotice(
-        diffMatch.exact
-          ? `${diffMatch.file}:${diffMatch.line}`
-          : `${diffMatch.file}:≈${diffMatch.line}`,
+        diffMatch.exact || refined.matchedWord
+          ? `${diffMatch.file}:${refined.line}`
+          : `${diffMatch.file}:≈${refined.line}`,
       );
       if (outputTab === 'pdf') {
         outputTab = 'source';
       }
       await tick();
-      await diffSourceRef?.scrollToLine(diffMatch.line, true);
+      if (unmounted) return;
+      await diffSourceRef?.scrollToLine(refined.line, true, {
+        fromCol: refined.fromCol,
+        toCol: refined.toCol,
+        cursorCol: refined.cursorCol,
+      });
       return;
     }
 
@@ -2450,8 +2698,9 @@
           onclearImportNotice={() => (newImportNotice = null)}
           onselectFile={(path) => handleSelectNewFile(path)}
           oneditText={(path, text) => handleEditText('new', path, text)}
-          onsyncToPdf={(path, line) => void handleForwardSyncFromNew(path, line)}
-          oncursorChange={(path, line, fromEdit) => handleNewCursorChange(path, line, fromEdit)}
+          onsyncToPdf={(path, line, column) => void handleForwardSyncFromNew(path, line, column)}
+          oncursorChange={(path, line, column, fromEdit) =>
+            handleNewCursorChange(path, line, column, fromEdit)}
           onaddFile={(file, expectedKey, expectedExisting) =>
             handleAddFile('new', file, expectedKey, expectedExisting)}
           ondeleteFile={(path) => handleDeleteFile('new', path)}
@@ -2554,8 +2803,7 @@
             onretryCompile={() => void runCompileNow('manual')}
             ontoggleLiveFollow={handleToggleLiveFollow}
             onpdfLoaded={(id) => (pdfLoadedCompileId = id)}
-            oninverseSync={(page, xPt, yPt, fromKeyboard) =>
-              void handleInverseSync(page, xPt, yPt, fromKeyboard)}
+            oninverseSync={(payload) => void handleInverseSync(payload)}
           />
         </div>
 
@@ -2571,7 +2819,7 @@
             theme={effectiveTheme}
             visible={outputTab === 'source' || outputTab === 'split'}
             canSyncToPdf={isDiffSyncReady}
-            onsyncToPdf={(line) => void handleForwardSyncFromDiff(line)}
+            onsyncToPdf={(line, column) => void handleForwardSyncFromDiff(line, column)}
           />
         </div>
       </div>
@@ -2662,7 +2910,7 @@
 
   .editors-grid.side-by-side {
     grid-template-rows: 1fr;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
 
   .output-panes {
@@ -2674,7 +2922,7 @@
 
   .output-panes.split-output {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
 
   .output-card {
