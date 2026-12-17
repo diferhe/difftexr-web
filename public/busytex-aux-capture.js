@@ -93,6 +93,7 @@
   ]);
   const UNSAFE_SHARED_PATTERNS = [
     /\^\^/,
+    /\\catcode(?![A-Za-z@])/,
     /\\begin\s*\{filecontents\*?\}/,
     /\\(?:openout|closeout|write18|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)\b/,
     /\\immediate\s*\\write\b/,
@@ -103,6 +104,7 @@
   ];
   const UNSAFE_COMPUTED_PATTERNS = [
     /\\(?:csname|UseName|ExpandArgs|csuse|csletcs|letcs|nameuse|@nameuse|scantokens|everyeof)(?![A-Za-z@])/,
+    /\\DIF@linkcolor@(?:flag|bool)(?![A-Za-z@])/,
     /\\(?:ExplSyntaxOn|ProvidesExplPackage|ProvidesExplClass|ProvidesExplFile)(?![A-Za-z@])/,
     /\\(?:exp_args|exp_not|cs_[A-Za-z0-9_]+|use(?:_[A-Za-z0-9_]+)?|tl_rescan|char_set_catcode[A-Za-z0-9_]*|cctab_[A-Za-z0-9_]+):[A-Za-z]*/,
   ];
@@ -115,10 +117,6 @@
     /\\endinput\b/,
     /\\end\s*\{document\}/,
   ];
-  const CATCODE_AT_ASSIGN_RE =
-    /^\s*(?:`\\?@|64(?![0-9])|"40(?![0-9A-Fa-f])|'100(?![0-7]))\s*=\s*(?:11|12)(?![0-9])/;
-  const CATCODE_UNSAFE_PREFIX_RE =
-    /(?:\\(?:advance|multiply|divide)\s*|\\(?:let|futurelet)\s*(?:\\[A-Za-z@]+|\\?[^\s])\s*=?\s*)$/;
   const INCOMPLETE_DUMP_RE = /\(\\end occurred (?:when|inside)/i;
   const LOG_FILE_EXT_RE =
     /\.(?:tex|ltx|bib|bbl|sty|cls|clo|def|cfg|fd|aux|bbl|out|toc|lof|lot|nav|snm|idx|ind|png|jpe?g|pdf)$/i;
@@ -817,22 +815,6 @@
     return -1;
   }
 
-  function hasUnsafeCatcodeMutation(cleanText) {
-    const catcodeRe = /\\catcode(?![A-Za-z@])/g;
-    let m;
-    while ((m = catcodeRe.exec(cleanText)) !== null) {
-      const prefix = cleanText.slice(0, m.index);
-      if (CATCODE_UNSAFE_PREFIX_RE.test(prefix)) {
-        return true;
-      }
-      const rest = cleanText.slice(m.index + m[0].length);
-      if (!CATCODE_AT_ASSIGN_RE.test(rest)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function hasForbiddenDepth0Construct(cleanText, checkBracesAndExplSyntax) {
     let depth = 0;
     let explSyntaxDepth = 0;
@@ -914,6 +896,14 @@
       .replace(
         /\\def\\DIF@linkcolor@bool#1\{\\@ifundefined\{#1\}\{\}\{\\ifnum\\csname\s+#1\\endcsname=1\s*\\@tempswatrue\\fi\}\}/g,
         '',
+      )
+      .replace(
+        /\\def\\DIF@linkcolor@generic#1\{\\@tempswafalse\s*\\@for\\DIF@type:=url,link,file,menu,run\\do\{\s*\\DIF@linkcolor@bool\{l_hyp_annot_color\\DIF@type\s*_bool\}\s*\\DIF@linkcolor@bool\{l_hyp_annot_ocgcolor\\DIF@type\s*_bool\}\}\s*\\if@tempswa\\DIF@linkcolor@set\{#1\}\\fi\}/g,
+        '',
+      )
+      .replace(
+        /\\AtBeginDocument\{\\ifdefined\\hypersetup\s*\\@ifundefined\{l_hyp_annot_colorlink_bool\}\{\\@tempswafalse\s*\\DIF@linkcolor@flag\{ifHy@colorlinks\}\\DIF@linkcolor@flag\{ifHy@ocgcolorlinks\}\s*\\if@tempswa\\let\\DIF@linkcolor\\DIF@linkcolor@set\\fi\}\{\s*\\let\\DIF@linkcolor\\DIF@linkcolor@generic\}\\fi\}/g,
+        '',
       );
   }
 
@@ -940,9 +930,6 @@
     for (const re of UNSAFE_COMPUTED_PATTERNS) {
       if (re.test(cleanForComputed)) return true;
     }
-    if (hasUnsafeCatcodeMutation(clean)) {
-      return true;
-    }
 
     return hasForbiddenDepth0Construct(clean, true);
   }
@@ -953,12 +940,8 @@
     for (const re of UNSAFE_SHARED_PATTERNS) {
       if (re.test(clean)) return true;
     }
-    const cleanForComputed = stripKnownDifftexrCsnameDefs(clean);
     for (const re of UNSAFE_COMPUTED_PATTERNS) {
-      if (re.test(cleanForComputed)) return true;
-    }
-    if (hasUnsafeCatcodeMutation(clean)) {
-      return true;
+      if (re.test(clean)) return true;
     }
     return hasForbiddenDepth0Construct(clean, false);
   }

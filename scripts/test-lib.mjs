@@ -3720,10 +3720,10 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     false,
   );
 
-  // 2. hasUnsafePreambleConstruct: allows standard, difftexr graphics/linkcolor, and @ catcodes; blocks unsafe constructs
+  // 2. hasUnsafePreambleConstruct: allows standard, difftexr graphics/linkcolor, and \makeatletter/\makeatother; blocks raw \catcode and unsafe constructs
   const safeDifftexrPreamble = [
     '\\documentclass[11pt]{article}',
-    '\\makeatletter\\catcode`\\@=11\\makeatother',
+    '\\makeatletter\\def\\DIF@tmp{1}\\makeatother',
     '\\usepackage[T1]{fontenc}',
     '\\usepackage{graphicx,xcolor,ulem}',
     '\\usepackage[colorlinks=true]{hyperref}',
@@ -3738,12 +3738,26 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     "  \\csname color_if_exist:nT\\endcsname{hyp/color/cite}{\\hypersetup{citecolor=#1}}\\fi}",
     "\\def\\DIF@linkcolor@flag#1{\\@ifundefined{#1}{}{\\csname #1\\endcsname\\@tempswatrue\\fi}}",
     "\\def\\DIF@linkcolor@bool#1{\\@ifundefined{#1}{}{\\ifnum\\csname #1\\endcsname=1 \\@tempswatrue\\fi}}",
+    "\\def\\DIF@linkcolor@generic#1{\\@tempswafalse",
+    "  \\@for\\DIF@type:=url,link,file,menu,run\\do{%",
+    "    \\DIF@linkcolor@bool{l_hyp_annot_color\\DIF@type _bool}%",
+    "    \\DIF@linkcolor@bool{l_hyp_annot_ocgcolor\\DIF@type _bool}}%",
+    "  \\if@tempswa\\DIF@linkcolor@set{#1}\\fi}",
+    "\\AtBeginDocument{\\ifdefined\\hypersetup",
+    "  \\@ifundefined{l_hyp_annot_colorlink_bool}{\\@tempswafalse",
+    "    \\DIF@linkcolor@flag{ifHy@colorlinks}\\DIF@linkcolor@flag{ifHy@ocgcolorlinks}%",
+    "    \\if@tempswa\\let\\DIF@linkcolor\\DIF@linkcolor@set\\fi}{%",
+    "    \\let\\DIF@linkcolor\\DIF@linkcolor@generic}\\fi}",
     '\\makeatother',
     '\\AtBeginDocument{\\hypersetup{allcolors=blue}}',
     '\\AtBeginDocument{\\@ifpackageloaded{hyperref}{\\pdfstringdefDisableCommands{\\def\\DIFadd#1{#1}}}}',
   ].join('\n');
   assert.equal(hasUnsafePreambleConstruct(safeDifftexrPreamble), false);
-  assert.equal(hasUnsafePreambleConstruct('\\documentclass{article}\n\\catcode64=11\\catcode64=12\n'), false);
+  assert.equal(
+    hasUnsafePreambleConstruct('\\documentclass{article}\n\\makeatletter\\def\\my@helper{OK}\\makeatother\n'),
+    false,
+  );
+  assert.equal(hasUnsafePreambleConstruct('\\documentclass{article}\n\\catcode64=11\\catcode64=12\n'), true);
 
   for (const unsafe of [
     '\\section{No docclass}',
@@ -3795,6 +3809,8 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\catcode64 11',
     '\\documentclass{article}\n\\divide\\catcode64 12',
     '\\documentclass{article}\n\\let\\cc=\\catcode64=11',
+    '\\documentclass{article}\n\\def\\capture#1#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode64=11\\relax',
+    '\\documentclass{article}\n\\def\\DIF@linkcolor@flag#1{\\@ifundefined{#1}{}{\\csname #1\\endcsname\\@tempswatrue\\fi}}\n\\iftrue\\DIF@linkcolor@flag{ExplSyntaxOn}',
     '\\documentclass{article}\n\\ExplSyntaxOn',
     '\\documentclass{article}\n\\newsavebox\\mybox\\sbox\\mybox{\\includegraphics{fig.png}}',
     '\\documentclass{article}\n\\savebox{\\mybox}{hi}',
@@ -3845,6 +3861,17 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     hasUnsafePreambleConstruct('\\documentclass{article}\n% \\dump \\write18{x} ^^53\n\\usepackage{xcolor}\n'),
     false,
   );
+
+  // Linear-time safety check across ~490 KB preambles (no quadratic prefix rescan)
+  const bigCatcodePre = `\\documentclass{article}\n${'\\catcode64=11\n'.repeat(35000)}`;
+  const tCat0 = performance.now();
+  assert.equal(hasUnsafePreambleConstruct(bigCatcodePre), true);
+  assert.equal(performance.now() - tCat0 < 500, true, 'expected fast linear rejection for large catcode preamble');
+
+  const bigCleanPre = `\\documentclass{article}\n${'\\def\\foo{bar}\n'.repeat(35000)}`;
+  const tClean0 = performance.now();
+  assert.equal(hasUnsafePreambleConstruct(bigCleanPre), false);
+  assert.equal(performance.now() - tClean0 < 500, true, 'expected fast linear acceptance for large clean preamble');
 
   // 3. extractPrecompiledPreamblePlan preserves line numbers & skips huge 25 MiB bodies fast
   const fullCrlf = [

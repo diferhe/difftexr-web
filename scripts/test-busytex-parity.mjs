@@ -1194,7 +1194,7 @@ test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache
     assert.equal(accIdMatch[0], refIdMatch[0]);
   });
 
-  await t.test('23. Round 5: @ catcode escape/superscript (\\catcode64=0, \\catcode64=7) bypasses .fmt while literal @=11/12 still uses --fmt', async () => {
+  await t.test('23. Round 5/6: @ catcode & \\catcode alias capture bypasses .fmt while \\makeatletter/\\makeatother still uses --fmt', async () => {
     const atEscapeDoc = [
       '\\documentclass{article}',
       '\\catcode64=0',
@@ -1250,14 +1250,74 @@ test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache
     assert.equal(refSuper.logs.at(-1).stdout.includes('ATCAT=WARM'), true);
     assert.equal(accSuper.logs.at(-1).stdout.includes('ATCAT=WARM'), true);
 
-    const atLetterDoc = [
+    // Macro-captured \catcode alias (\let\cc=\catcode) with \cc64=0 and \cc64=7
+    const aliasEscapeDoc = [
       '\\documentclass{article}',
-      '\\catcode`\\@=11\\def\\my@helper{OK}\\catcode`\\@=12',
+      '\\def\\capture#1#2=#3\\relax{\\let\\cc=#1}',
+      '\\capture\\catcode64=11\\relax',
+      '\\cc64=0',
+      '@pdftrailerid{}',
+      '@cc64=12',
       '\\begin{document}',
-      '\\catcode`\\@=11 \\typeout{ATHELPER=\\my@helper}Helper: \\my@helper.\\catcode`\\@=12',
+      'Alias escape trailerid omitted.',
       '\\end{document}',
     ].join('\n');
-    const accLetter = await h.compile([{ path: 'diff.tex', contents: atLetterDoc }], 'diff.tex', {
+    const refAliasEscape = await h.compile([{ path: 'diff.tex', contents: aliasEscapeDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accAliasEscape = await h.compile([{ path: 'diff.tex', contents: aliasEscapeDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refAliasEscape.exit_code, 0);
+    assert.equal(accAliasEscape.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accAliasEscape), false);
+    assert.ok(refAliasEscape.pdf && refAliasEscape.pdf.byteLength > 500);
+    assert.ok(accAliasEscape.pdf && accAliasEscape.pdf.byteLength > 500);
+    assert.equal(Buffer.from(refAliasEscape.pdf).toString('latin1').includes('/ID ['), false);
+    assert.equal(Buffer.from(accAliasEscape.pdf).toString('latin1').includes('/ID ['), false);
+
+    const aliasSuperDoc = [
+      '\\documentclass{article}',
+      '\\def\\capture#1#2=#3\\relax{\\let\\cc=#1}',
+      '\\capture\\catcode64=11\\relax',
+      '\\cc64=7',
+      '\\Expl@@53yntaxOn',
+      '\\f@@69le_if_exist:nTF { \\jobname.aux } { \\gdef\\auxstatus{WARM} } { \\gdef\\auxstatus{COLD} }',
+      '\\ExplSyntaxOff',
+      '\\cc64=12',
+      '\\begin{document}',
+      '\\typeout{ALIASAT=\\auxstatus}',
+      'Alias super status: \\auxstatus.',
+      '\\end{document}',
+    ].join('\n');
+    const refAliasSuper = await h.compile([{ path: 'diff.tex', contents: aliasSuperDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: true,
+    });
+    const accAliasSuper = await h.compile([{ path: 'diff.tex', contents: aliasSuperDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(refAliasSuper.exit_code, 0);
+    assert.equal(accAliasSuper.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accAliasSuper), false);
+    assert.ok(refAliasSuper.pdf && refAliasSuper.pdf.byteLength > 500);
+    assert.ok(accAliasSuper.pdf && accAliasSuper.pdf.byteLength > 500);
+    assert.equal(refAliasSuper.logs.at(-1).stdout.includes('ALIASAT=WARM'), true);
+    assert.equal(accAliasSuper.logs.at(-1).stdout.includes('ALIASAT=WARM'), true);
+
+    const makeAtLetterDoc = [
+      '\\documentclass{article}',
+      '\\makeatletter\\def\\my@helper{OK}\\makeatother',
+      '\\begin{document}',
+      '\\makeatletter\\typeout{ATHELPER=\\my@helper}Helper: \\my@helper.\\makeatother',
+      '\\end{document}',
+    ].join('\n');
+    const accLetter = await h.compile([{ path: 'diff.tex', contents: makeAtLetterDoc }], 'diff.tex', {
       accelerate: true,
       allowBuildFmt: true,
       rerun: false,
