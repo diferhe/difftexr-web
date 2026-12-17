@@ -12,21 +12,48 @@ import {
 import type { TextContent } from 'pdfjs-dist/types/src/display/api';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PdfPageTextData } from './types';
-import { extractPageTextData, resolvePdfPageFontNames } from './pdf-text';
+import {
+  createPageTextExtractor,
+  extractPageTextData,
+  readCancellableTextContent,
+  resolvePdfPageFontNames,
+  type CachedPageTextContent,
+  type PageTextExtractor,
+  type PageTextLease,
+} from './pdf-text';
 export { extractPdfPageMediaBoxes } from './pdf-boxes';
-export { extractPageTextData, resolvePdfPageFontNames } from './pdf-text';
+export {
+  createPageTextExtractor,
+  extractPageTextData,
+  readCancellableTextContent,
+  resolvePdfPageFontNames,
+  type CachedPageTextContent,
+  type PageTextExtractor,
+  type PageTextLease,
+} from './pdf-text';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export type { PDFDocumentProxy, PageViewport };
 
-export interface CachedPageTextContent {
-  textContent: TextContent;
-  baseViewport: PageViewport;
-  textData: PdfPageTextData;
-}
-
 const MAX_CANVAS_PIXELS = 4_000_000;
+
+const createTextAbortReason = (): Error =>
+  new AbortException('Text extraction cancelled.') as unknown as Error;
+
+/**
+ * Create a PDF.js-backed shared page text extractor using `AbortException` for stream cancellation.
+ */
+export function createPdfPageTextExtractor(opts?: {
+  maxConcurrent?: number;
+  onSlotAvailable?: () => void;
+}): PageTextExtractor {
+  return createPageTextExtractor({
+    maxConcurrent: opts?.maxConcurrent,
+    createAbortReason: createTextAbortReason,
+    onSlotAvailable: opts?.onSlotAvailable,
+  });
+}
 
 export interface PdfLoadHandle {
   promise: Promise<PDFDocumentProxy>;
@@ -159,7 +186,12 @@ export async function getPdfPageTextData(
   const page = await doc.getPage(pageNum);
   try {
     const baseViewport = page.getViewport({ scale: 1 });
-    const textContent = await page.getTextContent();
+    const textContent =
+      (await readCancellableTextContent(page, {
+        isCancelled: () => false,
+        setCancelReader: () => {},
+        createAbortReason: createTextAbortReason,
+      })) ?? { items: [], styles: Object.create(null), lang: null };
     const fontNames = await resolvePdfPageFontNames(page, textContent);
     const textData = extractPageTextData(pageNum, textContent, baseViewport, fontNames);
     return { baseViewport, textData };
@@ -239,54 +271,6 @@ interface TextPhaseOutput {
   textLayerFailed: boolean;
 }
 
-async function readCancellableTextContent(
-  page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
-  isCancelled: () => boolean,
-  setReader: (reader: ReadableStreamDefaultReader<unknown> | null) => void,
-): Promise<TextContent | null> {
-  if (typeof page.streamTextContent !== 'function') {
-    const textContent = await page.getTextContent();
-    return isCancelled() ? null : textContent;
-  }
-
-  const stream = page.streamTextContent();
-  const reader = stream.getReader();
-  setReader(reader);
-  const textContent: TextContent = {
-    items: [],
-    styles: Object.create(null),
-    lang: null,
-  };
-
-  try {
-    while (!isCancelled()) {
-      const { done, value } = await reader.read();
-      if (isCancelled()) return null;
-      if (done) break;
-      if (value && typeof value === 'object') {
-        const chunk = value as Partial<TextContent>;
-        if (textContent.lang == null && chunk.lang !== undefined) {
-          textContent.lang = chunk.lang;
-        }
-        if (chunk.styles) {
-          Object.assign(textContent.styles, chunk.styles);
-        }
-        if (Array.isArray(chunk.items) && chunk.items.length > 0) {
-          textContent.items.push(...chunk.items);
-        }
-      }
-    }
-    return isCancelled() ? null : textContent;
-  } finally {
-    setReader(null);
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore lock release errors when cancelled or closed
-    }
-  }
-}
-
 async function buildTextLayerFromContent(
   textContent: TextContent,
   viewport: PageViewport,
@@ -345,7 +329,7 @@ async function renderPageTextPhase(
   buildTextLayer: boolean,
   isCancelled: () => boolean,
   setActiveTextLayer: (layer: TextLayer | null) => void,
-  setReader: (reader: ReadableStreamDefaultReader<unknown> | null) => void,
+  setCancelReader: (cancelFn: (() => Promise<void>) | null) => void,
 ): Promise<TextPhaseOutput> {
   let textContent: TextContent | null = null;
   let textData: PdfPageTextData | null = null;
@@ -353,7 +337,11 @@ async function renderPageTextPhase(
   let textLayerFailed = false;
 
   try {
-    textContent = await readCancellableTextContent(page, isCancelled, setReader);
+    textContent = await readCancellableTextContent(page, {
+      isCancelled,
+      setCancelReader,
+      createAbortReason: createTextAbortReason,
+    });
     if (!textContent || isCancelled()) {
       return {
         cancelled: true,
@@ -532,6 +520,18 @@ export function renderPdfPageRaster(
   return { promise, cancel };
 }
 
+function isPageTextLease(
+  source: CachedPageTextContent | PageTextLease | null | undefined,
+): source is PageTextLease {
+  return Boolean(
+    source &&
+      typeof source === 'object' &&
+      'promise' in source &&
+      'cancel' in source &&
+      typeof source.cancel === 'function',
+  );
+}
+
 /**
  * Extract page text geometry and build an off-DOM PDF.js `TextLayer` payload for a single page,
  * decoupled from canvas rasterization so slow text pages cannot block rasterizing other pages.
@@ -541,15 +541,16 @@ export function renderPdfPageText(
   pageNum: number,
   scale: number,
   buildTextLayer = true,
-  cached?: CachedPageTextContent | null,
+  source?: CachedPageTextContent | PageTextLease | null,
 ): PdfTextHandle {
   let cancelled = false;
+  const sourceLease = isPageTextLease(source) ? source : null;
   const activeState: {
     textLayer: TextLayer | null;
-    reader: ReadableStreamDefaultReader<unknown> | null;
+    cancelReader: (() => Promise<void>) | null;
   } = {
     textLayer: null,
-    reader: null,
+    cancelReader: null,
   };
 
   const cancelledResult = (): RenderedPageTextResult => ({
@@ -563,10 +564,13 @@ export function renderPdfPageText(
 
   const cancel = () => {
     cancelled = true;
-    if (activeState.reader) {
-      const reader = activeState.reader;
-      activeState.reader = null;
-      void reader.cancel().catch(() => {});
+    if (sourceLease) {
+      sourceLease.cancel();
+    }
+    if (activeState.cancelReader) {
+      const fn = activeState.cancelReader;
+      activeState.cancelReader = null;
+      void fn();
     }
     if (activeState.textLayer) {
       try {
@@ -579,18 +583,19 @@ export function renderPdfPageText(
   };
 
   const promise = (async (): Promise<RenderedPageTextResult> => {
-    if (cached) {
+    if (source) {
       try {
-        if (cancelled) {
+        const extracted = sourceLease ? await sourceLease.promise : (source as CachedPageTextContent);
+        if (cancelled || !extracted) {
           return cancelledResult();
         }
-        const viewport = cached.baseViewport.clone({ scale });
+        const viewport = extracted.baseViewport.clone({ scale });
         let payload: PendingTextLayerPayload | null = null;
         let textLayerFailed = false;
-        let textData: PdfPageTextData | null = cached.textData;
+        let textData: PdfPageTextData | null = extracted.textData;
         if (buildTextLayer) {
           const layerRes = await buildTextLayerFromContent(
-            cached.textContent,
+            extracted.textContent,
             viewport,
             () => cancelled,
             (layer) => {
@@ -610,9 +615,9 @@ export function renderPdfPageText(
           cancelled: false,
           payload,
           textData,
-          textContent: cached.textContent,
+          textContent: extracted.textContent,
           textLayerFailed,
-          baseViewport: cached.baseViewport,
+          baseViewport: extracted.baseViewport,
         };
       } catch (err) {
         if (
@@ -646,8 +651,11 @@ export function renderPdfPageText(
         (layer) => {
           activeState.textLayer = layer;
         },
-        (reader) => {
-          activeState.reader = reader;
+        (fn) => {
+          activeState.cancelReader = fn;
+          if (fn && cancelled) {
+            void fn();
+          }
         },
       );
       if (textPhase.cancelled) {
@@ -672,7 +680,7 @@ export function renderPdfPageText(
       }
       throw err;
     } finally {
-      activeState.reader = null;
+      activeState.cancelReader = null;
       activeState.textLayer = null;
       page.cleanup();
     }
@@ -701,11 +709,11 @@ export function renderPdfPage(
   const activeState: {
     task: RenderTask | null;
     textLayer: TextLayer | null;
-    reader: ReadableStreamDefaultReader<unknown> | null;
+    cancelReader: (() => Promise<void>) | null;
   } = {
     task: null,
     textLayer: null,
-    reader: null,
+    cancelReader: null,
   };
 
   const cancelledResult = (): RenderedPageResult => ({
@@ -727,10 +735,10 @@ export function renderPdfPage(
       }
       activeState.task = null;
     }
-    if (activeState.reader) {
-      const reader = activeState.reader;
-      activeState.reader = null;
-      void reader.cancel().catch(() => {});
+    if (activeState.cancelReader) {
+      const fn = activeState.cancelReader;
+      activeState.cancelReader = null;
+      void fn();
     }
     if (activeState.textLayer) {
       try {
@@ -806,8 +814,11 @@ export function renderPdfPage(
         (layer) => {
           activeState.textLayer = layer;
         },
-        (reader) => {
-          activeState.reader = reader;
+        (fn) => {
+          activeState.cancelReader = fn;
+          if (fn && cancelled) {
+            void fn();
+          }
         },
       );
       if (textPhase.cancelled) {
@@ -876,7 +887,7 @@ export function renderPdfPage(
       throw err;
     } finally {
       activeState.task = null;
-      activeState.reader = null;
+      activeState.cancelReader = null;
       activeState.textLayer = null;
       if (ownsScratch) {
         scratch.width = 0;

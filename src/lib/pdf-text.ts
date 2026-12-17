@@ -1,6 +1,549 @@
-import type { PDFPageProxy, PageViewport } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy, PageViewport } from 'pdfjs-dist';
 import type { TextContent, TextItem } from 'pdfjs-dist/types/src/display/api';
 import type { PdfPageTextData, PdfTextSpan } from './types';
+
+export interface CachedPageTextContent {
+  textContent: TextContent;
+  baseViewport: PageViewport;
+  textData: PdfPageTextData;
+}
+
+export interface CancellableTextReadController {
+  isCancelled: () => boolean;
+  setCancelReader: (cancelFn: (() => Promise<void>) | null) => void;
+  createAbortReason?: () => Error;
+}
+
+export type TextStreamPage = Pick<PDFPageProxy, 'getTextContent'> & {
+  streamTextContent?: PDFPageProxy['streamTextContent'];
+};
+
+export type TextExtractablePage = Pick<PDFPageProxy, 'getViewport' | 'getTextContent'> & {
+  streamTextContent?: PDFPageProxy['streamTextContent'];
+  commonObjs?: PDFPageProxy['commonObjs'];
+  getOperatorList?: PDFPageProxy['getOperatorList'];
+  cleanup?: PDFPageProxy['cleanup'];
+};
+
+export type TextExtractableDocument = Pick<PDFDocumentProxy, 'getPage'> | {
+  getPage(pageNumber: number): Promise<TextExtractablePage>;
+};
+
+export interface PageTextLease {
+  promise: Promise<CachedPageTextContent | null>;
+  cancel: () => void;
+}
+
+export interface PageTextExtractorOptions {
+  maxConcurrent?: number;
+  createAbortReason?: () => Error;
+  onSlotAvailable?: () => void;
+}
+
+export interface PageTextExtractor {
+  getCached: (doc: object, pageNum: number) => CachedPageTextContent | null;
+  hasCached: (doc: object, pageNum: number) => boolean;
+  isPageActive: (doc: object, pageNum: number) => boolean;
+  isPageSettling: (doc: object, pageNum: number) => boolean;
+  getOccupiedSlots: () => number;
+  acquire: (
+    doc: TextExtractableDocument & object,
+    pageNum: number,
+    opts?: { priority?: 'high' | 'normal' },
+  ) => PageTextLease;
+  disposeDocument: (doc: object) => void;
+  disposeAll: () => void;
+}
+
+function createDefaultAbortReason(): Error {
+  const err = new Error('Text extraction cancelled.');
+  err.name = 'AbortException';
+  return err;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'AbortException' || name === 'RenderingCancelledException';
+}
+
+/**
+ * Stream text content for a PDF page with real PDF.js worker cancellation (`AbortException`
+ * reason) and acknowledgement waiting before releasing the stream reader lock.
+ */
+export async function readCancellableTextContent(
+  page: TextStreamPage,
+  controller: CancellableTextReadController,
+): Promise<TextContent | null> {
+  if (controller.isCancelled()) {
+    return null;
+  }
+
+  if (typeof page.streamTextContent !== 'function') {
+    const textContent = await page.getTextContent();
+    return controller.isCancelled() ? null : textContent;
+  }
+
+  const stream = page.streamTextContent();
+  const reader = stream.getReader();
+  let cancelAckPromise: Promise<void> | null = null;
+  let streamClosed = false;
+
+  const cancelReader = (): Promise<void> => {
+    if (!cancelAckPromise) {
+      let rawCancel: Promise<unknown>;
+      try {
+        const reason = controller.createAbortReason?.() ?? createDefaultAbortReason();
+        rawCancel = Promise.resolve(reader.cancel(reason));
+      } catch (err) {
+        rawCancel = Promise.reject(err);
+      }
+      let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+      cancelAckPromise = Promise.race([
+        rawCancel.then(
+          () => undefined,
+          () => undefined,
+        ),
+        new Promise<void>((resolve) => {
+          safetyTimer = setTimeout(resolve, 2500);
+        }),
+      ]).finally(() => {
+        if (safetyTimer !== null) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+      });
+    }
+    return cancelAckPromise;
+  };
+
+  controller.setCancelReader(cancelReader);
+  if (controller.isCancelled()) {
+    try {
+      await cancelReader();
+    } finally {
+      controller.setCancelReader(null);
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release errors when cancelled or closed
+      }
+    }
+    return null;
+  }
+
+  const textContent: TextContent = {
+    items: [],
+    styles: Object.create(null),
+    lang: null,
+  };
+
+  try {
+    while (!controller.isCancelled()) {
+      const { done, value } = await reader.read();
+      if (controller.isCancelled()) {
+        return null;
+      }
+      if (done) {
+        streamClosed = true;
+        break;
+      }
+      if (value && typeof value === 'object') {
+        const chunk = value as Partial<TextContent>;
+        if (textContent.lang == null && chunk.lang !== undefined) {
+          textContent.lang = chunk.lang;
+        }
+        if (chunk.styles) {
+          Object.assign(textContent.styles, chunk.styles);
+        }
+        if (Array.isArray(chunk.items) && chunk.items.length > 0) {
+          textContent.items.push(...chunk.items);
+        }
+      }
+    }
+    return controller.isCancelled() ? null : textContent;
+  } finally {
+    controller.setCancelReader(null);
+    if (cancelAckPromise) {
+      await cancelAckPromise;
+    } else if (!streamClosed && controller.isCancelled()) {
+      await cancelReader();
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors when cancelled or closed
+    }
+  }
+}
+
+/**
+ * Create a bounded, deduplicated, zoom-independent page text extractor shared between
+ * TextLayer rendering and SyncTeX geometry queries.
+ */
+export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTextExtractor {
+  const maxConcurrent = Math.max(1, opts?.maxConcurrent ?? 2);
+  const docIds = new WeakMap<object, number>();
+  const caches = new Map<number, Map<number, CachedPageTextContent>>();
+  const disposedDocs = new WeakSet<object>();
+  let disposedAll = false;
+  let nextDocId = 1;
+  let nextSeq = 1;
+
+  interface Consumer {
+    cancelled: boolean;
+    resolve: (val: CachedPageTextContent | null) => void;
+    reject: (err: unknown) => void;
+  }
+
+  interface TextJob {
+    key: string;
+    seq: number;
+    doc: TextExtractableDocument & object;
+    docId: number;
+    pageNum: number;
+    priority: 'high' | 'normal';
+    status: 'queued' | 'active' | 'settling' | 'done';
+    cancelled: boolean;
+    cancelReader: (() => Promise<void>) | null;
+    consumers: Set<Consumer>;
+    abort: () => void;
+  }
+
+  const activeJobs = new Map<string, TextJob>();
+  const queuedJobs = new Map<string, TextJob>();
+  const settlingJobs = new Map<string, Set<TextJob>>();
+  let totalSettlingCount = 0;
+
+  const lookupDocId = (doc: object): number | null => docIds.get(doc) ?? null;
+
+  const ensureDocId = (doc: object): number => {
+    const existing = docIds.get(doc);
+    if (existing !== undefined) return existing;
+    const assigned = nextDocId++;
+    docIds.set(doc, assigned);
+    return assigned;
+  };
+
+  const getCached = (doc: object, pageNum: number): CachedPageTextContent | null => {
+    if (disposedAll || disposedDocs.has(doc)) return null;
+    const docId = lookupDocId(doc);
+    if (docId === null) return null;
+    return caches.get(docId)?.get(pageNum) ?? null;
+  };
+
+  const hasCached = (doc: object, pageNum: number): boolean => getCached(doc, pageNum) !== null;
+
+  const isPageActive = (doc: object, pageNum: number): boolean => {
+    if (disposedAll || disposedDocs.has(doc)) return false;
+    const docId = lookupDocId(doc);
+    if (docId === null) return false;
+    return activeJobs.has(`${docId}:${pageNum}`);
+  };
+
+  const isPageSettling = (doc: object, pageNum: number): boolean => {
+    const docId = lookupDocId(doc);
+    if (docId === null) return false;
+    return settlingJobs.has(`${docId}:${pageNum}`);
+  };
+
+  const getOccupiedSlots = (): number => activeJobs.size + totalSettlingCount;
+
+  const moveActiveToSettling = (job: TextJob): void => {
+    if (job.status !== 'active') return;
+    activeJobs.delete(job.key);
+    job.status = 'settling';
+    let bucket = settlingJobs.get(job.key);
+    if (!bucket) {
+      bucket = new Set<TextJob>();
+      settlingJobs.set(job.key, bucket);
+    }
+    if (!bucket.has(job)) {
+      bucket.add(job);
+      totalSettlingCount += 1;
+    }
+  };
+
+  const removeSettling = (job: TextJob): void => {
+    const bucket = settlingJobs.get(job.key);
+    if (!bucket) return;
+    if (bucket.delete(job)) {
+      totalSettlingCount = Math.max(0, totalSettlingCount - 1);
+    }
+    if (bucket.size === 0) {
+      settlingJobs.delete(job.key);
+    }
+  };
+
+  const startJob = (job: TextJob): void => {
+    job.status = 'active';
+    activeJobs.set(job.key, job);
+
+    void (async () => {
+      let page: TextExtractablePage | null = null;
+      let result: CachedPageTextContent | null = null;
+      let caughtError: unknown = null;
+
+      try {
+        if (job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+          return;
+        }
+        page = await job.doc.getPage(job.pageNum);
+        if (job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+          return;
+        }
+        const baseViewport = page.getViewport({ scale: 1 });
+        const textContent = await readCancellableTextContent(page, {
+          isCancelled: () => job.cancelled || disposedAll || disposedDocs.has(job.doc),
+          setCancelReader: (fn) => {
+            job.cancelReader = fn;
+            if (fn && job.cancelled) {
+              void fn();
+            }
+          },
+          createAbortReason: opts?.createAbortReason,
+        });
+        if (!textContent || job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+          return;
+        }
+        const fontNames = await resolvePdfPageFontNames(
+          page,
+          textContent,
+          () => job.cancelled || disposedAll || disposedDocs.has(job.doc),
+        );
+        if (job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+          return;
+        }
+        const textData = extractPageTextData(job.pageNum, textContent, baseViewport, fontNames);
+        result = { textContent, baseViewport, textData };
+      } catch (err) {
+        caughtError = err;
+      } finally {
+        job.cancelReader = null;
+        if (page && typeof page.cleanup === 'function') {
+          try {
+            page.cleanup();
+          } catch {
+            // Ignore cleanup errors on already destroyed pages
+          }
+        }
+        if (activeJobs.get(job.key) === job) {
+          activeJobs.delete(job.key);
+        }
+        removeSettling(job);
+        job.status = 'done';
+
+        const wasCancelled =
+          job.cancelled ||
+          disposedAll ||
+          disposedDocs.has(job.doc) ||
+          isAbortLikeError(caughtError);
+        const liveConsumers = Array.from(job.consumers);
+        job.consumers.clear();
+
+        if (!wasCancelled && result && !disposedAll && !disposedDocs.has(job.doc)) {
+          let docCache = caches.get(job.docId);
+          if (!docCache) {
+            docCache = new Map<number, CachedPageTextContent>();
+            caches.set(job.docId, docCache);
+          }
+          docCache.set(job.pageNum, result);
+          for (const consumer of liveConsumers) {
+            consumer.resolve(result);
+          }
+        } else if (!wasCancelled && caughtError !== null) {
+          for (const consumer of liveConsumers) {
+            consumer.reject(caughtError);
+          }
+        } else {
+          for (const consumer of liveConsumers) {
+            consumer.resolve(null);
+          }
+        }
+
+        if (!disposedAll) {
+          pump();
+          opts?.onSlotAvailable?.();
+        }
+      }
+    })();
+  };
+
+  const pump = (): void => {
+    if (disposedAll) return;
+    while (getOccupiedSlots() < maxConcurrent && queuedJobs.size > 0) {
+      let bestJob: TextJob | null = null;
+      for (const job of queuedJobs.values()) {
+        if (disposedDocs.has(job.doc)) continue;
+        if (activeJobs.has(job.key) || settlingJobs.has(job.key)) continue;
+        if (
+          !bestJob ||
+          (job.priority === 'high' && bestJob.priority !== 'high') ||
+          (job.priority === bestJob.priority && job.seq < bestJob.seq)
+        ) {
+          bestJob = job;
+        }
+      }
+      if (!bestJob) {
+        break;
+      }
+      queuedJobs.delete(bestJob.key);
+      startJob(bestJob);
+    }
+  };
+
+  const attachLease = (job: TextJob): PageTextLease => {
+    let consumerRef: Consumer | null = null;
+    const promise = new Promise<CachedPageTextContent | null>((resolve, reject) => {
+      consumerRef = { cancelled: false, resolve, reject };
+      job.consumers.add(consumerRef);
+    });
+
+    const cancel = () => {
+      const consumer = consumerRef;
+      if (!consumer || consumer.cancelled) return;
+      consumer.cancelled = true;
+      job.consumers.delete(consumer);
+      consumer.resolve(null);
+      if (job.consumers.size === 0) {
+        if (job.status === 'queued') {
+          if (queuedJobs.get(job.key) === job) {
+            queuedJobs.delete(job.key);
+          }
+          job.status = 'done';
+        } else if (job.status === 'active') {
+          moveActiveToSettling(job);
+          job.abort();
+          pump();
+        }
+      }
+    };
+
+    return { promise, cancel };
+  };
+
+  const acquire = (
+    doc: TextExtractableDocument & object,
+    pageNum: number,
+    acquireOpts?: { priority?: 'high' | 'normal' },
+  ): PageTextLease => {
+    if (disposedAll || disposedDocs.has(doc)) {
+      return { promise: Promise.resolve(null), cancel: () => {} };
+    }
+    const cached = getCached(doc, pageNum);
+    if (cached) {
+      return { promise: Promise.resolve(cached), cancel: () => {} };
+    }
+
+    const docId = ensureDocId(doc);
+    const key = `${docId}:${pageNum}`;
+    const priority = acquireOpts?.priority === 'high' ? 'high' : 'normal';
+
+    const existingActive = activeJobs.get(key);
+    if (existingActive) {
+      return attachLease(existingActive);
+    }
+
+    const existingQueued = queuedJobs.get(key);
+    if (existingQueued) {
+      if (priority === 'high') {
+        existingQueued.priority = 'high';
+      }
+      const lease = attachLease(existingQueued);
+      pump();
+      return lease;
+    }
+
+    const job: TextJob = {
+      key,
+      seq: nextSeq++,
+      doc,
+      docId,
+      pageNum,
+      priority,
+      status: 'queued',
+      cancelled: false,
+      cancelReader: null,
+      consumers: new Set<Consumer>(),
+      abort: () => {
+        job.cancelled = true;
+        if (job.cancelReader) {
+          void job.cancelReader();
+        }
+      },
+    };
+    queuedJobs.set(key, job);
+    const lease = attachLease(job);
+    pump();
+    return lease;
+  };
+
+  const disposeDocument = (doc: object): void => {
+    disposedDocs.add(doc);
+    const docId = lookupDocId(doc);
+    if (docId !== null) {
+      caches.delete(docId);
+    }
+    for (const [key, job] of Array.from(queuedJobs.entries())) {
+      if (job.doc !== doc) continue;
+      queuedJobs.delete(key);
+      job.status = 'done';
+      job.cancelled = true;
+      for (const consumer of job.consumers) {
+        consumer.cancelled = true;
+        consumer.resolve(null);
+      }
+      job.consumers.clear();
+    }
+    for (const job of Array.from(activeJobs.values())) {
+      if (job.doc !== doc) continue;
+      moveActiveToSettling(job);
+      for (const consumer of job.consumers) {
+        consumer.cancelled = true;
+        consumer.resolve(null);
+      }
+      job.consumers.clear();
+      job.abort();
+    }
+  };
+
+  const disposeAll = (): void => {
+    disposedAll = true;
+    caches.clear();
+    for (const job of Array.from(queuedJobs.values())) {
+      disposedDocs.add(job.doc);
+      job.status = 'done';
+      job.cancelled = true;
+      for (const consumer of job.consumers) {
+        consumer.cancelled = true;
+        consumer.resolve(null);
+      }
+      job.consumers.clear();
+    }
+    queuedJobs.clear();
+    for (const job of Array.from(activeJobs.values())) {
+      disposedDocs.add(job.doc);
+      moveActiveToSettling(job);
+      for (const consumer of job.consumers) {
+        consumer.cancelled = true;
+        consumer.resolve(null);
+      }
+      job.consumers.clear();
+      job.abort();
+    }
+  };
+
+  return {
+    getCached,
+    hasCached,
+    isPageActive,
+    isPageSettling,
+    getOccupiedSlots,
+    acquire,
+    disposeDocument,
+    disposeAll,
+  };
+}
 
 function multiplyTransform(m1: ReadonlyArray<number>, m2: ReadonlyArray<number>): number[] {
   return [
@@ -18,7 +561,10 @@ function multiplyTransform(m1: ReadonlyArray<number>, m2: ReadonlyArray<number>)
  * in `textContent`, fetching the page's operator list if any referenced font is not yet loaded.
  */
 export async function resolvePdfPageFontNames(
-  page: Pick<PDFPageProxy, 'commonObjs' | 'getOperatorList'>,
+  page: {
+    commonObjs?: PDFPageProxy['commonObjs'];
+    getOperatorList?: PDFPageProxy['getOperatorList'];
+  },
   textContent: TextContent,
   isCancelled?: () => boolean,
 ): Promise<Record<string, string>> {

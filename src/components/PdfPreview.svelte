@@ -1,13 +1,13 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
-    getPdfPageTextData,
+    createPdfPageTextExtractor,
     getPdfPageViewport,
     loadPdfDocument,
     renderPdfPageRaster,
     renderPdfPageText,
-    type CachedPageTextContent,
     type PDFDocumentProxy,
+    type PageTextLease,
     type PageViewport,
     type PdfLoadHandle,
     type PdfRasterHandle,
@@ -130,7 +130,6 @@
   const renderedScaleByPage = new Map<number, number>();
   const rasteredScaleByPage = new Map<number, number>();
   const pageTextDataCache = new Map<number, PdfPageTextData>();
-  const pageTextContentCache = new Map<number, CachedPageTextContent>();
   const failedPages = new Set<number>();
   const measuredPageViewports = new Map<number, PageViewport>();
   const deferredReloadPages = new Set<number>();
@@ -142,8 +141,16 @@
     number,
     { scale: number; docVersion: number; handle: PdfTextHandle }
   >();
-  const settlingTexts = new Set<PdfTextHandle>();
-  const settlingTextDocPages = new Map<string, Set<PdfTextHandle>>();
+  const textExtractor = createPdfPageTextExtractor({
+    maxConcurrent: MAX_CONCURRENT_TEXTS,
+    onSlotAvailable: () => {
+      if (!unmounted && visible) {
+        pumpRenderQueue();
+      }
+    },
+  });
+  let activeSyncTextLease: { docVersion: number; gentle: boolean; lease: PageTextLease } | null =
+    null;
   const pendingPageCommits = new Map<number, PendingPageCommit>();
   const selectedProtectedPages = new Set<number>();
   let pointerDownInfo: { pageNum: number; x: number; y: number; moved: boolean } | null = null;
@@ -194,11 +201,20 @@
     });
   }
 
+  function cancelActiveSyncTextLease(onlyGentle = false): void {
+    if (!activeSyncTextLease) return;
+    if (onlyGentle && !activeSyncTextLease.gentle) return;
+    const prev = activeSyncTextLease;
+    activeSyncTextLease = null;
+    prev.lease.cancel();
+  }
+
   /**
    * Cancel any in-flight or queued gentle cursor-follow scroll without disturbing explicit syncs.
    */
   export function cancelPendingFollow(): void {
     gentleFollowSeq += 1;
+    cancelActiveSyncTextLease(true);
     if (pendingSyncTarget?.gentle) {
       pendingSyncTarget = null;
     }
@@ -216,6 +232,7 @@
     const hadActiveOrPending = Boolean(pendingSyncTarget || activeSyncAnchor);
     jumpSeq += 1;
     gentleFollowSeq += 1;
+    cancelActiveSyncTextLease(false);
     pendingSyncTarget = null;
     activeSyncAnchor = null;
     if (hadActiveOrPending) {
@@ -237,38 +254,11 @@
 
   let zoomPercent = $derived(Math.round(effectiveScale * 100));
 
-  function trackSettlingText(docVer: number, pageNum: number, handle: PdfTextHandle): void {
-    settlingTexts.add(handle);
-    const key = `${docVer}:${pageNum}`;
-    let set = settlingTextDocPages.get(key);
-    if (!set) {
-      set = new Set<PdfTextHandle>();
-      settlingTextDocPages.set(key, set);
-    }
-    set.add(handle);
-    void handle.promise
-      .catch(() => {})
-      .finally(() => {
-        settlingTexts.delete(handle);
-        const bucket = settlingTextDocPages.get(key);
-        if (bucket) {
-          bucket.delete(handle);
-          if (bucket.size === 0) {
-            settlingTextDocPages.delete(key);
-          }
-        }
-        if (!unmounted && visible) {
-          pumpRenderQueue();
-        }
-      });
-  }
-
   function cancelInFlightText(pageNum: number): void {
     const inFlight = inFlightTexts.get(pageNum);
     if (!inFlight) return;
     inFlight.handle.cancel();
     inFlightTexts.delete(pageNum);
-    trackSettlingText(inFlight.docVersion, pageNum, inFlight.handle);
   }
 
   function cancelAllInFlightRenders(): void {
@@ -466,7 +456,6 @@
     cancelInFlightText(pageNum);
     disposePendingCommit(pageNum);
     deferredReloadPages.delete(pageNum);
-    pageTextContentCache.delete(pageNum);
     rasteredScaleByPage.delete(pageNum);
     renderedScaleByPage.delete(pageNum);
     delete renderedPageScales[pageNum];
@@ -744,8 +733,8 @@
       measuredPageViewports.get(pageNum)?.userUnit ??
       pageBaseViewports[pageNum - 1]?.userUnit ??
       1;
-    const cached = pageTextContentCache.get(pageNum) ?? null;
-    const handle = renderPdfPageText(doc, pageNum, targetScale, true, cached);
+    const lease = textExtractor.acquire(doc, pageNum, { priority: 'normal' });
+    const handle = renderPdfPageText(doc, pageNum, targetScale, true, lease);
     inFlightTexts.set(pageNum, { scale: targetScale, docVersion: renderDocVersion, handle });
 
     void handle.promise
@@ -769,13 +758,6 @@
         if (!res.cancelled) {
           if (res.baseViewport && res.baseViewport.width > 0 && res.baseViewport.height > 0) {
             measuredPageViewports.set(pageNum, res.baseViewport);
-          }
-          if (!cached && res.textContent && res.baseViewport && res.textData && !res.textLayerFailed) {
-            pageTextContentCache.set(pageNum, {
-              textContent: res.textContent,
-              baseViewport: res.baseViewport,
-              textData: res.textData,
-            });
           }
           const actualUserUnit = res.baseViewport?.userUnit ?? renderUserUnit;
           const existing = pendingPageCommits.get(pageNum);
@@ -942,13 +924,12 @@
 
     // Queue 2: Page text extraction & TextLayer construction (runs only after raster for that page)
     for (const pageNum of orderedCandidates) {
-      if (inFlightTexts.size + settlingTexts.size >= MAX_CONCURRENT_TEXTS) {
+      if (inFlightTexts.size >= MAX_CONCURRENT_TEXTS) {
         break;
       }
       if (
         inFlightTexts.has(pageNum) ||
         inFlightRasters.has(pageNum) ||
-        settlingTextDocPages.has(`${renderDocVersion}:${pageNum}`) ||
         failedPages.has(pageNum)
       ) {
         continue;
@@ -965,6 +946,15 @@
         existingPending.docVersion === renderDocVersion &&
         existingPending.scale === targetScale &&
         existingPending.textReady
+      ) {
+        continue;
+      }
+      const alreadyCachedOrActive =
+        textExtractor.hasCached(doc, pageNum) || textExtractor.isPageActive(doc, pageNum);
+      if (
+        !alreadyCachedOrActive &&
+        (textExtractor.isPageSettling(doc, pageNum) ||
+          textExtractor.getOccupiedSlots() >= MAX_CONCURRENT_TEXTS)
       ) {
         continue;
       }
@@ -1123,12 +1113,12 @@
       if (!bytes || bytes.byteLength === 0) {
         disconnectPageObserver();
         cancelAllInFlightRenders();
+        cancelActiveSyncTextLease(false);
         disposeAllPendingCommits();
         nearPages.clear();
         rasteredScaleByPage.clear();
         renderedScaleByPage.clear();
         pageTextDataCache.clear();
-        pageTextContentCache.clear();
         selectedProtectedPages.clear();
         failedPages.clear();
         measuredPageViewports.clear();
@@ -1153,6 +1143,9 @@
         docVersion = 0;
         const oldDoc = currentDoc;
         currentDoc = null;
+        if (oldDoc) {
+          textExtractor.disposeDocument(oldDoc);
+        }
         void destroyDoc(oldDoc);
         return;
       }
@@ -1241,6 +1234,7 @@
 
           disconnectPageObserver();
           cancelAllInFlightRenders();
+          cancelActiveSyncTextLease(false);
           disposeAllPendingCommits();
           nearPages.clear();
           for (const p of preservedVisible) {
@@ -1249,7 +1243,6 @@
           rasteredScaleByPage.clear();
           renderedScaleByPage.clear();
           pageTextDataCache.clear();
-          pageTextContentCache.clear();
           selectedProtectedPages.clear();
           pointerDownInfo = null;
           failedPages.clear();
@@ -1278,6 +1271,9 @@
           const oldDoc = currentDoc;
           currentDoc = loadedDoc;
           transferredOwnership = true;
+          if (oldDoc) {
+            textExtractor.disposeDocument(oldDoc);
+          }
 
           const w = firstViewport.width > 0 ? firstViewport.width : 612;
           const h = firstViewport.height > 0 ? firstViewport.height : 792;
@@ -1380,6 +1376,7 @@
   $effect(() => {
     if (isStale || !visible) {
       jumpSeq += 1;
+      cancelActiveSyncTextLease(false);
       activeSyncAnchor = null;
       pendingSyncTarget = null;
     }
@@ -1588,11 +1585,13 @@
       resizeObserver.disconnect();
       disconnectPageObserver();
       cancelAllInFlightRenders();
+      cancelActiveSyncTextLease(false);
       disposeAllPendingCommits();
       if (activeLoadHandle) {
         void activeLoadHandle.cancel();
         activeLoadHandle = null;
       }
+      textExtractor.disposeAll();
       const docToDestroy = currentDoc;
       currentDoc = null;
       void destroyDoc(docToDestroy);
@@ -1660,7 +1659,10 @@
   /**
    * Resolve cached or on-demand unscaled text span geometry, base viewport, and MediaBox for a page.
    */
-  export async function getPageTextContext(pageNum: number): Promise<{
+  export async function getPageTextContext(
+    pageNum: number,
+    opts?: { gentle?: boolean },
+  ): Promise<{
     textData: PdfPageTextData | null;
     baseViewport: PageViewport | null;
     mediaBox: [number, number, number, number] | null;
@@ -1670,29 +1672,63 @@
     }
     const doc = currentDoc;
     const activeId = loadedPdfId;
+    const activeDocVer = docVersion;
     let textData = pageTextDataCache.get(pageNum) ?? null;
     let baseViewport = measuredPageViewports.get(pageNum) ?? null;
 
     if (!textData || !baseViewport) {
-      try {
-        const fetched = await getPdfPageTextData(doc, pageNum);
-        if (unmounted || currentDoc !== doc || loadedPdfId !== activeId) {
-          return null;
-        }
-        textData = fetched.textData;
-        baseViewport = fetched.baseViewport;
-        pageTextDataCache.set(pageNum, fetched.textData);
-        if (fetched.baseViewport.width > 0 && fetched.baseViewport.height > 0) {
-          measuredPageViewports.set(pageNum, fetched.baseViewport);
+      const cached = textExtractor.getCached(doc, pageNum);
+      if (cached) {
+        cancelActiveSyncTextLease(false);
+        textData = cached.textData;
+        baseViewport = cached.baseViewport;
+        pageTextDataCache.set(pageNum, cached.textData);
+        if (cached.baseViewport.width > 0 && cached.baseViewport.height > 0) {
+          measuredPageViewports.set(pageNum, cached.baseViewport);
           if (!isPageDisplayGeometryDeferred(pageNum)) {
-            applyPageViewportMetadata(pageNum, fetched.baseViewport);
+            applyPageViewportMetadata(pageNum, cached.baseViewport);
           }
         }
-      } catch {
-        if (unmounted || currentDoc !== doc || loadedPdfId !== activeId) {
-          return null;
+      } else {
+        const prevSync = activeSyncTextLease;
+        const lease = textExtractor.acquire(doc, pageNum, { priority: 'high' });
+        const myEntry = {
+          docVersion: activeDocVer,
+          gentle: Boolean(opts?.gentle),
+          lease,
+        };
+        activeSyncTextLease = myEntry;
+        if (prevSync && prevSync !== myEntry) {
+          prevSync.lease.cancel();
+        }
+        try {
+          const fetched = await lease.promise;
+          if (activeSyncTextLease === myEntry) {
+            activeSyncTextLease = null;
+          }
+          if (unmounted || currentDoc !== doc || loadedPdfId !== activeId || !fetched) {
+            return null;
+          }
+          textData = fetched.textData;
+          baseViewport = fetched.baseViewport;
+          pageTextDataCache.set(pageNum, fetched.textData);
+          if (fetched.baseViewport.width > 0 && fetched.baseViewport.height > 0) {
+            measuredPageViewports.set(pageNum, fetched.baseViewport);
+            if (!isPageDisplayGeometryDeferred(pageNum)) {
+              applyPageViewportMetadata(pageNum, fetched.baseViewport);
+            }
+          }
+        } catch {
+          if (activeSyncTextLease === myEntry) {
+            activeSyncTextLease = null;
+          }
+          if (unmounted || currentDoc !== doc || loadedPdfId !== activeId) {
+            return null;
+          }
         }
       }
+    } else {
+      cancelActiveSyncTextLease(false);
     }
 
     return {

@@ -2257,8 +2257,9 @@
     sourceLineText: string,
     cursorCol: number,
     opts?: ForwardRefineOptions,
+    gentle = false,
   ): Promise<RefinedForwardTarget | null> {
-    const ctx = await pdfPreviewRef?.getPageTextContext(match.page);
+    const ctx = await pdfPreviewRef?.getPageTextContext(match.page, { gentle });
     if (!ctx?.baseViewport || match.rects.length === 0) {
       return null;
     }
@@ -2450,7 +2451,13 @@
     if (!fwdCtx) return;
     const { match, lineText, cursorCol, refineOpts } = fwdCtx;
 
-    const refined = await resolveRefinedForwardTarget(match, lineText, cursorCol, refineOpts);
+    const refined = await resolveRefinedForwardTarget(
+      match,
+      lineText,
+      cursorCol,
+      refineOpts,
+      true,
+    );
     if (
       unmounted ||
       myFollowSeq !== followSeq ||

@@ -2628,38 +2628,78 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
 
   interface FontColonStats {
     hasNonColon: boolean;
-    colonSpans: PdfTextSpan[];
+    colonEntries: Array<{ span: PdfTextSpan; index: number }>;
   }
   const fontStats = new Map<string, FontColonStats>();
-  for (const span of cleaned) {
+  for (let i = 0; i < cleaned.length; i++) {
+    const span = cleaned[i];
     if (!span.fontName) continue;
     let stats = fontStats.get(span.fontName);
     if (!stats) {
-      stats = { hasNonColon: false, colonSpans: [] };
+      stats = { hasNonColon: false, colonEntries: [] };
       fontStats.set(span.fontName, stats);
     }
     const trimmed = span.str.trim();
     if (!trimmed) continue;
     if (/^:+$/.test(trimmed)) {
-      stats.colonSpans.push(span);
+      stats.colonEntries.push({ span, index: i });
     } else {
       stats.hasNonColon = true;
     }
   }
 
-  const hasInlineNeighbor = (span: PdfTextSpan): boolean => {
+  const isSameTextRun = (i: number, j: number): boolean => {
+    const lo = Math.min(i, j);
+    const hi = Math.max(i, j);
+    for (let k = lo; k < hi; k++) {
+      if (cleaned[k].hasEOL) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const hasInlineNeighbor = (span: PdfTextSpan, spanIndex: number): boolean => {
     const sLeft = span.left;
     const sRight = span.left + Math.max(0, span.width);
-    const maxGap = Math.max(18, Math.max(span.height, 6) * 2.5);
-    return cleaned.some((other) => {
-      if (other === span) return false;
+    for (let otherIndex = 0; otherIndex < cleaned.length; otherIndex++) {
+      if (otherIndex === spanIndex) continue;
+      const other = cleaned[otherIndex];
       const oTrim = other.str.trim();
-      if (!oTrim || /^:+$/.test(oTrim)) return false;
-      if (Math.abs(other.baselineY - span.baselineY) > 2.5) return false;
+      if (!oTrim || /^:+$/.test(oTrim)) continue;
+      if (Math.abs(other.baselineY - span.baselineY) > 2.5) continue;
+      if (!isSameTextRun(spanIndex, otherIndex)) continue;
       const oRight = other.left + Math.max(0, other.width);
       const hGap = Math.max(sLeft - oRight, other.left - sRight, 0);
-      return hGap <= maxGap;
-    });
+      const refH = Math.max(span.height, other.height, 6);
+      const maxGap = Math.min(8, Math.max(4, refH * 0.75));
+      if (hGap > maxGap) continue;
+      if (hGap > refH * 0.55) {
+        const gapLeft = Math.min(sRight, oRight);
+        const gapRight = Math.max(sLeft, other.left);
+        const onRightSide = other.left >= sRight;
+        const hasOtherColumnSupport = cleaned.some((p) => {
+          const pTrim = p.str.trim();
+          if (!pTrim || /^:+$/.test(pTrim)) return false;
+          const dy = Math.abs(p.baselineY - span.baselineY);
+          if (dy <= 4 || dy > 40) return false;
+          const pRight = p.left + Math.max(0, p.width);
+          return onRightSide ? p.left >= gapRight - 2 : pRight <= gapLeft + 2;
+        });
+        const hasBridgingSpan = cleaned.some((b) => {
+          const bTrim = b.str.trim();
+          if (!bTrim || /^:+$/.test(bTrim)) return false;
+          if (Math.abs(b.baselineY - span.baselineY) > 40) return false;
+          const bRight = b.left + Math.max(0, b.width);
+          return b.left < gapLeft - 1 && bRight > gapRight + 1;
+        });
+        if (hasOtherColumnSupport && !hasBridgingSpan) {
+          continue;
+        }
+      }
+      return true;
+    }
+    return false;
   };
 
   const hasCoveringSpanAbove = (span: PdfTextSpan, maxGapBelow = 4): boolean => {
@@ -2680,12 +2720,12 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
     });
   };
 
-  const isLongWaveColonRun = (span: PdfTextSpan): boolean => {
+  const isLongWaveColonRun = (span: PdfTextSpan, spanIndex: number): boolean => {
     const trimmed = span.str.trim();
     return (
       /^:{3,}$/.test(trimmed) &&
       span.height <= 8.5 &&
-      !hasInlineNeighbor(span) &&
+      !hasInlineNeighbor(span, spanIndex) &&
       hasCoveringSpanAbove(span, 8)
     );
   };
@@ -2704,20 +2744,20 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
       confirmedWaveFonts.add(fontName);
       continue;
     }
-    if (!stats.hasNonColon && stats.colonSpans.some((s) => isLongWaveColonRun(s))) {
+    if (!stats.hasNonColon && stats.colonEntries.some((e) => isLongWaveColonRun(e.span, e.index))) {
       confirmedWaveFonts.add(fontName);
       continue;
     }
-    if (!stats.hasNonColon && stats.colonSpans.length >= 2) {
+    if (!stats.hasNonColon && stats.colonEntries.length >= 2) {
       let foundTiledCoveredPair = false;
-      for (let i = 0; i < stats.colonSpans.length && !foundTiledCoveredPair; i++) {
-        for (let j = i + 1; j < stats.colonSpans.length; j++) {
-          const a = stats.colonSpans[i];
-          const b = stats.colonSpans[j];
+      for (let i = 0; i < stats.colonEntries.length && !foundTiledCoveredPair; i++) {
+        for (let j = i + 1; j < stats.colonEntries.length; j++) {
+          const a = stats.colonEntries[i];
+          const b = stats.colonEntries[j];
           if (
-            isHorizontallyTiledColon(a, b) &&
-            ((!hasInlineNeighbor(a) && hasCoveringSpanAbove(a)) ||
-              (!hasInlineNeighbor(b) && hasCoveringSpanAbove(b)))
+            isHorizontallyTiledColon(a.span, b.span) &&
+            ((!hasInlineNeighbor(a.span, a.index) && hasCoveringSpanAbove(a.span)) ||
+              (!hasInlineNeighbor(b.span, b.index) && hasCoveringSpanAbove(b.span)))
           ) {
             foundTiledCoveredPair = true;
             break;
@@ -2730,7 +2770,7 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
     }
   }
 
-  return cleaned.filter((span) => {
+  return cleaned.filter((span, spanIndex) => {
     const trimmed = span.str.trim();
     if (!/^:+$/.test(trimmed)) {
       return true;
@@ -2741,14 +2781,14 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
     if (span.height > 8.5) {
       return true;
     }
-    if (isLongWaveColonRun(span)) {
+    if (isLongWaveColonRun(span, spanIndex)) {
       return false;
     }
     if (span.fontName && confirmedWaveFonts.has(span.fontName)) {
       return false;
     }
 
-    if (hasInlineNeighbor(span) || !hasCoveringSpanAbove(span)) {
+    if (hasInlineNeighbor(span, spanIndex) || !hasCoveringSpanAbove(span)) {
       return true;
     }
 
@@ -2764,9 +2804,9 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
     const isFontlessNearLongWave =
       !span.fontName &&
       cleaned.some(
-        (other) =>
+        (other, otherIndex) =>
           other !== span &&
-          isLongWaveColonRun(other) &&
+          isLongWaveColonRun(other, otherIndex) &&
           Math.abs(other.baselineY - span.baselineY) <= 10 &&
           other.left <= span.left + Math.max(0, span.width) + 4 &&
           other.left + Math.max(0, other.width) >= span.left - 4,
@@ -4759,6 +4799,8 @@ function getSourceNeighborNorms(
   direction: -1 | 1,
   maxNorms: number,
   maxStep: number,
+  allowedLines?: ReadonlySet<number> | null,
+  fallbackLine?: number,
 ): string[] {
   const norms: string[] = [];
   for (
@@ -4766,6 +4808,9 @@ function getSourceNeighborNorms(
     i >= 0 && i < tokens.length && steps < maxStep && norms.length < maxNorms;
     i += direction, steps++
   ) {
+    if (allowedLines && !allowedLines.has(tokens[i].line ?? fallbackLine ?? 0)) {
+      break;
+    }
     if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
       norms.push(tokens[i].norm);
     }
@@ -4818,7 +4863,7 @@ function computeDisplayBandOrdinalMap(
         )
       : -1;
   const pageFilteredAuthoritative =
-    pageFiltered.length > 0 && maxPageScore >= maxAllScore - 1e-6;
+    pageFiltered.length > 0 && (maxPageScore >= maxAllScore - 1e-6 || maxPageScore >= 0.6);
   const candidateBodyLines = pageFilteredAuthoritative ? pageFiltered : bodyLines;
   const constrainedLines =
     pageFilteredAuthoritative && pageFiltered.length < bodyLines.length
@@ -4941,6 +4986,10 @@ export function refineInverseSyncTarget(
   // Keep opts typed/consumed cleanly (keyboard jumps still match if a word sits near center,
   // and fall back cleanly to beginning of baseLine when center hits whitespace)
   void opts;
+  const pageLineSet =
+    opts?.pageDisplayLines && opts.pageDisplayLines.length > 0
+      ? new Set(opts.pageDisplayLines)
+      : null;
 
   const rot = normalizeRotation(pageTextData.rotation);
   const W = Number.isFinite(pageTextData.viewportWidth) ? pageTextData.viewportWidth : 0;
@@ -4984,23 +5033,35 @@ export function refineInverseSyncTarget(
     clickedWord = findClickedPdfWord(proseWordsCache, uVpX, uVpY);
   }
 
-  const pickBestBodyLine = (rowScoreByLine?: Map<number, number>): number => {
+  const pickBestBodyLine = (
+    rowScoreByLine?: Map<number, number>,
+    constrainedLines?: ReadonlySet<number> | null,
+  ): number => {
     if (!displayBlock) return baseLine;
-    let bestLn = -1;
-    let bestScore = -1;
-    let bestDist = Number.POSITIVE_INFINITY;
-    for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-      const txt = lines[ln - 1] ?? '';
-      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
-      const s = rowScoreByLine?.get(ln) ?? 0;
-      const dist = Math.abs(ln - baseLine);
-      if (bestLn === -1 || s > bestScore + 1e-6 || (Math.abs(s - bestScore) <= 1e-6 && dist < bestDist)) {
-        bestLn = ln;
-        bestScore = s;
-        bestDist = dist;
+    const scanRange = (limitSet: ReadonlySet<number> | null): number => {
+      let bestLn = -1;
+      let bestScore = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+        if (limitSet && !limitSet.has(ln)) continue;
+        const txt = lines[ln - 1] ?? '';
+        if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+        const s = rowScoreByLine?.get(ln) ?? 0;
+        const dist = Math.abs(ln - baseLine);
+        if (bestLn === -1 || s > bestScore + 1e-6 || (Math.abs(s - bestScore) <= 1e-6 && dist < bestDist)) {
+          bestLn = ln;
+          bestScore = s;
+          bestDist = dist;
+        }
       }
+      return bestLn;
+    };
+    if (constrainedLines && constrainedLines.size > 0) {
+      const constrained = scanRange(constrainedLines);
+      if (constrained !== -1) return constrained;
     }
-    return bestLn !== -1 ? bestLn : baseLine;
+    const unrestricted = scanRange(null);
+    return unrestricted !== -1 ? unrestricted : baseLine;
   };
 
   const baseIsPureDelimiter = Boolean(displayBlock && isPureMathDelimiterLine(baseLineText));
@@ -5139,26 +5200,39 @@ export function refineInverseSyncTarget(
 
     const candStart = displayBlock ? displayBlock.startLine : minLine;
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
-    let bestLn = -1;
-    let bestRowScore = -1;
-    let bestDist = Number.POSITIVE_INFINITY;
-    for (let ln = candStart; ln <= candEnd; ln++) {
-      const txt = lines[ln - 1] ?? '';
-      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
-      const lineToks = tokensByLine.get(ln) ?? [];
-      const rowScore =
-        scoreMathRowAgainstLine(rowTokens, lineToks) +
-        (constrainedLines?.has(ln) ? 0.3 : 0) +
-        (ordinalMap?.get(ln) ?? 0) * 0.25;
-      const dist = Math.abs(ln - baseLine);
-      if (
-        bestLn === -1 ||
-        rowScore > bestRowScore + 1e-6 ||
-        (Math.abs(rowScore - bestRowScore) <= 1e-6 && dist < bestDist)
-      ) {
-        bestLn = ln;
-        bestRowScore = rowScore;
-        bestDist = dist;
+    const scanTagRange = (limitSet: ReadonlySet<number> | null): number => {
+      let picked = -1;
+      let bestRowScore = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let ln = candStart; ln <= candEnd; ln++) {
+        if (limitSet && !limitSet.has(ln)) continue;
+        const txt = lines[ln - 1] ?? '';
+        if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+        const lineToks = tokensByLine.get(ln) ?? [];
+        const rowScore =
+          scoreMathRowAgainstLine(rowTokens, lineToks) +
+          (constrainedLines?.has(ln) ? 0.3 : 0) +
+          (ordinalMap?.get(ln) ?? 0) * 0.25;
+        const dist = Math.abs(ln - baseLine);
+        if (
+          picked === -1 ||
+          rowScore > bestRowScore + 1e-6 ||
+          (Math.abs(rowScore - bestRowScore) <= 1e-6 && dist < bestDist)
+        ) {
+          picked = ln;
+          bestRowScore = rowScore;
+          bestDist = dist;
+        }
+      }
+      return picked;
+    };
+
+    let bestLn = constrainedLines && constrainedLines.size > 0 ? scanTagRange(constrainedLines) : -1;
+    let usedOutsideConstraint = false;
+    if (bestLn === -1) {
+      bestLn = scanTagRange(null);
+      if (bestLn !== -1 && constrainedLines && constrainedLines.size > 0 && !constrainedLines.has(bestLn)) {
+        usedOutsideConstraint = true;
       }
     }
 
@@ -5174,12 +5248,15 @@ export function refineInverseSyncTarget(
         toCol: firstTok ? firstTok.endCol : fallbackCol,
         cursorCol: firstTok ? firstTok.startCol : fallbackCol,
         matchedWord: true,
-        matchQuality: ordinalResult?.ambiguousRow ? 'context' : 'exact',
+        matchQuality: ordinalResult?.ambiguousRow || usedOutsideConstraint ? 'context' : 'exact',
         ...baseGeom,
       };
     }
 
-    return collapsedFallbackFor(baseIsPureDelimiter ? pickBestBodyLine() : baseLine, baseGeom);
+    return collapsedFallbackFor(
+      baseIsPureDelimiter ? pickBestBodyLine(undefined, constrainedLines) : baseLine,
+      baseGeom,
+    );
   }
 
   // Only consult prose hyphen-split partner when clicking a multi-letter non-symbol word
@@ -5203,7 +5280,9 @@ export function refineInverseSyncTarget(
     word: PdfWord;
     charIdx: number;
     rowScoreByLine: Map<number, number>;
+    constrainedLines: ReadonlySet<number> | null;
     ambiguousDisplayRow: boolean;
+    matchedOutsideConstraint: boolean;
     bestTok: SourceToken | null;
     bestScore: number;
     bestBaseScore: number;
@@ -5238,6 +5317,7 @@ export function refineInverseSyncTarget(
     }
 
     const rowScoreByLine = new Map<number, number>();
+    let constrainedLines: ReadonlySet<number> | null = null;
     let ambiguousDisplayRow = false;
     if (displayBlock && clickedBand) {
       const ordinalResult = candRowBands
@@ -5250,7 +5330,7 @@ export function refineInverseSyncTarget(
           )
         : null;
       const ordinalMap = ordinalResult?.ordinalMap ?? null;
-      const constrainedLines = ordinalResult?.constrainedLines ?? null;
+      constrainedLines = ordinalResult?.constrainedLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
         if (isPureMathDelimiterLine(lines[ln - 1] ?? '')) continue;
@@ -5263,101 +5343,167 @@ export function refineInverseSyncTarget(
       }
     }
 
-    let bestTok: SourceToken | null = null;
-    let bestScore = -1;
-    let bestBaseScore = 0;
-    let bestContextScore = 0;
-    let bestTokLine = baseLine;
+    let allowedCandidateLines: Set<number> | null = null;
+    if (constrainedLines && constrainedLines.size > 0) {
+      allowedCandidateLines = new Set(constrainedLines);
+      if (pageLineSet && displayBlock) {
+        for (const ln of pageLineSet) {
+          if (ln < displayBlock.startLine || ln > displayBlock.endLine) {
+            allowedCandidateLines.add(ln);
+          }
+        }
+      }
+    }
+
     const looksShortOrNumeric =
       /^\d+$/.test(candWord.text) || candWord.text.length <= 4;
 
-    for (let idx = 0; idx < windowTokens.length; idx++) {
-      const tok = windowTokens[idx];
-      const tokLine = tok.line ?? baseLine;
-      const delta = Math.abs(tokLine - baseLine);
-      const lineBonus = baseIsPureDelimiter ? 0 : delta === 0 ? 25 : delta === 1 ? 10 : 0;
-      const rowScore = rowScoreByLine.get(tokLine) ?? 0;
+    const runCandidateSearch = (allowedLines: ReadonlySet<number> | null) => {
+      let bestTok: SourceToken | null = null;
+      let bestScore = -1;
+      let bestBaseScore = 0;
+      let bestContextScore = 0;
+      let bestTokLine = baseLine;
 
-      if (tok.kind === 'macro') {
-        if (!looksShortOrNumeric) continue;
-        const srcLeft = getSourceNeighborNorms(windowTokens, idx, -1, 2, 3);
-        const srcRight = getSourceNeighborNorms(windowTokens, idx, 1, 2, 3);
-        const leftMatch =
-          srcLeft.length > 0 &&
-          (leftPdfNorms[0] === srcLeft[0] ||
-            (leftPdfNorms.length > 1 && leftPdfNorms[1] === srcLeft[0]));
-        const rightMatch =
-          srcRight.length > 0 &&
-          (rightPdfNorms[0] === srcRight[0] ||
-            (rightPdfNorms.length > 1 && rightPdfNorms[1] === srcRight[0]));
+      for (let idx = 0; idx < windowTokens.length; idx++) {
+        const tok = windowTokens[idx];
+        const tokLine = tok.line ?? baseLine;
+        if (allowedLines && !allowedLines.has(tokLine)) continue;
+        const delta = Math.abs(tokLine - baseLine);
+        const lineBonus = baseIsPureDelimiter ? 0 : delta === 0 ? 25 : delta === 1 ? 10 : 0;
+        const rowScore = rowScoreByLine.get(tokLine) ?? 0;
 
-        if (!leftMatch && !rightMatch) continue;
-        const contextScore = leftMatch && rightMatch ? 110 : 70;
-        const score = contextScore + lineBonus + rowScore;
+        if (tok.kind === 'macro') {
+          if (!looksShortOrNumeric) continue;
+          const srcLeft = getSourceNeighborNorms(
+            windowTokens,
+            idx,
+            -1,
+            2,
+            3,
+            allowedLines,
+            baseLine,
+          );
+          const srcRight = getSourceNeighborNorms(
+            windowTokens,
+            idx,
+            1,
+            2,
+            3,
+            allowedLines,
+            baseLine,
+          );
+          const leftMatch =
+            srcLeft.length > 0 &&
+            (leftPdfNorms[0] === srcLeft[0] ||
+              (leftPdfNorms.length > 1 && leftPdfNorms[1] === srcLeft[0]));
+          const rightMatch =
+            srcRight.length > 0 &&
+            (rightPdfNorms[0] === srcRight[0] ||
+              (rightPdfNorms.length > 1 && rightPdfNorms[1] === srcRight[0]));
+
+          if (!leftMatch && !rightMatch) continue;
+          const contextScore = leftMatch && rightMatch ? 110 : 70;
+          const score = contextScore + lineBonus + rowScore;
+          if (score > bestScore) {
+            bestScore = score;
+            bestBaseScore = 0;
+            bestTok = tok;
+            bestContextScore = contextScore;
+            bestTokLine = tokLine;
+          }
+          continue;
+        }
+
+        const activeClickedPdf = candHyphenProse
+          ? {
+              norm: candWord.norm,
+              rawSym: candMath.rawSym,
+              isSubAtom: candMath.isSubAtom,
+              fontName: candMath.fontName,
+              splitJoinedNorm: candHyphenProse.splitJoinedNorm,
+            }
+          : candMath;
+        const base = scoreBaseTokenPair(tok, activeClickedPdf, hasMathInWindow);
+        if (base === 0) continue;
+
+        const srcLeft = getSourceNeighborNorms(
+          windowTokens,
+          idx,
+          -1,
+          5,
+          6,
+          allowedLines,
+          baseLine,
+        );
+        const srcRight = getSourceNeighborNorms(
+          windowTokens,
+          idx,
+          1,
+          5,
+          6,
+          allowedLines,
+          baseLine,
+        );
+        const contextScore =
+          scoreContextAlignment(leftPdfNorms, srcLeft, [35, 20, 10], hasMathInWindow) +
+          scoreContextAlignment(rightPdfNorms, srcRight, [35, 20, 10], hasMathInWindow);
+
+        const score = base + contextScore + lineBonus + rowScore;
         if (score > bestScore) {
           bestScore = score;
-          bestBaseScore = 0;
+          bestBaseScore = base;
           bestTok = tok;
           bestContextScore = contextScore;
           bestTokLine = tokLine;
         }
-        continue;
       }
 
-      const activeClickedPdf = candHyphenProse
-        ? {
-            norm: candWord.norm,
-            rawSym: candMath.rawSym,
-            isSubAtom: candMath.isSubAtom,
-            fontName: candMath.fontName,
-            splitJoinedNorm: candHyphenProse.splitJoinedNorm,
-          }
-        : candMath;
-      const base = scoreBaseTokenPair(tok, activeClickedPdf, hasMathInWindow);
-      if (base === 0) continue;
-
-      const srcLeft = getSourceNeighborNorms(windowTokens, idx, -1, 5, 6);
-      const srcRight = getSourceNeighborNorms(windowTokens, idx, 1, 5, 6);
-      const contextScore =
-        scoreContextAlignment(leftPdfNorms, srcLeft, [35, 20, 10], hasMathInWindow) +
-        scoreContextAlignment(rightPdfNorms, srcRight, [35, 20, 10], hasMathInWindow);
-
-      const score = base + contextScore + lineBonus + rowScore;
-      if (score > bestScore) {
-        bestScore = score;
-        bestBaseScore = base;
-        bestTok = tok;
-        bestContextScore = contextScore;
-        bestTokLine = tokLine;
-      }
-    }
-
-    let bestPair: InverseCandidateEval['bestPair'] = null;
-    if (leftPdfNorms.length > 0 && rightPdfNorms.length > 0) {
-      for (let iL = 0; iL < windowTokens.length; iL++) {
-        const tokL = windowTokens[iL];
-        if (tokL.kind === 'macro' || !tokL.norm) continue;
-        const leftIdx = findNormIndex(leftPdfNorms, tokL, hasMathInWindow);
-        if (leftIdx === -1) continue;
-
-        const maxR = Math.min(windowTokens.length - 1, iL + 6);
-        for (let iR = iL + 1; iR <= maxR; iR++) {
-          const tokR = windowTokens[iR];
-          if (tokR.kind === 'macro' || !tokR.norm) continue;
-          const rightIdx = findNormIndex(rightPdfNorms, tokR, hasMathInWindow);
-          if (rightIdx === -1) continue;
-
-          const gap = iR - iL;
+      let bestPair: InverseCandidateEval['bestPair'] = null;
+      if (leftPdfNorms.length > 0 && rightPdfNorms.length > 0) {
+        for (let iL = 0; iL < windowTokens.length; iL++) {
+          const tokL = windowTokens[iL];
           const tokLLine = tokL.line ?? baseLine;
-          const lineDist = Math.abs(tokLLine - baseLine);
-          const linePenalty = baseIsPureDelimiter ? 0 : lineDist * 5;
-          const rowScore = rowScoreByLine.get(tokLLine) ?? 0;
-          const pairScore =
-            100 - leftIdx * 20 - rightIdx * 20 - gap * 4 - linePenalty + rowScore;
-          if (!bestPair || pairScore > bestPair.score) {
-            bestPair = { iL, iR, leftIdx, rightIdx, score: pairScore };
+          if (allowedLines && !allowedLines.has(tokLLine)) continue;
+          if (tokL.kind === 'macro' || !tokL.norm) continue;
+          const leftIdx = findNormIndex(leftPdfNorms, tokL, hasMathInWindow);
+          if (leftIdx === -1) continue;
+
+          const maxR = Math.min(windowTokens.length - 1, iL + 6);
+          for (let iR = iL + 1; iR <= maxR; iR++) {
+            const tokR = windowTokens[iR];
+            const tokRLine = tokR.line ?? baseLine;
+            if (allowedLines && !allowedLines.has(tokRLine)) continue;
+            if (tokR.kind === 'macro' || !tokR.norm) continue;
+            const rightIdx = findNormIndex(rightPdfNorms, tokR, hasMathInWindow);
+            if (rightIdx === -1) continue;
+
+            const gap = iR - iL;
+            const lineDist = Math.abs(tokLLine - baseLine);
+            const linePenalty = baseIsPureDelimiter ? 0 : lineDist * 5;
+            const rowScore = rowScoreByLine.get(tokLLine) ?? 0;
+            const pairScore =
+              100 - leftIdx * 20 - rightIdx * 20 - gap * 4 - linePenalty + rowScore;
+            if (!bestPair || pairScore > bestPair.score) {
+              bestPair = { iL, iR, leftIdx, rightIdx, score: pairScore };
+            }
           }
         }
+      }
+
+      return { bestTok, bestScore, bestBaseScore, bestContextScore, bestTokLine, bestPair };
+    };
+
+    let searchRes = runCandidateSearch(allowedCandidateLines);
+    let matchedOutsideConstraint = false;
+    if (
+      allowedCandidateLines &&
+      !(searchRes.bestTok !== null && searchRes.bestScore >= 65) &&
+      searchRes.bestPair === null
+    ) {
+      searchRes = runCandidateSearch(null);
+      if (searchRes.bestTok !== null && !allowedCandidateLines.has(searchRes.bestTokLine)) {
+        matchedOutsideConstraint = true;
       }
     }
 
@@ -5365,13 +5511,10 @@ export function refineInverseSyncTarget(
       word: candWord,
       charIdx: closestCharIdxFor(candWord),
       rowScoreByLine,
+      constrainedLines,
       ambiguousDisplayRow,
-      bestTok,
-      bestScore,
-      bestBaseScore,
-      bestContextScore,
-      bestTokLine,
-      bestPair,
+      matchedOutsideConstraint,
+      ...searchRes,
     };
   };
 
@@ -5426,30 +5569,34 @@ export function refineInverseSyncTarget(
     const wholeOk = wholeEval.bestTok !== null && wholeEval.bestScore >= 65;
     const atomOk = atomEval.bestTok !== null && atomEval.bestScore >= 65;
     if (wholeOk && atomOk) {
-      const wholeIsOffLineZeroContext =
-        !baseIsPureDelimiter &&
-        wholeEval.bestTokLine !== baseLine &&
-        wholeEval.bestContextScore === 0;
-      const atomHasAnchor =
-        atomEval.bestTokLine === baseLine || atomEval.bestContextScore > 0;
-      if (wholeIsOffLineZeroContext && atomHasAnchor) {
-        chosenEval = atomEval;
-      } else if (wholeEval.bestTok!.norm === wholeEval.word.norm) {
-        const sumInternalWeights = (count: number): number => {
-          const weights = [35, 20, 10];
-          let sum = 0;
-          for (let wi = 0; wi < count && wi < weights.length; wi++) sum += weights[wi];
-          return sum;
-        };
-        const subIdx = Math.max(0, clickedMathTok.subAtoms.indexOf(clickedSubAtom));
-        const internalAtomBonus =
-          sumInternalWeights(subIdx) +
-          sumInternalWeights(Math.max(0, clickedMathTok.subAtoms.length - 1 - subIdx));
-        if (atomEval.bestScore - internalAtomBonus > wholeEval.bestScore + 10) {
+      if (wholeEval.matchedOutsideConstraint !== atomEval.matchedOutsideConstraint) {
+        chosenEval = atomEval.matchedOutsideConstraint ? wholeEval : atomEval;
+      } else {
+        const wholeIsOffLineZeroContext =
+          !baseIsPureDelimiter &&
+          wholeEval.bestTokLine !== baseLine &&
+          wholeEval.bestContextScore === 0;
+        const atomHasAnchor =
+          atomEval.bestTokLine === baseLine || atomEval.bestContextScore > 0;
+        if (wholeIsOffLineZeroContext && atomHasAnchor) {
+          chosenEval = atomEval;
+        } else if (wholeEval.bestTok!.norm === wholeEval.word.norm) {
+          const sumInternalWeights = (count: number): number => {
+            const weights = [35, 20, 10];
+            let sum = 0;
+            for (let wi = 0; wi < count && wi < weights.length; wi++) sum += weights[wi];
+            return sum;
+          };
+          const subIdx = Math.max(0, clickedMathTok.subAtoms.indexOf(clickedSubAtom));
+          const internalAtomBonus =
+            sumInternalWeights(subIdx) +
+            sumInternalWeights(Math.max(0, clickedMathTok.subAtoms.length - 1 - subIdx));
+          if (atomEval.bestScore - internalAtomBonus > wholeEval.bestScore + 10) {
+            chosenEval = atomEval;
+          }
+        } else if (atomEval.bestScore > wholeEval.bestScore) {
           chosenEval = atomEval;
         }
-      } else if (atomEval.bestScore > wholeEval.bestScore) {
-        chosenEval = atomEval;
       }
     } else if (atomOk) {
       chosenEval = atomEval;
@@ -5467,7 +5614,9 @@ export function refineInverseSyncTarget(
 
   if (windowTokens.length === 0) {
     return collapsedFallbackFor(
-      baseIsPureDelimiter ? pickBestBodyLine(chosenEval.rowScoreByLine) : baseLine,
+      baseIsPureDelimiter
+        ? pickBestBodyLine(chosenEval.rowScoreByLine, chosenEval.constrainedLines)
+        : baseLine,
       chosenGeom,
     );
   }
@@ -5574,7 +5723,8 @@ export function refineInverseSyncTarget(
     const isExactLexical =
       bestTok.kind !== 'macro' &&
       chosenEval.bestBaseScore >= 70 &&
-      !chosenEval.ambiguousDisplayRow;
+      !chosenEval.ambiguousDisplayRow &&
+      !chosenEval.matchedOutsideConstraint;
     return {
       line: bestTok.line ?? baseLine,
       fromCol: bestTok.startCol,
@@ -5592,7 +5742,9 @@ export function refineInverseSyncTarget(
   }
 
   return collapsedFallbackFor(
-    baseIsPureDelimiter ? pickBestBodyLine(chosenEval.rowScoreByLine) : baseLine,
+    baseIsPureDelimiter
+      ? pickBestBodyLine(chosenEval.rowScoreByLine, chosenEval.constrainedLines)
+      : baseLine,
     chosenGeom,
   );
 }
