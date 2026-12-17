@@ -7994,3 +7994,228 @@ test('synctex-text: Round-8 review fixes (#1, #2, #3)', () => {
   assert.equal(invCommentNull.line, 4);
   assert.equal(invCommentNull.matchQuality, 'fallback');
 });
+
+test('synctex-text: Round-9 review fixes (#1, #2, #3)', () => {
+  // #1a: Glyphless tagged row 1 does NOT borrow evidence from adjacent row 16pt below
+  const glyphlessTagSrc = [
+    '\\begin{align}',
+    '  \\firstGlyphless \\\\',
+    '  c &= d',
+    '\\end{align}',
+  ].join('\n');
+  const glyphlessTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = d', left: 240, top: 116, width: 28, height: 10, baselineY: 124, hasEOL: false },
+      { str: '(2)', left: 520, top: 116, width: 16, height: 10, baselineY: 124, hasEOL: true },
+    ],
+  };
+  const invGlyphlessHitLine2 = refineInverseSyncTarget(glyphlessTagPage, 526, 105, glyphlessTagSrc, 2);
+  assert.equal(invGlyphlessHitLine2.line, 2);
+  assert.equal(invGlyphlessHitLine2.matchQuality, 'context');
+
+  const invGlyphlessHitLine1 = refineInverseSyncTarget(glyphlessTagPage, 526, 105, glyphlessTagSrc, 1, {
+    pageDisplayLines: [1, 2, 3],
+  });
+  assert.equal(invGlyphlessHitLine1.matchQuality, 'context');
+
+  // #1b Positive control: tall fraction row (top=86..126, skewed baselineY=96) geometrically links centered tag (1) (top=101..111, baselineY=108)
+  const tallFracSrc = [
+    '\\begin{align}',
+    '  a &= \\frac{u}{v} \\\\',
+    '  b &= c',
+    '\\end{align}',
+  ].join('\n');
+  const tallFracPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'u', left: 256, top: 86, width: 7, height: 10, baselineY: 94, hasEOL: false },
+      { str: 'a =', left: 230, top: 101, width: 20, height: 10, baselineY: 109, hasEOL: false },
+      { str: 'v', left: 256, top: 116, width: 7, height: 10, baselineY: 124, hasEOL: false },
+      { str: '(1)', left: 520, top: 101, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'b = c', left: 230, top: 150, width: 28, height: 10, baselineY: 158, hasEOL: false },
+      { str: '(2)', left: 520, top: 150, width: 16, height: 10, baselineY: 158, hasEOL: true },
+    ],
+  };
+  const invTallFracTag = refineInverseSyncTarget(tallFracPage, 526, 106, tallFracSrc, 1);
+  assert.equal(invTallFracTag.line, 2);
+  assert.equal(invTallFracTag.matchQuality, 'exact');
+
+  // #2a: Single matching visible token against multi-token PDF row (x = y) cannot report 'exact'
+  const sparseMacroSrc = [
+    '\\begin{align}',
+    '  \\firstMacro \\\\',
+    '  x \\secondMacro',
+    '\\end{align}',
+  ].join('\n');
+  const sparseMacroPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = y', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'z = w', left: 240, top: 124, width: 28, height: 10, baselineY: 132, hasEOL: false },
+      { str: '(2)', left: 520, top: 124, width: 16, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const invSparseSingleTok = refineInverseSyncTarget(sparseMacroPage, 526, 105, sparseMacroSrc, 1);
+  assert.equal(invSparseSingleTok.matchQuality, 'context');
+
+  // #2b: Unicode-operator-only overlap (× and +) cannot report 'exact'
+  const unicodeOpOnlySrc = [
+    '\\begin{align}',
+    '  \\mA \\times \\mB + \\mC \\\\',
+    '  \\mD &= \\mE',
+    '\\end{align}',
+  ].join('\n');
+  const unicodeOpOnlyPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a × b + c', left: 240, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invUnicodeOpOnly = refineInverseSyncTarget(unicodeOpOnlyPage, 526, 105, unicodeOpOnlySrc, 1);
+  assert.equal(invUnicodeOpOnly.matchQuality, 'context');
+
+  // #2c: Sparse 2-token overlap on a long PDF row fails f1Score >= 0.45 gate
+  const sparseLongRowSrc = [
+    '\\begin{align}',
+    '  x &= \\longOpaqueMacro \\\\',
+    '  q &= r',
+    '\\end{align}',
+  ].join('\n');
+  const sparseLongRowPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a + b + c + x = d + e + f', left: 200, top: 100, width: 130, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSparseLongRow = refineInverseSyncTarget(sparseLongRowPage, 526, 105, sparseLongRowSrc, 1);
+  assert.equal(invSparseLongRow.matchQuality, 'context');
+
+  // #2d Positive controls: true single-token equation and full Unicode-operator equation stay 'exact'
+  const singleTokSrc = ['\\begin{equation}', '  \\alpha', '\\end{equation}'].join('\n');
+  const singleTokPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'α', left: 280, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSingleTokExact = refineInverseSyncTarget(singleTokPage, 526, 105, singleTokSrc, 1);
+  assert.equal(invSingleTokExact.line, 2);
+  assert.equal(invSingleTokExact.matchQuality, 'exact');
+
+  const fullUnicodeOpSrc = ['\\begin{align}', '  x \\times y &= z', '\\end{align}'].join('\n');
+  const fullUnicodeOpPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x × y = z', left: 240, top: 100, width: 52, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invFullUnicodeOpExact = refineInverseSyncTarget(fullUnicodeOpPage, 526, 105, fullUnicodeOpSrc, 1);
+  assert.equal(invFullUnicodeOpExact.line, 2);
+  assert.equal(invFullUnicodeOpExact.matchQuality, 'exact');
+
+  // #3: Standalone metadata lines (\label, \notag, \tag, \DIFaddbegin, \displaybreak[2]) are excluded from hints & fallbacks
+  assert.equal(isPureMathDelimiterLine('\\label{eq:second}'), false);
+  for (const metaLine of [
+    '  \\label{eq:second}',
+    '  \\notag',
+    '  \\tag{2}',
+    '  \\DIFaddbegin',
+    '  \\displaybreak[2]',
+  ]) {
+    const metaSplitSrc = [
+      '\\begin{align}',
+      '  x &= a \\\\',
+      metaLine,
+      '  y &= b \\\\',
+      '  z &= c',
+      '\\end{align}',
+    ].join('\n');
+    const metaPage = {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Header', left: 100, top: 42, width: 40, height: 10, baselineY: 50, hasEOL: true },
+        { str: '(2)', left: 520, top: 192, width: 16, height: 10, baselineY: 200, hasEOL: true },
+      ],
+    };
+    const invNull = refineInverseSyncTarget(null, 100, 100, metaSplitSrc, 1, {
+      pageDisplayLines: [1, 3, 4, 5],
+    });
+    assert.equal(invNull.line, 4);
+    assert.equal(invNull.matchQuality, 'fallback');
+
+    const invEmpty = refineInverseSyncTarget(
+      { pageNum: 2, viewportWidth: 600, viewportHeight: 800, spans: [] },
+      100,
+      100,
+      metaSplitSrc,
+      1,
+      { pageDisplayLines: [1, 3, 4, 5] },
+    );
+    assert.equal(invEmpty.line, 4);
+    assert.equal(invEmpty.matchQuality, 'fallback');
+
+    const invWs = refineInverseSyncTarget(metaPage, 300, 320, metaSplitSrc, 1, {
+      pageDisplayLines: [1, 3, 4, 5],
+    });
+    assert.equal(invWs.line, 4);
+    assert.equal(invWs.matchQuality, 'fallback');
+
+    const invTag = refineInverseSyncTarget(metaPage, 526, 197, metaSplitSrc, 1, {
+      pageDisplayLines: [1, 3, 4, 5],
+    });
+    assert.equal(invTag.line, 4);
+    assert.equal(invTag.matchQuality, 'context');
+  }
+
+  // Coarse SyncTeX hit directly on standalone \label{eq:second} line falls back to body line 4
+  const labelHitSrc = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  \\label{eq:second}',
+    '  y &= b \\\\',
+    '  z &= c',
+    '\\end{align}',
+  ].join('\n');
+  const invCoarseOnLabel = refineInverseSyncTarget(null, 100, 100, labelHitSrc, 3, {
+    pageDisplayLines: [1, 3, 4, 5],
+  });
+  assert.equal(invCoarseOnLabel.line, 4);
+  assert.equal(invCoarseOnLabel.matchQuality, 'fallback');
+
+  // Unknown macro-only body line (\myFormulaMacro) is NOT treated as metadata-only
+  const macroBodySrc = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  \\myFormulaMacro \\\\',
+    '  y &= b',
+    '\\end{align}',
+  ].join('\n');
+  const invMacroBody = refineInverseSyncTarget(null, 100, 100, macroBodySrc, 1, {
+    pageDisplayLines: [1, 3, 4],
+  });
+  assert.equal(invMacroBody.line, 3);
+  assert.equal(invMacroBody.matchQuality, 'fallback');
+});
