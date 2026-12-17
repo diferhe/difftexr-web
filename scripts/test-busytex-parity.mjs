@@ -1328,6 +1328,130 @@ test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache
     assert.equal(accLetter.logs.at(-1).stdout.includes('ATHELPER=OK'), true);
   });
 
+  await t.test('24. Round 7: Non-letter delimiters (@, _, digit) in preamble and loaded project files match reference', async () => {
+    // (a) Direct preamble @ delimiter on \catcode@ with \cc64=0 @pdftrailerid{}
+    const delimEscapePreDoc = [
+      '\\documentclass{article}',
+      '\\def\\capture#1@#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode@64=11\\relax',
+      '\\cc64=0',
+      '@pdftrailerid{}',
+      '@cc64=12',
+      '\\begin{document}',
+      'Delimiter escape direct preamble.',
+      '\\end{document}',
+    ].join('\n');
+    const refDelimPre = await h.compile([{ path: 'diff.tex', contents: delimEscapePreDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accDelimPre = await h.compile([{ path: 'diff.tex', contents: delimEscapePreDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refDelimPre.exit_code, 0);
+    assert.equal(accDelimPre.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accDelimPre), false);
+    assert.ok(refDelimPre.pdf && refDelimPre.pdf.byteLength > 500);
+    assert.ok(accDelimPre.pdf && accDelimPre.pdf.byteLength > 500);
+    assert.equal(Buffer.from(refDelimPre.pdf).toString('latin1').includes('/ID ['), false);
+    assert.equal(Buffer.from(accDelimPre.pdf).toString('latin1').includes('/ID ['), false);
+
+    // (b) Same bypass via loaded project file defs.tex (\input{defs.tex})
+    const delimMainTex = [
+      '\\documentclass{article}',
+      '\\input{defs.tex}',
+      '\\begin{document}',
+      'Delimiter escape via defs.tex.',
+      '\\end{document}',
+    ].join('\n');
+    const delimDefsTex = [
+      '\\def\\capture#1@#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode@64=11\\relax',
+      '\\cc64=0',
+      '@pdftrailerid{}',
+      '@cc64=12',
+    ].join('\n');
+    const refDelimDep = await h.compile(
+      [
+        { path: 'diff.tex', contents: delimMainTex },
+        { path: 'defs.tex', contents: delimDefsTex },
+      ],
+      'diff.tex',
+      { accelerate: false, rerun: false },
+    );
+    const accDelimDep = await h.compile(
+      [
+        { path: 'diff.tex', contents: delimMainTex },
+        { path: 'defs.tex', contents: delimDefsTex },
+      ],
+      'diff.tex',
+      { accelerate: true, allowBuildFmt: true, rerun: false },
+    );
+    assert.equal(refDelimDep.exit_code, 0);
+    assert.equal(accDelimDep.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accDelimDep), false);
+    assert.ok(refDelimDep.pdf && refDelimDep.pdf.byteLength > 500);
+    assert.ok(accDelimDep.pdf && accDelimDep.pdf.byteLength > 500);
+    assert.equal(Buffer.from(refDelimDep.pdf).toString('latin1').includes('/ID ['), false);
+    assert.equal(Buffer.from(accDelimDep.pdf).toString('latin1').includes('/ID ['), false);
+
+    // (c) @ delimiter turning @ into superscript + expl3 aux probe -> ATDELIM=WARM
+    const delimSuperDoc = [
+      '\\documentclass{article}',
+      '\\def\\capture#1@#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode@64=11\\relax',
+      '\\cc64=7',
+      '\\Expl@@53yntaxOn',
+      '\\f@@69le_if_exist:nTF { \\jobname.aux } { \\gdef\\auxstatus{WARM} } { \\gdef\\auxstatus{COLD} }',
+      '\\ExplSyntaxOff',
+      '\\cc64=12',
+      '\\begin{document}',
+      '\\typeout{ATDELIM=\\auxstatus}',
+      'Delimiter super status: \\auxstatus.',
+      '\\end{document}',
+    ].join('\n');
+    const refDelimSuper = await h.compile([{ path: 'diff.tex', contents: delimSuperDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: true,
+    });
+    const accDelimSuper = await h.compile([{ path: 'diff.tex', contents: delimSuperDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(refDelimSuper.exit_code, 0);
+    assert.equal(accDelimSuper.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accDelimSuper), false);
+    assert.ok(refDelimSuper.pdf && refDelimSuper.pdf.byteLength > 500);
+    assert.ok(accDelimSuper.pdf && accDelimSuper.pdf.byteLength > 500);
+    assert.equal(refDelimSuper.logs.at(-1).stdout.includes('ATDELIM=WARM'), true);
+    assert.equal(accDelimSuper.logs.at(-1).stdout.includes('ATDELIM=WARM'), true);
+
+    // (d) Underscore delimiter on \pdftrailerid_\p{}
+    const underscoreDoc = [
+      '\\documentclass{article}',
+      '\\def\\c#1_{\\let\\p=#1}\\c\\pdftrailerid_\\p{}',
+      '\\begin{document}',
+      'Underscore delimiter trailerid omitted.',
+      '\\end{document}',
+    ].join('\n');
+    const refUnderscore = await h.compile([{ path: 'diff.tex', contents: underscoreDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accUnderscore = await h.compile([{ path: 'diff.tex', contents: underscoreDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refUnderscore.exit_code, 0);
+    assert.equal(accUnderscore.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accUnderscore), false);
+    assert.ok(refUnderscore.pdf && refUnderscore.pdf.byteLength > 500);
+    assert.ok(accUnderscore.pdf && accUnderscore.pdf.byteLength > 500);
+    assert.equal(Buffer.from(refUnderscore.pdf).toString('latin1').includes('/ID ['), false);
+    assert.equal(Buffer.from(accUnderscore.pdf).toString('latin1').includes('/ID ['), false);
+  });
+
   const stats = await h.getFmtStats();
   assert.ok(stats && stats.builds >= 1);
 });

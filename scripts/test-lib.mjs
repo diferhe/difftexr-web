@@ -3810,6 +3810,11 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\divide\\catcode64 12',
     '\\documentclass{article}\n\\let\\cc=\\catcode64=11',
     '\\documentclass{article}\n\\def\\capture#1#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode64=11\\relax',
+    '\\documentclass{article}\n\\def\\capture#1@#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode@64=11\\relax',
+    '\\documentclass{article}\n\\def\\c#1_{\\let\\p=#1}\\c\\pdftrailerid_\\p{}',
+    '\\documentclass{article}\n\\def\\c#10{\\let\\p=#1}\\c\\pdfinfo0\\p{/Subject(KeepMe)}',
+    '\\documentclass{article}\n\\def\\c#1@{\\let\\p=#1}\\c\\ExpandArgs@',
+    '\\documentclass{article}\n\\special@{papersize=8.5in,11in}',
     '\\documentclass{article}\n\\def\\DIF@linkcolor@flag#1{\\@ifundefined{#1}{}{\\csname #1\\endcsname\\@tempswatrue\\fi}}\n\\iftrue\\DIF@linkcolor@flag{ExplSyntaxOn}',
     '\\documentclass{article}\n\\ExplSyntaxOn',
     '\\documentclass{article}\n\\newsavebox\\mybox\\sbox\\mybox{\\includegraphics{fig.png}}',
@@ -3822,10 +3827,18 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     assert.equal(hasUnsafePreambleConstruct(unsafe), true, `Expected unsafe preamble to be rejected: ${unsafe.slice(0, 80)}`);
   }
 
-  // Loaded dependency checks allow normal .sty \endinput and braced \sbox, but reject unsafe PDF/file/expl3/computed constructs
+  // Loaded dependency checks allow normal .sty \endinput and braced \sbox (plus internal \special@ inside .sty), while rejecting unsafe PDF/file/expl3/computed/delimited constructs
   assert.equal(
-    isUnsafeLoadedDependencyContent('\\ProvidesPackage{ok}\n\\DeclareRobustCommand\\foo[1]{\\sbox0{#1}}\n\\endinput\n'),
+    isUnsafeLoadedDependencyContent('\\ProvidesPackage{ok}\n\\DeclareRobustCommand\\foo[1]{\\sbox0{#1}}\n\\endinput\n', 'ok.sty'),
     false,
+  );
+  assert.equal(
+    isUnsafeLoadedDependencyContent('\\ProvidesPackage{ok2}\n\\def\\special@helper{1}\n\\endinput\n', 'ok2.sty'),
+    false,
+  );
+  assert.equal(
+    isUnsafeLoadedDependencyContent('\\special@{papersize=8.5in,11in}\n', 'defs.tex'),
+    true,
   );
   for (const unsafeDep of [
     '\\ProvidesPackage{bad}\n\\pdfinfo{/Title (X)}\n\\endinput\n',
@@ -3848,6 +3861,10 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\ProvidesPackage{bad17}\n\\catcode64=0\n',
     '\\ProvidesPackage{bad18}\n\\catcode64=7\n',
     '\\ProvidesPackage{bad19}\n\\MakeOther\\#\n',
+    '\\def\\capture#1@#2=#3\\relax{\\let\\cc=#1}\\capture\\catcode@64=11\\relax\n',
+    '\\def\\c#1_{\\let\\p=#1}\\c\\pdftrailerid_\\p{}\n',
+    '\\def\\c#10{\\let\\p=#1}\\c\\pdfinfo0\\p{/Subject(KeepMe)}\n',
+    '\\def\\c#1@{\\let\\p=#1}\\c\\ExpandArgs@\n',
   ]) {
     assert.equal(
       isUnsafeLoadedDependencyContent(unsafeDep),

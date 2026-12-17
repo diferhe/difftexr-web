@@ -93,19 +93,18 @@
   ]);
   const UNSAFE_SHARED_PATTERNS = [
     /\^\^/,
-    /\\catcode(?![A-Za-z@])/,
+    /\\catcode(?![A-Za-z])/,
     /\\begin\s*\{filecontents\*?\}/,
-    /\\(?:openout|closeout|write18|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)\b/,
-    /\\immediate\s*\\write\b/,
-    /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|readline|@input@?)(?![A-Za-z@])/,
+    /\\(?:immediate|write|openout|closeout|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)(?![A-Za-z])/,
+    /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|readline|@input@?)(?![A-Za-z])/,
     /\\(?:file|ior|iow|sys|pdf)_[A-Za-z0-9_]+:[A-Za-z]*/,
-    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdftrailerid|pdfoutput|pdfpageattr|pdfpagesattr|pdfpageresources|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfendlink|pdfoutline|pdfthread|pdfstartthread|pdfendthread|pdfmapfile|pdfmapline|pdfglyphtounicode|pdfgentounicode|pdffontattr|pdfincludechars|pdfnoligatures|pdfcopyfont|pdfpkmode|pdfcolorstackinit|pdfcolorstack|pdfsetmatrix|pdfsave|pdfrestore|pdfextension|pdfvariable|pdfprimitive|pdffilesize|pdffilemoddate|pdffiledump|pdfmdfivesum|pdfsetrandomseed|pdfrandomseed|pdfuniformdeviate|pdfnormaldeviate|pdfcreationdate|pdfelapsedtime|pdfresettimer)\b/,
-    /\\(?:MakeOther|MakePercentIgnore|MakePercentComment|MakeActive|MakeShortVerb|DefineShortVerb|DeclareActiveCharacter|@sanitize|obeylines|obeyspaces)(?![A-Za-z@])/,
+    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdftrailerid|pdfoutput|pdfpageattr|pdfpagesattr|pdfpageresources|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfendlink|pdfoutline|pdfthread|pdfstartthread|pdfendthread|pdfmapfile|pdfmapline|pdfglyphtounicode|pdfgentounicode|pdffontattr|pdfincludechars|pdfnoligatures|pdfcopyfont|pdfpkmode|pdfcolorstackinit|pdfcolorstack|pdfsetmatrix|pdfsave|pdfrestore|pdfextension|pdfvariable|pdfprimitive|pdffilesize|pdffilemoddate|pdffiledump|pdfmdfivesum|pdfsetrandomseed|pdfrandomseed|pdfuniformdeviate|pdfnormaldeviate|pdfcreationdate|pdfelapsedtime|pdfresettimer)(?![A-Za-z])/,
+    /\\(?:MakeOther|MakePercentIgnore|MakePercentComment|MakeActive|MakeShortVerb|DefineShortVerb|DeclareActiveCharacter|@sanitize|obeylines|obeyspaces)(?![A-Za-z])/,
   ];
   const UNSAFE_COMPUTED_PATTERNS = [
-    /\\(?:csname|UseName|ExpandArgs|csuse|csletcs|letcs|nameuse|@nameuse|scantokens|everyeof)(?![A-Za-z@])/,
-    /\\DIF@linkcolor@(?:flag|bool)(?![A-Za-z@])/,
-    /\\(?:ExplSyntaxOn|ProvidesExplPackage|ProvidesExplClass|ProvidesExplFile)(?![A-Za-z@])/,
+    /\\(?:csname|UseName|ExpandArgs|csuse|csletcs|letcs|nameuse|@nameuse|scantokens|everyeof)(?![A-Za-z])/,
+    /\\DIF@linkcolor@(?:flag|bool)(?![A-Za-z])/,
+    /\\(?:ExplSyntaxOn|ProvidesExplPackage|ProvidesExplClass|ProvidesExplFile)(?![A-Za-z])/,
     /\\(?:exp_args|exp_not|cs_[A-Za-z0-9_]+|use(?:_[A-Za-z0-9_]+)?|tl_rescan|char_set_catcode[A-Za-z0-9_]*|cctab_[A-Za-z0-9_]+):[A-Za-z]*/,
   ];
   const PDFSTATE_PROBE_CMD =
@@ -114,7 +113,7 @@
   const PDFSTATE_NONZERO_OBJ_RE =
     /[1-9]\d*\s+(?:indirect objects|PDF objects out of|named destinations out of)/;
   const UNSAFE_PREAMBLE_EXTRA_PATTERNS = [
-    /\\endinput\b/,
+    /\\endinput(?![A-Za-z])/,
     /\\end\s*\{document\}/,
   ];
   const INCOMPLETE_DUMP_RE = /\(\\end occurred (?:when|inside)/i;
@@ -815,9 +814,10 @@
     return -1;
   }
 
-  function hasForbiddenDepth0Construct(cleanText, checkBracesAndExplSyntax) {
+  function hasForbiddenDepth0Construct(cleanText, checkBracesAndExplSyntax, initialAtLetter = false) {
     let depth = 0;
     let explSyntaxDepth = 0;
+    let atLetter = Boolean(initialAtLetter);
     let i = 0;
     const len = cleanText.length;
 
@@ -836,7 +836,7 @@
       if (ch === 92 /* '\\' */) {
         if (i + 1 >= len) break;
         const next = cleanText.charCodeAt(i + 1);
-        if (!isAsciiLetter(next) && next !== 64 /* '@' */) {
+        if (!isAsciiLetter(next) && !(atLetter && next === 64 /* '@' */)) {
           i += 2;
           continue;
         }
@@ -844,10 +844,20 @@
         let cmdEnd = cmdStart;
         while (cmdEnd < len) {
           const c = cleanText.charCodeAt(cmdEnd);
-          if (!isAsciiLetter(c) && c !== 64 /* '@' */) break;
+          if (!isAsciiLetter(c) && !(atLetter && c === 64 /* '@' */)) break;
           cmdEnd += 1;
         }
         const cmd = cleanText.slice(cmdStart, cmdEnd);
+        if (cmd === 'makeatletter') {
+          atLetter = true;
+          i = cmdEnd;
+          continue;
+        }
+        if (cmd === 'makeatother') {
+          atLetter = false;
+          i = cmdEnd;
+          continue;
+        }
         if (cmd === 'verb') {
           i = skipVerbSpan(cleanText, cmdEnd);
           continue;
@@ -931,10 +941,10 @@
       if (re.test(cleanForComputed)) return true;
     }
 
-    return hasForbiddenDepth0Construct(clean, true);
+    return hasForbiddenDepth0Construct(clean, true, false);
   }
 
-  function isUnsafeLoadedDependencyContent(text) {
+  function isUnsafeLoadedDependencyContent(text, relPath = '') {
     if (typeof text !== 'string') return false;
     const clean = stripTexLineComments(text);
     for (const re of UNSAFE_SHARED_PATTERNS) {
@@ -943,7 +953,8 @@
     for (const re of UNSAFE_COMPUTED_PATTERNS) {
       if (re.test(clean)) return true;
     }
-    return hasForbiddenDepth0Construct(clean, false);
+    const initialAtLetter = /\.(?:sty|cls|clo|def)$/i.test(String(relPath || ''));
+    return hasForbiddenDepth0Construct(clean, false, initialAtLetter);
   }
 
   function dirnameOf(normPath) {
@@ -1836,7 +1847,7 @@
           return recordBuildFailure();
         }
         const depText = contentToString(depFile.contents);
-        if (isUnsafeLoadedDependencyContent(depText)) {
+        if (isUnsafeLoadedDependencyContent(depText, relPath)) {
           return recordBuildFailure();
         }
         const depBytes = contentToBytes(depFile.contents);
