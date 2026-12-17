@@ -10852,3 +10852,372 @@ test('synctex-text: Round-19 review fixes (#1, #2, #3)', () => {
     assert.equal(letDeclared.has('rowgap'), true);
   }
 });
+
+test('synctex-text: Round-20 review fixes (#1, #2, #3)', () => {
+  // #1: Inner-margin tag column ownership + contested downgrade
+  const innerOwnerSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  c &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const innerAutoSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\\\',
+    '  c &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const wideHeading = {
+    str: 'Wide Section Heading Across Both Columns Here',
+    left: 60,
+    top: 60,
+    width: 480,
+    height: 12,
+    baselineY: 70,
+    hasEOL: true,
+  };
+
+  for (const withHeading of [false, true]) {
+    // Right-col leqno (A) just left of midpoint (270..286, center 278):
+    // (a) with left-col outer leqno (1) at x=40, and (b) with unnumbered left-col formula
+    const rightColTag278OppTagPage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        ...(withHeading ? [wideHeading] : []),
+        { str: '(1)', left: 40, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+        { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+        { str: '(A)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+        { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+        { str: 'c = 2 + 3', left: 340, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+      ],
+    };
+    const rightColTag278NoOppTagPage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        ...(withHeading ? [wideHeading] : []),
+        { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+        { str: '(A)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+        { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+        { str: 'c = 2 + 3', left: 340, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+      ],
+    };
+    for (const pg of [rightColTag278OppTagPage, rightColTag278NoOppTagPage]) {
+      const inv = refineInverseSyncTarget(pg, 278, 105, innerOwnerSrc, 1);
+      assert.equal(inv.line, 2, `278 right-col tag withHeading=${withHeading}`);
+      assert.equal('  x &= 1 \\tag{A} \\\\'.slice(inv.fromCol, inv.toCol), 'x');
+      assert.equal(inv.matchQuality, 'exact');
+    }
+
+    // Same with (A) just right of midpoint (298..314, center 306)
+    const rightColTag306Page = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        ...(withHeading ? [wideHeading] : []),
+        { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+        { str: '(A)', left: 298, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+        { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+        { str: 'c = 2 + 3', left: 340, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+      ],
+    };
+    const inv306 = refineInverseSyncTarget(rightColTag306Page, 306, 105, innerOwnerSrc, 1);
+    assert.equal(inv306.line, 2);
+    assert.equal('  x &= 1 \\tag{A} \\\\'.slice(inv306.fromCol, inv306.toCol), 'x');
+    assert.equal(inv306.matchQuality, 'exact');
+  }
+
+  // Mirror: left-col reqno (A) at 306 (with/without right-col outer reqno (1) at x=530)
+  for (const oppTag of [false, true]) {
+    const leftColReqno306Page = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        wideHeading,
+        { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+        { str: '(A)', left: 298, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+        { str: 'c = 2 + 3', left: 340, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+        ...(oppTag
+          ? [{ str: '(1)', left: 530, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true }]
+          : []),
+        { str: 'c = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+      ],
+    };
+    const invLeftMirror = refineInverseSyncTarget(leftColReqno306Page, 306, 105, innerOwnerSrc, 1);
+    assert.equal(invLeftMirror.line, 2);
+    assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invLeftMirror.fromCol, invLeftMirror.toCol), 'x');
+    assert.equal(invLeftMirror.matchQuality, 'exact');
+  }
+
+  // Auto-numbered (1) at 278 with right-column 2-row stack vs left-column 1-row c = 2 + 3
+  const autoRightStackPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      wideHeading,
+      { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = 2 + 3', left: 340, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invAutoStack = refineInverseSyncTarget(autoRightStackPage, 278, 105, innerAutoSrc, 1);
+  assert.equal(invAutoStack.line, 2);
+  assert.equal('  x &= 1 \\\\'.slice(invAutoStack.fromCol, invAutoStack.toCol), 'x');
+  assert.equal(invAutoStack.matchQuality, 'exact');
+
+  // Truly contested auto-numbered (1) at 278 (1 band on each side, no y=138 row) downgrades to context
+  const contestedAutoPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invContested = refineInverseSyncTarget(contestedAutoPage, 278, 105, innerAutoSrc, 1);
+  assert.notEqual(invContested.matchQuality, 'exact');
+
+  // Tight 16pt columnsep without heading (c=2+3 at 100..254, (A) at 270..286, x=1 at 340..370)
+  const tight16SepPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'c = 2 + 3', left: 100, top: 100, width: 154, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = 2 + 3', left: 340, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const tight16Toks = buildPdfMathTokens(tight16SepPage, true, {
+    allowEquationTags: true,
+    explicitTagLabels: new Set(['(a)']),
+  });
+  assert.equal(tight16Toks.some((t) => t.isEquationTag && t.text === '(A)'), true);
+  const invTight16 = refineInverseSyncTarget(tight16SepPage, 278, 105, innerOwnerSrc, 1);
+  assert.equal(invTight16.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invTight16.fromCol, invTight16.toCol), 'x');
+  assert.equal(invTight16.matchQuality, 'exact');
+
+  // #2: Repeated prose word farther down column does not suppress valid prose click
+  const doneSrc = '\\[\\opaqueMacro\\] Done.';
+  const doneWithLaterProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 240, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 72, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'Done.', left: 72, top: 192, width: 26, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invDoneValid = refineInverseSyncTarget(doneWithLaterProsePage, 85, 135, doneSrc, 1);
+  assert.equal(invDoneValid.line, 1);
+  assert.equal(doneSrc.slice(invDoneValid.fromCol, invDoneValid.toCol), 'Done');
+  assert.equal(invDoneValid.matchQuality, 'exact');
+
+  const doneOpaqueWithLaterPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Done', left: 240, top: 100, width: 24, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 72, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'Done.', left: 72, top: 192, width: 26, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invDoneOpaqueFormula = refineInverseSyncTarget(doneOpaqueWithLaterPage, 252, 105, doneSrc, 1);
+  assert.equal(invDoneOpaqueFormula.matchQuality, 'fallback');
+  assert.equal(invDoneOpaqueFormula.cursorCol, 0);
+
+  const invDoneOpaqueProse = refineInverseSyncTarget(doneOpaqueWithLaterPage, 85, 135, doneSrc, 1);
+  assert.equal(invDoneOpaqueProse.line, 1);
+  assert.equal(doneSrc.slice(invDoneOpaqueProse.fromCol, invDoneOpaqueProse.toCol), 'Done');
+  assert.equal(invDoneOpaqueProse.matchQuality, 'exact');
+
+  const fleqnDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Done', left: 72, top: 100, width: 24, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 72, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invFleqnDoneFormula = refineInverseSyncTarget(fleqnDonePage, 84, 105, doneSrc, 1);
+  assert.equal(invFleqnDoneFormula.matchQuality, 'fallback');
+  assert.equal(invFleqnDoneFormula.cursorCol, 0);
+
+  const invFleqnDoneProse = refineInverseSyncTarget(fleqnDonePage, 85, 135, doneSrc, 1);
+  assert.equal(invFleqnDoneProse.line, 1);
+  assert.equal(doneSrc.slice(invFleqnDoneProse.fromCol, invFleqnDoneProse.toCol), 'Done');
+  assert.equal(invFleqnDoneProse.matchQuality, 'exact');
+
+  // #3: Track truth values for \newif / \footrue / \foofalse / \let aliases
+  const mathTarget = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const equationsFile = {
+    path: 'sections/equations.tex',
+    text: '\\input{sections/math}',
+  };
+  const twoOnlyPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  // \newif\ifskip defaults to false, so \ifskip...\fi skips dead first visit to sections/math
+  const newifDefaultFalseDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifskip',
+          '\\ifskip',
+          '  \\input{sections/math}',
+          '\\fi',
+          '\\input{preamble}',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTarget,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(newifDefaultFalseDeclared.has('rowgap'), true);
+  assert.notEqual(
+    refineInverseSyncTarget(twoOnlyPage, 244, 105, mathTarget.text, 2, {
+      declaredLengthMacros: newifDefaultFalseDeclared,
+    }).matchQuality,
+    'exact',
+  );
+
+  // \let\ifskip\iffalse skips \ifskip branch and takes \else branch
+  const letFalseElseDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\let\\ifskip\\iffalse',
+          '\\ifskip',
+          '  \\newlength{\\dead}',
+          '  \\input{sections/equations}',
+          '\\else',
+          '  \\input{preamble}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      equationsFile,
+      mathTarget,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(letFalseElseDeclared.has('dead'), false);
+  assert.equal(letFalseElseDeclared.has('rowgap'), true);
+  assert.notEqual(
+    refineInverseSyncTarget(twoOnlyPage, 244, 105, mathTarget.text, 2, {
+      declaredLengthMacros: letFalseElseDeclared,
+    }).matchQuality,
+    'exact',
+  );
+
+  // \let\ifon\iftrue takes \ifon branch and skips \else branch
+  const letTrueDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\let\\ifon\\iftrue',
+          '\\ifon',
+          '  \\input{preamble}',
+          '\\else',
+          '  \\newlength{\\dead}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTarget,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(letTrueDeclared.has('dead'), false);
+  assert.equal(letTrueDeclared.has('rowgap'), true);
+
+  // \myflagtrue and \myflagfalse toggle truth state
+  const toggleFlagDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifmyflag',
+          '\\myflagtrue',
+          '\\ifmyflag',
+          '  \\input{preamble}',
+          '\\else',
+          '  \\newlength{\\dead}',
+          '\\fi',
+          '\\myflagfalse',
+          '\\ifmyflag',
+          '  \\newlength{\\deadtwo}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTarget,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(toggleFlagDeclared.has('dead'), false);
+  assert.equal(toggleFlagDeclared.has('deadtwo'), false);
+  assert.equal(toggleFlagDeclared.has('rowgap'), true);
+
+  // Setter inside unknown \ifnum upgrades flag to unknown so both branches remain reachable
+  const dynFlagDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifdyn',
+          '\\ifnum 1=1',
+          '  \\dyntrue',
+          '\\fi',
+          '\\ifdyn',
+          '  \\input{preamble}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTarget,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(dynFlagDeclared.has('rowgap'), true);
+});
