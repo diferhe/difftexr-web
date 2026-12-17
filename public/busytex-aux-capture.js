@@ -99,6 +99,7 @@
     /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|readline|@input@?)(?![A-Za-z@])/,
     /\\(?:file|ior|iow|sys|pdf)_[A-Za-z0-9_]+:[A-Za-z]*/,
     /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdftrailerid|pdfoutput|pdfpageattr|pdfpagesattr|pdfpageresources|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfendlink|pdfoutline|pdfthread|pdfstartthread|pdfendthread|pdfmapfile|pdfmapline|pdfglyphtounicode|pdfgentounicode|pdffontattr|pdfincludechars|pdfnoligatures|pdfcopyfont|pdfpkmode|pdfcolorstackinit|pdfcolorstack|pdfsetmatrix|pdfsave|pdfrestore|pdfextension|pdfvariable|pdfprimitive|pdffilesize|pdffilemoddate|pdffiledump|pdfmdfivesum|pdfsetrandomseed|pdfrandomseed|pdfuniformdeviate|pdfnormaldeviate|pdfcreationdate|pdfelapsedtime|pdfresettimer)\b/,
+    /\\(?:MakeOther|MakePercentIgnore|MakePercentComment|MakeActive|MakeShortVerb|DefineShortVerb|DeclareActiveCharacter|@sanitize|obeylines|obeyspaces)(?![A-Za-z@])/,
   ];
   const UNSAFE_COMPUTED_PATTERNS = [
     /\\(?:csname|UseName|ExpandArgs|csuse|csletcs|letcs|nameuse|@nameuse|scantokens|everyeof)(?![A-Za-z@])/,
@@ -113,9 +114,11 @@
   const UNSAFE_PREAMBLE_EXTRA_PATTERNS = [
     /\\endinput\b/,
     /\\end\s*\{document\}/,
-    /\\(?:MakeOther|MakePercentIgnore|MakePercentComment|obeylines|obeyspaces)\b/,
   ];
-  const CATCODE_AT_TARGET_RE = /^\s*(?:`\\?@|64(?![0-9])|"40(?![0-9A-Fa-f])|'100(?![0-7]))/;
+  const CATCODE_AT_ASSIGN_RE =
+    /^\s*(?:`\\?@|64(?![0-9])|"40(?![0-9A-Fa-f])|'100(?![0-7]))\s*=\s*(?:11|12)(?![0-9])/;
+  const CATCODE_UNSAFE_PREFIX_RE =
+    /(?:\\(?:advance|multiply|divide)\s*|\\(?:let|futurelet)\s*(?:\\[A-Za-z@]+|\\?[^\s])\s*=?\s*)$/;
   const INCOMPLETE_DUMP_RE = /\(\\end occurred (?:when|inside)/i;
   const LOG_FILE_EXT_RE =
     /\.(?:tex|ltx|bib|bbl|sty|cls|clo|def|cfg|fd|aux|bbl|out|toc|lof|lot|nav|snm|idx|ind|png|jpe?g|pdf)$/i;
@@ -818,8 +821,12 @@
     const catcodeRe = /\\catcode(?![A-Za-z@])/g;
     let m;
     while ((m = catcodeRe.exec(cleanText)) !== null) {
+      const prefix = cleanText.slice(0, m.index);
+      if (CATCODE_UNSAFE_PREFIX_RE.test(prefix)) {
+        return true;
+      }
       const rest = cleanText.slice(m.index + m[0].length);
-      if (!CATCODE_AT_TARGET_RE.test(rest)) {
+      if (!CATCODE_AT_ASSIGN_RE.test(rest)) {
         return true;
       }
     }

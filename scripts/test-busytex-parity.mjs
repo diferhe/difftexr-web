@@ -1194,6 +1194,80 @@ test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache
     assert.equal(accIdMatch[0], refIdMatch[0]);
   });
 
+  await t.test('23. Round 5: @ catcode escape/superscript (\\catcode64=0, \\catcode64=7) bypasses .fmt while literal @=11/12 still uses --fmt', async () => {
+    const atEscapeDoc = [
+      '\\documentclass{article}',
+      '\\catcode64=0',
+      '@pdftrailerid{}',
+      '@catcode64=12',
+      '\\begin{document}',
+      'At escape trailerid omitted.',
+      '\\end{document}',
+    ].join('\n');
+    const refEscape = await h.compile([{ path: 'diff.tex', contents: atEscapeDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accEscape = await h.compile([{ path: 'diff.tex', contents: atEscapeDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refEscape.exit_code, 0);
+    assert.equal(accEscape.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accEscape), false);
+    assert.ok(refEscape.pdf && refEscape.pdf.byteLength > 500);
+    assert.ok(accEscape.pdf && accEscape.pdf.byteLength > 500);
+    assert.equal(Buffer.from(refEscape.pdf).toString('latin1').includes('/ID ['), false);
+    assert.equal(Buffer.from(accEscape.pdf).toString('latin1').includes('/ID ['), false);
+
+    const atSuperDoc = [
+      '\\documentclass{article}',
+      '\\catcode64=7',
+      '\\Expl@@53yntaxOn',
+      '\\f@@69le_if_exist:nTF { \\jobname.aux } { \\gdef\\auxstatus{WARM} } { \\gdef\\auxstatus{COLD} }',
+      '\\ExplSyntaxOff',
+      '\\catcode64=12',
+      '\\begin{document}',
+      '\\typeout{ATCAT=\\auxstatus}',
+      'At super status: \\auxstatus.',
+      '\\end{document}',
+    ].join('\n');
+    const refSuper = await h.compile([{ path: 'diff.tex', contents: atSuperDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: true,
+    });
+    const accSuper = await h.compile([{ path: 'diff.tex', contents: atSuperDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(refSuper.exit_code, 0);
+    assert.equal(accSuper.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accSuper), false);
+    assert.ok(refSuper.pdf && refSuper.pdf.byteLength > 500);
+    assert.ok(accSuper.pdf && accSuper.pdf.byteLength > 500);
+    assert.equal(refSuper.logs.at(-1).stdout.includes('ATCAT=WARM'), true);
+    assert.equal(accSuper.logs.at(-1).stdout.includes('ATCAT=WARM'), true);
+
+    const atLetterDoc = [
+      '\\documentclass{article}',
+      '\\catcode`\\@=11\\def\\my@helper{OK}\\catcode`\\@=12',
+      '\\begin{document}',
+      '\\catcode`\\@=11 \\typeout{ATHELPER=\\my@helper}Helper: \\my@helper.\\catcode`\\@=12',
+      '\\end{document}',
+    ].join('\n');
+    const accLetter = await h.compile([{ path: 'diff.tex', contents: atLetterDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(accLetter.exit_code, 0);
+    assert.ok(accLetter.pdf && accLetter.pdf.byteLength > 500);
+    assert.equal(usedPrecompiledFmt(accLetter), true);
+    assert.equal(accLetter.logs.at(-1).stdout.includes('ATHELPER=OK'), true);
+  });
+
   const stats = await h.getFmtStats();
   assert.ok(stats && stats.builds >= 1);
 });

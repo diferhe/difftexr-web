@@ -3743,6 +3743,7 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\AtBeginDocument{\\@ifpackageloaded{hyperref}{\\pdfstringdefDisableCommands{\\def\\DIFadd#1{#1}}}}',
   ].join('\n');
   assert.equal(hasUnsafePreambleConstruct(safeDifftexrPreamble), false);
+  assert.equal(hasUnsafePreambleConstruct('\\documentclass{article}\n\\catcode64=11\\catcode64=12\n'), false);
 
   for (const unsafe of [
     '\\section{No docclass}',
@@ -3784,6 +3785,16 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\catcode"25=12',
     "\\documentclass{article}\n\\catcode'45=12",
     '\\documentclass{article}\n\\catcode`\\~=12',
+    '\\documentclass{article}\n\\catcode64=0',
+    '\\documentclass{article}\n\\catcode64=7',
+    '\\documentclass{article}\n\\catcode`\\@=0',
+    '\\documentclass{article}\n\\catcode`\\@=7',
+    '\\documentclass{article}\n\\catcode`\\@=13',
+    '\\documentclass{article}\n\\catcode64=110',
+    '\\documentclass{article}\n\\catcode64=\\mycat',
+    '\\documentclass{article}\n\\catcode64 11',
+    '\\documentclass{article}\n\\divide\\catcode64 12',
+    '\\documentclass{article}\n\\let\\cc=\\catcode64=11',
     '\\documentclass{article}\n\\ExplSyntaxOn',
     '\\documentclass{article}\n\\newsavebox\\mybox\\sbox\\mybox{\\includegraphics{fig.png}}',
     '\\documentclass{article}\n\\savebox{\\mybox}{hi}',
@@ -3818,6 +3829,9 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\ProvidesPackage{bad14}\n\\pdftrailerid{}\n',
     '\\ProvidesPackage{bad15}\n\\pdftrailerid{CustomSeed}\n',
     '\\ProvidesPackage{bad16}\n\\pdfoutput=0\n',
+    '\\ProvidesPackage{bad17}\n\\catcode64=0\n',
+    '\\ProvidesPackage{bad18}\n\\catcode64=7\n',
+    '\\ProvidesPackage{bad19}\n\\MakeOther\\#\n',
   ]) {
     assert.equal(
       isUnsafeLoadedDependencyContent(unsafeDep),
