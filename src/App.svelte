@@ -41,6 +41,7 @@
     analyzeDisplayMathBlock,
     collectDisplayMathLogicalRows,
     displayBlockCanHaveTags,
+    extractProjectDeclaredLengthMacros,
     findEnclosingDisplayMathBlock,
     isPureMathDelimiterLine,
     refineForwardSyncTarget,
@@ -2167,12 +2168,45 @@
     return lines[Math.floor(line) - 1] ?? '';
   }
 
+  function getProjectDeclaredLengthMacros(
+    files: ReadonlyArray<ProjectTree['files'][number]>,
+    mainFile: string,
+    targetPath: string,
+    targetLine?: number,
+  ): Set<string> | undefined {
+    const textFiles = files
+      .filter((f) => f.kind === 'text' && typeof f.text === 'string')
+      .map((f) => ({ path: f.path, text: f.text ?? '' }));
+    const macros = extractProjectDeclaredLengthMacros(textFiles, mainFile, targetPath, targetLine);
+    return macros.size > 0 ? macros : undefined;
+  }
+
+  function overlayProjectTextFiles(
+    files: ReadonlyArray<ProjectTree['files'][number]>,
+    targetPath: string,
+    text: string,
+  ): ProjectTree['files'] {
+    let replaced = false;
+    const out = files.map((f) => {
+      if (f.path === targetPath) {
+        replaced = true;
+        return { path: targetPath, kind: 'text' as const, text };
+      }
+      return f;
+    });
+    if (!replaced) {
+      out.push({ path: targetPath, kind: 'text' as const, text });
+    }
+    return out;
+  }
+
   function resolveForwardMatchContext(
     index: SyncTexIndex,
     filePath: string,
     fileText: string | undefined,
     line: number,
     column: number,
+    declaredLengthMacros?: ReadonlySet<string>,
   ): {
     match: SyncTexForwardMatch;
     lineText: string;
@@ -2200,7 +2234,7 @@
         lines,
         displayBlock.startLine,
         displayBlock.endLine,
-        { envName: displayBlock.envName },
+        { envName: displayBlock.envName, declaredLengthMacros },
       );
       const logicalRows = collectDisplayMathLogicalRows(
         lines,
@@ -2245,6 +2279,7 @@
             blockAnalysis.explicitTagLabels.size > 0
               ? blockAnalysis.explicitTagLabels
               : undefined,
+          declaredLengthMacros,
         },
       };
     }
@@ -2257,6 +2292,7 @@
       match,
       lineText: getLineText(fileText, targetLine),
       cursorCol: targetCol,
+      refineOpts: declaredLengthMacros ? { declaredLengthMacros } : undefined,
     };
   }
 
@@ -2299,7 +2335,20 @@
     }
     const targetPdfId = pdfCompileId;
     const fileText = newProject.files.find((f) => f.path === path && f.kind === 'text')?.text;
-    const fwdCtx = resolveForwardMatchContext(sourceSyncTexIndex, path, fileText, line, column);
+    const declaredLengthMacros = getProjectDeclaredLengthMacros(
+      newProject.files,
+      newProject.mainFile,
+      path,
+      line,
+    );
+    const fwdCtx = resolveForwardMatchContext(
+      sourceSyncTexIndex,
+      path,
+      fileText,
+      line,
+      column,
+      declaredLengthMacros,
+    );
     if (!fwdCtx) {
       showSyncNotice(`No PDF location for ${path}:${line}`);
       return;
@@ -2371,12 +2420,26 @@
     }
     const targetPdfId = pdfCompileId;
     const diffText = diffProjectSnapshot?.result.compilableText;
+    const diffDeclaredLengthMacros =
+      diffText !== undefined
+        ? getProjectDeclaredLengthMacros(
+            overlayProjectTextFiles(
+              diffProjectSnapshot?.newSnap.files ?? newProject.files,
+              syncTexDiffPath,
+              diffText,
+            ),
+            syncTexDiffPath,
+            syncTexDiffPath,
+            compiledLine,
+          )
+        : undefined;
     const fwdCtx = resolveForwardMatchContext(
       diffSyncTexIndex,
       syncTexDiffPath,
       diffText,
       compiledLine,
       column,
+      diffDeclaredLengthMacros,
     );
     if (!fwdCtx) {
       showSyncNotice(`No PDF location for ${syncTexDiffPath}:${compiledLine}`);
@@ -2455,7 +2518,20 @@
     const mySyncSeq = ++syncRequestSeq;
     const targetPdfId = pdfCompileId;
     const fileText = newProject.files.find((f) => f.path === path && f.kind === 'text')?.text;
-    const fwdCtx = resolveForwardMatchContext(sourceSyncTexIndex, path, fileText, line, column);
+    const declaredLengthMacros = getProjectDeclaredLengthMacros(
+      newProject.files,
+      newProject.mainFile,
+      path,
+      line,
+    );
+    const fwdCtx = resolveForwardMatchContext(
+      sourceSyncTexIndex,
+      path,
+      fileText,
+      line,
+      column,
+      declaredLengthMacros,
+    );
     if (!fwdCtx) return;
     const { match, lineText, cursorCol, refineOpts } = fwdCtx;
 
@@ -2622,34 +2698,62 @@
       return;
     }
 
+    const refineDiffMatchTarget = (dm: SyncTexInverseMatch) => {
+      const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
+      const diffPageLines = diffSyncTexIndex
+        ? getFileLinesOnPage(diffSyncTexIndex, dm.file, page)
+        : undefined;
+      const diffDeclaredLengthMacros = getProjectDeclaredLengthMacros(
+        overlayProjectTextFiles(
+          diffProjectSnapshot?.newSnap.files ?? newProject.files,
+          dm.file,
+          targetDiffText,
+        ),
+        dm.file,
+        dm.file,
+        dm.line,
+      );
+      return refineInverseSyncTarget(
+        ctx?.textData ?? null,
+        vpX,
+        vpY,
+        targetDiffText,
+        dm.line,
+        {
+          fromKeyboard,
+          pageDisplayLines: diffPageLines,
+          declaredLengthMacros: diffDeclaredLengthMacros,
+        },
+      );
+    };
+
     if (srcMatch) {
       const targetText =
         newProject.files.find((f) => f.path === srcMatch.file && f.kind === 'text')?.text ?? '';
       const srcPageLines = sourceSyncTexIndex
         ? getFileLinesOnPage(sourceSyncTexIndex, srcMatch.file, page)
         : undefined;
+      const srcDeclaredLengthMacros = getProjectDeclaredLengthMacros(
+        newProject.files,
+        newProject.mainFile,
+        srcMatch.file,
+        srcMatch.line,
+      );
       const refined = refineInverseSyncTarget(
         ctx?.textData ?? null,
         vpX,
         vpY,
         targetText,
         srcMatch.line,
-        { fromKeyboard, pageDisplayLines: srcPageLines },
+        {
+          fromKeyboard,
+          pageDisplayLines: srcPageLines,
+          declaredLengthMacros: srcDeclaredLengthMacros,
+        },
       );
 
       if (refined.matchQuality !== 'exact' && diffMatch) {
-        const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
-        const diffPageLines = diffSyncTexIndex
-          ? getFileLinesOnPage(diffSyncTexIndex, diffMatch.file, page)
-          : undefined;
-        const diffRefined = refineInverseSyncTarget(
-          ctx?.textData ?? null,
-          vpX,
-          vpY,
-          targetDiffText,
-          diffMatch.line,
-          { fromKeyboard, pageDisplayLines: diffPageLines },
-        );
+        const diffRefined = refineDiffMatchTarget(diffMatch);
         const diffLexicallyBetter =
           diffRefined.matchQuality === 'exact' ||
           (diffRefined.matchedWord && !refined.matchedWord) ||
@@ -2683,18 +2787,7 @@
     }
 
     if (diffMatch) {
-      const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
-      const diffPageLines = diffSyncTexIndex
-        ? getFileLinesOnPage(diffSyncTexIndex, diffMatch.file, page)
-        : undefined;
-      const diffRefined = refineInverseSyncTarget(
-        ctx?.textData ?? null,
-        vpX,
-        vpY,
-        targetDiffText,
-        diffMatch.line,
-        { fromKeyboard, pageDisplayLines: diffPageLines },
-      );
+      const diffRefined = refineDiffMatchTarget(diffMatch);
       await commitDiffInverseJump(diffMatch, diffRefined, page, mySyncSeq);
     }
   }

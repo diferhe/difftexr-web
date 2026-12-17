@@ -61,12 +61,14 @@ export interface ForwardRefineOptions {
   blockLineCount?: number;
   allowEquationTags?: boolean;
   explicitTagLabels?: ReadonlySet<string>;
+  declaredLengthMacros?: ReadonlySet<string>;
 }
 
 export interface BuildPdfMathTokenOptions {
   allowEquationTags?: boolean;
   allowIsolatedMarginTags?: boolean;
   literalParenTags?: ReadonlySet<string>;
+  multiChunkLiteralParenTags?: ReadonlySet<string>;
   explicitTagLabels?: ReadonlySet<string>;
 }
 
@@ -1436,11 +1438,51 @@ const LENGTH_DECL_CMDS = new Set([
   'skipdef',
 ]);
 
-export function extractDeclaredLengthMacros(
+function normalizeTexProjectPath(raw: string): string {
+  const parts = raw.replace(/\\/g, '/').split('/');
+  const out: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join('/');
+}
+
+function dirnameTexPath(normPath: string): string {
+  const idx = normPath.lastIndexOf('/');
+  return idx >= 0 ? normPath.slice(0, idx) : '';
+}
+
+function readTexBraceOrTokenArg(
+  line: string,
+  startPos: number,
+  end: number,
+): { value: string; nextPos: number } | null {
+  const pos = skipSpaces(line, startPos, end);
+  if (pos >= end) return null;
+  if (line[pos] === '{') {
+    const close = findMatchingDelim(line, pos, end, '{', '}');
+    if (close === -1) return null;
+    return { value: line.slice(pos + 1, close).trim(), nextPos: close + 1 };
+  }
+  let tokEnd = pos;
+  while (tokEnd < end && !/[ \t\r{}\\]/.test(line[tokEnd])) {
+    tokEnd++;
+  }
+  if (tokEnd === pos) return null;
+  return { value: line.slice(pos, tokEnd).trim(), nextPos: tokEnd };
+}
+
+function scanLengthDeclarationsCore(
   linesOrText: string | ReadonlyArray<string>,
-  maxLine?: number,
-): Set<string> {
-  const out = new Set<string>();
+  maxLine: number | undefined,
+  out: Set<string>,
+  onInclude?: (cmd: string, rawLine: string, cmdEnd: number, end: number) => boolean,
+): void {
   const lines = typeof linesOrText === 'string' ? linesOrText.split(/\r\n|\r|\n/) : linesOrText;
   const limit =
     maxLine !== undefined && Number.isFinite(maxLine)
@@ -1463,15 +1505,18 @@ export function extractDeclaredLengthMacros(
       pos = endIdx + endNeedle.length;
     }
 
-    if (
-      state === 'idle' &&
-      !rawLine.includes('length') &&
-      !rawLine.includes('skip') &&
-      !rawLine.includes('dimen') &&
-      !rawLine.includes('setto') &&
-      !rawLine.includes('\\begin')
-    ) {
-      continue;
+    if (state === 'idle') {
+      if (onInclude) {
+        if (!rawLine.includes('\\')) continue;
+      } else if (
+        !rawLine.includes('length') &&
+        !rawLine.includes('skip') &&
+        !rawLine.includes('dimen') &&
+        !rawLine.includes('setto') &&
+        !rawLine.includes('\\begin')
+      ) {
+        continue;
+      }
     }
 
     const end = findUnescapedCommentStart(rawLine);
@@ -1552,9 +1597,138 @@ export function extractDeclaredLengthMacros(
       }
       if (LENGTH_DECL_CMDS.has(cmd)) {
         state = 'expectArg';
+      } else if (onInclude && onInclude(cmd, rawLine, cmdEnd, end)) {
+        return;
       }
       pos = cmdEnd;
     }
+  }
+}
+
+export function extractDeclaredLengthMacros(
+  linesOrText: string | ReadonlyArray<string>,
+  maxLine?: number,
+): Set<string> {
+  const out = new Set<string>();
+  scanLengthDeclarationsCore(linesOrText, maxLine, out);
+  return out;
+}
+
+const TEX_INCLUDE_EXTS = ['', '.tex', '.ltx'];
+const STY_INCLUDE_EXTS = ['.sty', ''];
+const CLS_INCLUDE_EXTS = ['.cls', ''];
+
+export function extractProjectDeclaredLengthMacros(
+  files: ReadonlyArray<{ path: string; text: string }>,
+  mainFile: string,
+  targetFile: string,
+  targetMaxLine?: number,
+): Set<string> {
+  const out = new Set<string>();
+  if (!files || files.length === 0) return out;
+
+  const fileMap = new Map<string, string>();
+  for (const file of files) {
+    const norm = normalizeTexProjectPath(file.path);
+    if (norm) {
+      fileMap.set(norm, file.text);
+    }
+  }
+  const normMain = normalizeTexProjectPath(mainFile);
+  const normTarget = normalizeTexProjectPath(targetFile);
+  const mainDir = dirnameTexPath(normMain);
+  const visited = new Set<string>();
+  let reachedTarget = false;
+
+  const resolveProjectTarget = (
+    rawSpec: string,
+    currentDir: string,
+    exts: ReadonlyArray<string>,
+  ): string | null => {
+    const cleaned = rawSpec.trim().replace(/^"+|"+$/g, '');
+    if (!cleaned) return null;
+    const baseCandidates: string[] = [];
+    if (mainDir) baseCandidates.push(`${mainDir}/${cleaned}`);
+    if (currentDir && currentDir !== mainDir) baseCandidates.push(`${currentDir}/${cleaned}`);
+    baseCandidates.push(cleaned);
+
+    for (const base of baseCandidates) {
+      for (const ext of exts) {
+        const candidate =
+          ext === '' || base.toLowerCase().endsWith(ext)
+            ? normalizeTexProjectPath(base)
+            : normalizeTexProjectPath(`${base}${ext}`);
+        if (candidate && fileMap.has(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    return null;
+  };
+
+  const scanFile = (normPath: string): void => {
+    if (reachedTarget || !normPath || visited.has(normPath)) return;
+    const text = fileMap.get(normPath);
+    if (text === undefined) return;
+    visited.add(normPath);
+
+    const isTarget = normPath === normTarget;
+    const curDir = dirnameTexPath(normPath);
+    const limit = isTarget ? targetMaxLine : undefined;
+
+    scanLengthDeclarationsCore(text, limit, out, (cmd, rawLine, cmdEnd, end) => {
+      let argPos = cmdEnd;
+      if (argPos < end && rawLine[argPos] === '*') argPos += 1;
+
+      if (cmd === 'input' || cmd === 'include' || cmd === 'subfile') {
+        const arg = readTexBraceOrTokenArg(rawLine, argPos, end);
+        if (arg) {
+          const child = resolveProjectTarget(arg.value, curDir, TEX_INCLUDE_EXTS);
+          if (child) scanFile(child);
+        }
+      } else if (cmd === 'import' || cmd === 'subimport') {
+        const dirArg = readTexBraceOrTokenArg(rawLine, argPos, end);
+        if (dirArg) {
+          const fileArg = readTexBraceOrTokenArg(rawLine, dirArg.nextPos, end);
+          if (fileArg) {
+            const dirPart = dirArg.value.replace(/\/+$/, '');
+            const filePart = fileArg.value.replace(/^\/+/, '');
+            const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
+            const child = resolveProjectTarget(joined, curDir, TEX_INCLUDE_EXTS);
+            if (child) scanFile(child);
+          }
+        }
+      } else if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
+        let p = skipSpaces(rawLine, argPos, end);
+        if (p < end && rawLine[p] === '[') {
+          const closeOpt = findMatchingDelim(rawLine, p, end, '[', ']');
+          if (closeOpt !== -1) p = closeOpt + 1;
+        }
+        const arg = readTexBraceOrTokenArg(rawLine, p, end);
+        if (arg) {
+          const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
+          for (const entry of arg.value.split(',')) {
+            const child = resolveProjectTarget(entry, curDir, exts);
+            if (child) {
+              scanFile(child);
+              if (reachedTarget) break;
+            }
+          }
+        }
+      }
+      return reachedTarget;
+    });
+
+    if (isTarget) {
+      reachedTarget = true;
+    }
+  };
+
+  if (normMain && fileMap.has(normMain)) {
+    scanFile(normMain);
+  }
+  if (!reachedTarget && normTarget && fileMap.has(normTarget)) {
+    scanLengthDeclarationsCore(fileMap.get(normTarget)!, targetMaxLine, out);
   }
   return out;
 }
@@ -1989,6 +2163,7 @@ export interface AnalyzedDisplayMathLine {
   literalParenTags: Set<string>;
   standaloneLiteralParenTags: Set<string>;
   segments: DisplayMathLineSegment[];
+  proseRanges: Array<{ startCol: number; endCol: number }>;
 }
 
 export interface AnalyzedDisplayMathBlock {
@@ -2072,6 +2247,17 @@ export function analyzeDisplayMathBlock(
     let segSawBody = false;
     let segExplicitTags = new Set<string>();
     const lineSegments: DisplayMathLineSegment[] = [];
+    const lineProseRanges: Array<{ startCol: number; endCol: number }> = [];
+    const recordPreOpenerProse = (openerCol: number): void => {
+      if (openerCol > 0 && rawLine.slice(0, openerCol).trim().length > 0) {
+        lineProseRanges.push({ startCol: 0, endCol: openerCol });
+      }
+    };
+    const recordPostCloserProse = (closerEndCol: number): void => {
+      if (closerEndCol < end && rawLine.slice(closerEndCol, end).trim().length > 0) {
+        lineProseRanges.push({ startCol: closerEndCol, endCol: end });
+      }
+    };
     let justSetOptionalDimenPending = false;
     const tryMatchRowSpacingBracket = (openCol: number): number | null => {
       if (openCol >= end || rawLine[openCol] !== '[') return null;
@@ -2293,6 +2479,7 @@ export function analyzeDisplayMathBlock(
       if (ch === '$' && i + 1 < end && rawLine[i + 1] === '$') {
         sawDelimiter = true;
         if (!sawDisplayOpener) {
+          recordPreOpenerProse(i);
           sawDisplayOpener = true;
           activeDisplayEnv = '$$';
           displayBaseBraceDepth = braceDepth;
@@ -2306,6 +2493,7 @@ export function analyzeDisplayMathBlock(
         }
         if (innerEnvStack.length === 0 && activeDisplayEnv === '$$') {
           sawDisplayCloser = true;
+          recordPostCloserProse(i + 2);
           if (segSawBody || segExplicitTags.size > 0) {
             lineSegments.push({
               startCol: segStart,
@@ -2346,6 +2534,7 @@ export function analyzeDisplayMathBlock(
       if (nextCh === '[') {
         sawDelimiter = true;
         if (!sawDisplayOpener) {
+          recordPreOpenerProse(i);
           sawDisplayOpener = true;
           activeDisplayEnv = '\\[';
           displayBaseBraceDepth = braceDepth;
@@ -2366,6 +2555,7 @@ export function analyzeDisplayMathBlock(
           (activeDisplayEnv === '\\[' || activeDisplayEnv === null)
         ) {
           sawDisplayCloser = true;
+          recordPostCloserProse(i + 2);
           if (segSawBody || segExplicitTags.size > 0) {
             lineSegments.push({
               startCol: segStart,
@@ -2507,6 +2697,7 @@ export function analyzeDisplayMathBlock(
               remainingReq -= 1;
             }
             if (!sawDisplayOpener) {
+              recordPreOpenerProse(i);
               sawDisplayOpener = true;
               activeDisplayEnv = parsed.envName;
               displayBaseBraceDepth = braceDepth;
@@ -2529,6 +2720,7 @@ export function analyzeDisplayMathBlock(
           }
           if (sawDisplayOpener && innerEnvStack.length === 0) {
             sawDisplayCloser = true;
+            recordPostCloserProse(cur);
             if (segSawBody || segExplicitTags.size > 0) {
               lineSegments.push({
                 startCol: segStart,
@@ -2622,6 +2814,7 @@ export function analyzeDisplayMathBlock(
       literalParenTags: lineLiteralTags,
       standaloneLiteralParenTags: lineStandaloneTags,
       segments: lineSegments,
+      proseRanges: lineProseRanges,
     });
   }
 
@@ -4814,6 +5007,197 @@ function mergeExplicitMarginTagChunks(
   return curChunks;
 }
 
+function detectPageColumnSplitX(
+  linesSpans: ReadonlyArray<ReadonlyArray<{ left: number; right: number; text: string }>>,
+  viewportWidth: number,
+  explicitTagLabels?: ReadonlySet<string>,
+): number | null {
+  if (!Number.isFinite(viewportWidth) || viewportWidth < 200 || linesSpans.length === 0) {
+    return null;
+  }
+
+  interface HorizBar {
+    left: number;
+    right: number;
+    center: number;
+    isPureTag: boolean;
+    prevGap: number;
+    nextGap: number;
+  }
+
+  const isPureTagText = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    if (/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(trimmed)) return true;
+    return Boolean(
+      explicitTagLabels &&
+        explicitTagLabels.size > 0 &&
+        explicitTagLabels.has(normalizeEquationTagText(trimmed)),
+    );
+  };
+
+  let spanningLines = 0;
+  const nonSpanningLines: HorizBar[][] = [];
+
+  for (const lineItems of linesSpans) {
+    const sorted = lineItems
+      .filter((it) => it.text.trim().length > 0 && Number.isFinite(it.left) && Number.isFinite(it.right))
+      .sort((a, b) => a.left - b.left);
+    if (sorted.length === 0) continue;
+
+    const merged: Array<{ left: number; right: number; text: string }> = [];
+    for (const it of sorted) {
+      const itRight = Math.max(it.left, it.right);
+      const prev = merged[merged.length - 1];
+      if (prev && it.left - prev.right <= 8) {
+        prev.right = Math.max(prev.right, itRight);
+        prev.text += it.text.trim();
+      } else {
+        merged.push({ left: it.left, right: itRight, text: it.text.trim() });
+      }
+    }
+
+    const bars: HorizBar[] = merged.map((m, idx) => ({
+      left: m.left,
+      right: m.right,
+      center: (m.left + m.right) * 0.5,
+      isPureTag: isPureTagText(m.text),
+      prevGap: idx > 0 ? m.left - merged[idx - 1].right : Number.POSITIVE_INFINITY,
+      nextGap: idx + 1 < merged.length ? merged[idx + 1].left - m.right : Number.POSITIVE_INFINITY,
+    }));
+
+    const hasSpanning = bars.some(
+      (b) =>
+        b.left < viewportWidth * 0.35 &&
+        b.right > viewportWidth * 0.65 &&
+        b.right - b.left > viewportWidth * 0.4,
+    );
+    if (hasSpanning) {
+      spanningLines += 1;
+    } else {
+      nonSpanningLines.push(bars);
+    }
+  }
+
+  if (nonSpanningLines.length === 0) {
+    return null;
+  }
+
+  const allIntervals: Array<{ left: number; right: number }> = [];
+  for (const bars of nonSpanningLines) {
+    for (const b of bars) {
+      allIntervals.push({ left: b.left, right: b.right });
+    }
+  }
+  allIntervals.sort((a, b) => a.left - b.left);
+
+  const unionIntervals: Array<{ left: number; right: number }> = [];
+  for (const iv of allIntervals) {
+    const prev = unionIntervals[unionIntervals.length - 1];
+    if (prev && iv.left <= prev.right) {
+      prev.right = Math.max(prev.right, iv.right);
+    } else {
+      unionIntervals.push({ left: iv.left, right: iv.right });
+    }
+  }
+
+  const mid = viewportWidth * 0.5;
+  const bandLo = viewportWidth * 0.36;
+  const bandHi = viewportWidth * 0.64;
+  let bestGap: { start: number; end: number; dist: number; width: number } | null = null;
+  for (let i = 1; i < unionIntervals.length; i++) {
+    const gapStart = unionIntervals[i - 1].right;
+    const gapEnd = unionIntervals[i].left;
+    const width = gapEnd - gapStart;
+    if (width < 10) continue;
+    if (gapEnd < bandLo || gapStart > bandHi) continue;
+    const dist =
+      mid >= gapStart && mid <= gapEnd ? 0 : Math.min(Math.abs(mid - gapStart), Math.abs(gapEnd - mid));
+    if (
+      bestGap === null ||
+      dist < bestGap.dist - 1e-6 ||
+      (Math.abs(dist - bestGap.dist) <= 1e-6 && width > bestGap.width)
+    ) {
+      bestGap = { start: gapStart, end: gapEnd, dist, width };
+    }
+  }
+
+  if (!bestGap) {
+    return null;
+  }
+
+  const pageMinLeft = unionIntervals[0]?.left ?? 0;
+  const pageMaxRight = unionIntervals[unionIntervals.length - 1]?.right ?? 0;
+  if (
+    bestGap.width < 14 &&
+    nonSpanningLines.length < 2 &&
+    pageMaxRight - pageMinLeft < viewportWidth * 0.4
+  ) {
+    return null;
+  }
+
+  const splitX =
+    bestGap.width >= 20
+      ? Math.max(bestGap.start + 10, Math.min(bestGap.end - 10, mid))
+      : (bestGap.start + bestGap.end) * 0.5;
+
+  let hasLeftBody = false;
+  let hasRightBody = false;
+  for (const bars of nonSpanningLines) {
+    for (const b of bars) {
+      if (b.isPureTag) continue;
+      if (b.center < splitX && b.left < viewportWidth * 0.45) hasLeftBody = true;
+      if (b.center >= splitX && b.right > viewportWidth * 0.55) hasRightBody = true;
+    }
+  }
+  if (!hasLeftBody || !hasRightBody) {
+    return null;
+  }
+
+  let twoSidedLines = 0;
+  let hasInnerMarginTag = false;
+  const isNearInnerSplit = (b: HorizBar): boolean =>
+    b.isPureTag &&
+    b.prevGap >= 20 &&
+    b.nextGap >= 20 &&
+    b.left >= viewportWidth * 0.32 &&
+    b.right <= viewportWidth * 0.68;
+
+  for (const bars of nonSpanningLines) {
+    const leftBars = bars.filter((b) => b.center < splitX);
+    const rightBars = bars.filter((b) => b.center >= splitX);
+    const leftHasBody = leftBars.some((b) => !b.isPureTag);
+    const rightHasBody = rightBars.some((b) => !b.isPureTag);
+
+    if (
+      (leftHasBody && (rightHasBody || rightBars.some(isNearInnerSplit))) ||
+      (rightHasBody && (leftHasBody || leftBars.some(isNearInnerSplit)))
+    ) {
+      twoSidedLines += 1;
+    }
+
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      if (!b.isPureTag || b.prevGap < 20 || b.nextGap < 20) continue;
+      const bodyBefore = bars.slice(0, i).some((o) => !o.isPureTag);
+      const bodyAfter = bars.slice(i + 1).some((o) => !o.isPureTag);
+      const oppositeHasBody = b.center < splitX ? hasRightBody : hasLeftBody;
+      if (
+        (bodyBefore && bodyAfter) ||
+        (b.left >= viewportWidth * 0.32 && b.right <= viewportWidth * 0.68 && oppositeHasBody)
+      ) {
+        hasInnerMarginTag = true;
+      }
+    }
+  }
+
+  if (spanningLines > 0 && !hasInnerMarginTag && twoSidedLines <= spanningLines) {
+    return null;
+  }
+
+  return splitX;
+}
+
 /**
  * Tokenize PDF text spans for mathematical formulas, preserving atomic variables,
  * Greek letters, math operators/relations, and right/left equation tags without
@@ -4839,12 +5223,30 @@ export function buildPdfMathTokens(
   const allowIsolatedTags =
     (opts?.allowIsolatedMarginTags ?? allowTags) && allowTags && displayMathContext;
   const literalParenTags = opts?.literalParenTags;
+  const multiChunkLiteralParenTags = opts?.multiChunkLiteralParenTags;
   const explicitTagLabels = opts?.explicitTagLabels;
   const tokens: PdfMathToken[] = [];
-  const chunksByLine: MathRunChunk[][] = [];
-  const confirmedTagMargins: Array<{ left: number; right: number }> = [];
-  const multiChunkTagIndicesByLine: Set<number>[] = [];
+  interface TagCandidateInfo {
+    trimStart: number;
+    trimEnd: number;
+    rawTrimmed: string;
+    isCustomTag: boolean;
+    chunkLeft: number;
+    chunkRight: number;
+    multiChunkSeparated: boolean;
+  }
+  interface ColumnSliceState {
+    colId: 0 | 1;
+    chunks: MathRunChunk[];
+    tagInfos: Array<TagCandidateInfo | null>;
+    tagIndices: Set<number>;
+  }
+  const confirmedTagMarginsByCol: [
+    Array<{ left: number; right: number }>,
+    Array<{ left: number; right: number }>,
+  ] = [[], []];
   interface LineBodyBound {
+    colId: 0 | 1;
     baselineY: number;
     minLeft: number;
     maxRight: number;
@@ -4856,7 +5258,7 @@ export function buildPdfMathTokens(
     chunk: MathRunChunk,
     chunks: ReadonlyArray<MathRunChunk>,
     cIdx: number,
-  ) => {
+  ): TagCandidateInfo | null => {
     const len = chunk.chars.length;
     let trimStart = 0;
     while (trimStart < len && WHITESPACE_CHAR_RE.test(chunk.chars[trimStart].char)) trimStart++;
@@ -4898,6 +5300,8 @@ export function buildPdfMathTokens(
     };
   };
 
+  // Pass 1a: Build raw chunks per visual line so column structure can be detected page-wide.
+  const rawChunksByLine: MathRunChunk[][] = [];
   for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
     const line = visualLines[lineIdx];
     const lineSpans = [...line.spans].sort((a, b) => {
@@ -4937,7 +5341,8 @@ export function buildPdfMathTokens(
         const sameHeightBand =
           prevChunk.lastSpanHeight > 0 &&
           spanHeight > 0 &&
-          Math.min(prevChunk.lastSpanHeight, spanHeight) > 0.78 * Math.max(prevChunk.lastSpanHeight, spanHeight);
+          Math.min(prevChunk.lastSpanHeight, spanHeight) >
+            0.78 * Math.max(prevChunk.lastSpanHeight, spanHeight);
         const sameBaseline = Math.abs(span.baselineY - prevChunk.lastSpanBaselineY) <= 1.8;
 
         if (
@@ -4999,215 +5404,364 @@ export function buildPdfMathTokens(
     if (current !== null) {
       rawChunks.push(current);
     }
-    const chunks =
-      allowTags && explicitTagLabels && explicitTagLabels.size > 0 && rawChunks.length >= 2
-        ? mergeExplicitMarginTagChunks(rawChunks, explicitTagLabels)
-        : rawChunks;
-    chunksByLine.push(chunks);
+    rawChunksByLine.push(rawChunks);
+  }
 
-    const tagInfos = chunks.map((ch, cIdx) => getTagCandidateInfo(ch, chunks, cIdx));
-    const tagIndices = new Set<number>();
-    const hasRightTagInSameColumn = (leftIdx: number): boolean => {
-      for (let k = leftIdx + 1; k < chunks.length; k++) {
-        if (!tagInfos[k]?.multiChunkSeparated) continue;
-        let sameCol = true;
-        let prevBodyRight: number | null = null;
-        for (let m = leftIdx + 1; m < k; m++) {
-          if (tagInfos[m]?.multiChunkSeparated) continue;
-          const mLeft = chunks[m].charXs[0] ?? chunks[m].right;
-          if (prevBodyRight !== null && mLeft - prevBodyRight > 36) {
-            sameCol = false;
-            break;
-          }
-          prevBodyRight = chunks[m].right;
+  const colSplitX = detectPageColumnSplitX(
+    rawChunksByLine.map((lineChunks) =>
+      lineChunks.map((ch) => ({
+        left: ch.charXs[0] ?? ch.right,
+        right: ch.right,
+        text: ch.chars.map((c) => c.char).join(''),
+      })),
+    ),
+    unrot.viewportWidth,
+    explicitTagLabels,
+  );
+
+  // Split each line into column slices, merge multi-span explicit tags within each column,
+  // and gather non-tag body left edges per column to disambiguate flalign vs leqno.
+  const preSlicesByLine: Array<
+    Array<{ colId: 0 | 1; chunks: MathRunChunk[]; tagInfos: Array<TagCandidateInfo | null> }>
+  > = [];
+  const bodyEdgesByCol: [
+    Array<{ lineIdx: number; left: number }>,
+    Array<{ lineIdx: number; left: number }>,
+  ] = [[], []];
+
+  for (let lineIdx = 0; lineIdx < rawChunksByLine.length; lineIdx++) {
+    const rawChunks = rawChunksByLine[lineIdx];
+    const lineSlices: Array<{
+      colId: 0 | 1;
+      chunks: MathRunChunk[];
+      tagInfos: Array<TagCandidateInfo | null>;
+    }> = [];
+
+    const pushSlice = (colId: 0 | 1, rawSlice: MathRunChunk[]): void => {
+      if (rawSlice.length === 0) return;
+      const chunks =
+        allowTags && explicitTagLabels && explicitTagLabels.size > 0 && rawSlice.length >= 2
+          ? mergeExplicitMarginTagChunks(rawSlice, explicitTagLabels)
+          : rawSlice;
+      const tagInfos = chunks.map((ch, cIdx) => getTagCandidateInfo(ch, chunks, cIdx));
+      lineSlices.push({ colId, chunks, tagInfos });
+      for (let m = 0; m < chunks.length; m++) {
+        const isPotentialSeparatedTag =
+          chunks.length === 1 ? tagInfos[0] !== null : Boolean(tagInfos[m]?.multiChunkSeparated);
+        if (!isPotentialSeparatedTag) {
+          bodyEdgesByCol[colId].push({
+            lineIdx,
+            left: chunks[m].charXs[0] ?? chunks[m].right,
+          });
         }
-        if (sameCol && prevBodyRight !== null) {
+      }
+    };
+
+    if (colSplitX !== null) {
+      const leftChunks: MathRunChunk[] = [];
+      const rightChunks: MathRunChunk[] = [];
+      for (const ch of rawChunks) {
+        const chLeft = ch.charXs[0] ?? ch.right;
+        const chCenter = (chLeft + ch.right) * 0.5;
+        if (chCenter < colSplitX) leftChunks.push(ch);
+        else rightChunks.push(ch);
+      }
+      pushSlice(0, leftChunks);
+      pushSlice(1, rightChunks);
+    } else {
+      pushSlice(0, rawChunks);
+    }
+
+    preSlicesByLine.push(lineSlices);
+  }
+
+  // Pass 1b: Identify equation tags and column-local body bounds independently per slice.
+  const colSlicesByLine: ColumnSliceState[][] = [];
+  for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
+    const line = visualLines[lineIdx];
+    const lineStates: ColumnSliceState[] = [];
+    const colBounds: LineBodyBound[] = [];
+
+    for (const slice of preSlicesByLine[lineIdx]) {
+      const { colId, chunks, tagInfos } = slice;
+      const tagIndices = new Set<number>();
+
+      const hasRightTagInSameColumn = (leftIdx: number): boolean => {
+        const leftTag = tagInfos[leftIdx];
+        if (!leftTag) return false;
+        const leftSharesBodyEdge = bodyEdgesByCol[colId].some(
+          (b) => b.lineIdx !== lineIdx && Math.abs(b.left - leftTag.chunkLeft) <= 16,
+        );
+
+        for (let k = leftIdx + 1; k < chunks.length; k++) {
+          const rightTag = tagInfos[k];
+          if (!rightTag?.multiChunkSeparated) continue;
+          let sameCol = true;
+          let prevBodyRight: number | null = null;
+          let bodyMinLeft = Number.POSITIVE_INFINITY;
+          let bodyMaxRight = Number.NEGATIVE_INFINITY;
+          for (let m = leftIdx + 1; m < k; m++) {
+            if (tagInfos[m]?.multiChunkSeparated) continue;
+            const mLeft = chunks[m].charXs[0] ?? chunks[m].right;
+            if (prevBodyRight !== null && mLeft - prevBodyRight > 36) {
+              sameCol = false;
+              break;
+            }
+            bodyMinLeft = Math.min(bodyMinLeft, mLeft);
+            bodyMaxRight = Math.max(bodyMaxRight, chunks[m].right);
+            prevBodyRight = chunks[m].right;
+          }
+          if (!sameCol || prevBodyRight === null) continue;
+
+          if (
+            colSplitX === null &&
+            Number.isFinite(unrot.viewportWidth) &&
+            unrot.viewportWidth > 0
+          ) {
+            const W = unrot.viewportWidth;
+            const leftLower = leftTag.rawTrimmed.toLowerCase();
+            const leftIsLiteral = Boolean(
+              literalParenTags?.has(leftLower) || multiChunkLiteralParenTags?.has(leftLower),
+            );
+            const leftGap = bodyMinLeft - leftTag.chunkRight;
+            const rightGap = rightTag.chunkLeft - bodyMaxRight;
+            const rightColLeqno =
+              rightTag.chunkLeft > W * 0.5 && rightTag.chunkRight < W * 0.65;
+            const innerLeftVsRightBody =
+              leftTag.chunkLeft >= W * 0.32 &&
+              leftTag.chunkRight <= W * 0.52 &&
+              bodyMinLeft > W * 0.52;
+            const leftColVsIsolatedRightTag =
+              bodyMaxRight < W * 0.48 &&
+              rightTag.chunkLeft > W * 0.55 &&
+              rightGap > W * 0.35 &&
+              rightGap >= 2.0 * Math.max(leftGap, 1) &&
+              !leftIsLiteral &&
+              !leftSharesBodyEdge;
+            const isolatedLeftTagVsRightCol =
+              leftTag.chunkRight < W * 0.45 &&
+              bodyMinLeft > W * 0.52 &&
+              leftGap > W * 0.35 &&
+              leftGap >= 2.0 * Math.max(rightGap, 1) &&
+              !leftIsLiteral &&
+              !leftSharesBodyEdge;
+            if (
+              rightColLeqno ||
+              innerLeftVsRightBody ||
+              leftColVsIsolatedRightTag ||
+              isolatedLeftTagVsRightCol
+            ) {
+              continue;
+            }
+          }
+
           return true;
         }
+        return false;
+      };
+
+      if (allowTags && chunks.length >= 2) {
+        for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+          const ti = tagInfos[cIdx];
+          if (!ti || !ti.multiChunkSeparated) continue;
+          const atColumnLeftEdge =
+            cIdx === 0 || (chunks[cIdx].charXs[0] ?? chunks[cIdx].right) - chunks[cIdx - 1].right > 36;
+          const tiLower = ti.rawTrimmed.toLowerCase();
+          if (
+            atColumnLeftEdge &&
+            hasRightTagInSameColumn(cIdx) &&
+            (ti.isCustomTag ||
+              literalParenTags?.has(tiLower) ||
+              multiChunkLiteralParenTags?.has(tiLower))
+          ) {
+            continue;
+          }
+          tagIndices.add(cIdx);
+          confirmedTagMarginsByCol[colId].push({ left: ti.chunkLeft, right: ti.chunkRight });
+        }
       }
-      return false;
-    };
-    if (allowTags && chunks.length >= 2) {
+
+      lineStates.push({ colId, chunks, tagInfos, tagIndices });
+
+      let segMinLeft = Number.POSITIVE_INFINITY;
+      let segMaxRight = Number.NEGATIVE_INFINITY;
+      let segLongWordCount = 0;
+      let segHasRel = false;
+      let segHasBodyChunk = false;
+      let prevSegRight: number | null = null;
+
+      const flushColBound = (): void => {
+        if (segHasBodyChunk && Number.isFinite(segMinLeft) && Number.isFinite(segMaxRight)) {
+          const segW = segMaxRight - segMinLeft;
+          const isWideProse =
+            Number.isFinite(unrot.viewportWidth) &&
+            unrot.viewportWidth > 0 &&
+            segW > unrot.viewportWidth * 0.3 &&
+            segLongWordCount >= 4 &&
+            !segHasRel;
+          colBounds.push({
+            colId,
+            baselineY: line.baselineY,
+            minLeft: segMinLeft,
+            maxRight: segMaxRight,
+            isWideProse,
+          });
+        }
+        segMinLeft = Number.POSITIVE_INFINITY;
+        segMaxRight = Number.NEGATIVE_INFINITY;
+        segLongWordCount = 0;
+        segHasRel = false;
+        segHasBodyChunk = false;
+      };
+
       for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-        const ti = tagInfos[cIdx];
-        if (!ti || !ti.multiChunkSeparated) continue;
-        const atColumnLeftEdge =
-          cIdx === 0 || (chunks[cIdx].charXs[0] ?? chunks[cIdx].right) - chunks[cIdx - 1].right > 36;
-        if (
-          atColumnLeftEdge &&
-          hasRightTagInSameColumn(cIdx) &&
-          (ti.isCustomTag || literalParenTags?.has(ti.rawTrimmed.toLowerCase()))
-        ) {
-          continue;
+        if (tagIndices.has(cIdx)) continue;
+        if (chunks.length === 1 && tagInfos[0] !== null) continue;
+        const ch = chunks[cIdx];
+        const chLeft = ch.charXs[0] ?? ch.right;
+        if (prevSegRight !== null && chLeft - prevSegRight > 36) {
+          flushColBound();
         }
-        tagIndices.add(cIdx);
-        confirmedTagMargins.push({ left: ti.chunkLeft, right: ti.chunkRight });
-      }
-    }
-    multiChunkTagIndicesByLine.push(tagIndices);
-
-    const colBounds: LineBodyBound[] = [];
-    let segMinLeft = Number.POSITIVE_INFINITY;
-    let segMaxRight = Number.NEGATIVE_INFINITY;
-    let segLongWordCount = 0;
-    let segHasRel = false;
-    let segHasBodyChunk = false;
-    let prevSegRight: number | null = null;
-
-    const flushColBound = (): void => {
-      if (segHasBodyChunk && Number.isFinite(segMinLeft) && Number.isFinite(segMaxRight)) {
-        const segW = segMaxRight - segMinLeft;
-        const isWideProse =
-          Number.isFinite(unrot.viewportWidth) &&
-          unrot.viewportWidth > 0 &&
-          segW > unrot.viewportWidth * 0.3 &&
-          segLongWordCount >= 4 &&
-          !segHasRel;
-        colBounds.push({
-          baselineY: line.baselineY,
-          minLeft: segMinLeft,
-          maxRight: segMaxRight,
-          isWideProse,
-        });
-      }
-      segMinLeft = Number.POSITIVE_INFINITY;
-      segMaxRight = Number.NEGATIVE_INFINITY;
-      segLongWordCount = 0;
-      segHasRel = false;
-      segHasBodyChunk = false;
-    };
-
-    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-      if (tagIndices.has(cIdx)) continue;
-      if (chunks.length === 1 && tagInfos[0] !== null) continue;
-      const ch = chunks[cIdx];
-      const chLeft = ch.charXs[0] ?? ch.right;
-      if (prevSegRight !== null && chLeft - prevSegRight > 36) {
-        flushColBound();
-      }
-      segHasBodyChunk = true;
-      segMinLeft = Math.min(segMinLeft, chLeft);
-      segMaxRight = Math.max(segMaxRight, ch.right);
-      prevSegRight = ch.right;
-      const rawStr = ch.chars.map((c) => foldMathChar(c.char)).join('');
-      for (const rel of RELATION_SYMBOLS) {
-        if (rawStr.includes(rel)) {
-          segHasRel = true;
-          break;
+        segHasBodyChunk = true;
+        segMinLeft = Math.min(segMinLeft, chLeft);
+        segMaxRight = Math.max(segMaxRight, ch.right);
+        prevSegRight = ch.right;
+        const rawStr = ch.chars.map((c) => foldMathChar(c.char)).join('');
+        for (const rel of RELATION_SYMBOLS) {
+          if (rawStr.includes(rel)) {
+            segHasRel = true;
+            break;
+          }
+        }
+        const wordsInChunk = rawStr.match(/[A-Za-z]{3,}/g);
+        if (wordsInChunk) {
+          segLongWordCount += wordsInChunk.length;
         }
       }
-      const wordsInChunk = rawStr.match(/[A-Za-z]{3,}/g);
-      if (wordsInChunk) {
-        segLongWordCount += wordsInChunk.length;
-      }
+      flushColBound();
     }
-    flushColBound();
+
+    colSlicesByLine.push(lineStates);
     bodySegmentsByLine.push(colBounds);
   }
 
   for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
     const line = visualLines[lineIdx];
-    const chunks = chunksByLine[lineIdx];
-    const tagIndices = multiChunkTagIndicesByLine[lineIdx];
     let pendingGutter = false;
 
-    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-      const chunk = chunks[cIdx];
-      if (chunk.gutterBefore) {
-        pendingGutter = true;
-      }
+    for (const slice of colSlicesByLine[lineIdx]) {
+      const { colId, chunks, tagInfos, tagIndices } = slice;
+      const confirmedMargins = confirmedTagMarginsByCol[colId];
+      const hasViewportW = Number.isFinite(unrot.viewportWidth) && unrot.viewportWidth > 0;
+      const colStart = colSplitX !== null && colId === 1 ? colSplitX : 0;
+      const colEnd =
+        colSplitX !== null
+          ? colId === 0
+            ? colSplitX
+            : hasViewportW
+              ? unrot.viewportWidth
+              : colSplitX
+          : hasViewportW
+            ? unrot.viewportWidth
+            : 0;
+      const colSpan = Math.max(0, colEnd - colStart);
 
-      const len = chunk.chars.length;
-      const chunkHeight = Math.max(0, chunk.bottom - chunk.top);
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const chunk = chunks[cIdx];
+        if (chunk.gutterBefore) {
+          pendingGutter = true;
+        }
 
-      // Equation number tags like (1), (2), (3a), (2.1), or explicit \tag labels horizontally separated from formula body
-      const tagInfo = getTagCandidateInfo(chunk, chunks, cIdx);
-      if (tagInfo && allowTags) {
-        let separatedOnLine = false;
-        if (chunks.length >= 2) {
-          separatedOnLine = tagIndices.has(cIdx);
-        } else if (allowIsolatedTags) {
-          const rawLower = tagInfo.rawTrimmed.toLowerCase();
-          const isLiteralInSource = Boolean(literalParenTags?.has(rawLower));
-          const hasViewportW =
-            Number.isFinite(unrot.viewportWidth) && unrot.viewportWidth > 0;
-          const inRightMargin =
-            hasViewportW && tagInfo.chunkLeft > unrot.viewportWidth * 0.65;
-          const inLeftMargin =
-            hasViewportW && tagInfo.chunkRight < unrot.viewportWidth * 0.35;
-          const matchesConfirmedMargin = confirmedTagMargins.some(
-            (m) =>
-              Math.abs(tagInfo.chunkLeft - m.left) <= 12 ||
-              Math.abs(tagInfo.chunkRight - m.right) <= 12,
-          );
-          const nearbyFormulaBounds: LineBodyBound[] = [];
-          for (let otherIdx = 0; otherIdx < bodySegmentsByLine.length; otherIdx++) {
-            if (otherIdx === lineIdx) continue;
-            for (const b of bodySegmentsByLine[otherIdx]) {
-              if (!b.isWideProse && Math.abs(b.baselineY - line.baselineY) <= 80) {
-                nearbyFormulaBounds.push(b);
+        const len = chunk.chars.length;
+        const chunkHeight = Math.max(0, chunk.bottom - chunk.top);
+
+        // Equation number tags like (1), (2), (3a), (2.1), or explicit \tag labels horizontally separated from formula body
+        const tagInfo = tagInfos[cIdx];
+        if (tagInfo && allowTags) {
+          let separatedOnLine = false;
+          if (chunks.length >= 2) {
+            separatedOnLine = tagIndices.has(cIdx);
+          } else if (allowIsolatedTags) {
+            const rawLower = tagInfo.rawTrimmed.toLowerCase();
+            const isLiteralInSource = Boolean(literalParenTags?.has(rawLower));
+            const inRightMargin =
+              colSpan > 0 && tagInfo.chunkLeft > colStart + colSpan * 0.65;
+            const inLeftMargin =
+              colSpan > 0 && tagInfo.chunkRight < colStart + colSpan * 0.35;
+            const matchesConfirmedMargin = confirmedMargins.some(
+              (m) =>
+                Math.abs(tagInfo.chunkLeft - m.left) <= 12 ||
+                Math.abs(tagInfo.chunkRight - m.right) <= 12,
+            );
+            const nearbyFormulaBounds: LineBodyBound[] = [];
+            for (let otherIdx = 0; otherIdx < bodySegmentsByLine.length; otherIdx++) {
+              if (otherIdx === lineIdx) continue;
+              for (const b of bodySegmentsByLine[otherIdx]) {
+                if (colSplitX !== null && b.colId !== colId) continue;
+                if (!b.isWideProse && Math.abs(b.baselineY - line.baselineY) <= 80) {
+                  nearbyFormulaBounds.push(b);
+                }
               }
             }
+            const overlapsNearbyFormula = nearbyFormulaBounds.some(
+              (b) => b.minLeft < tagInfo.chunkRight + 24 && b.maxRight > tagInfo.chunkLeft - 24,
+            );
+            const inLocalRightMargin =
+              !overlapsNearbyFormula &&
+              nearbyFormulaBounds.some(
+                (b) =>
+                  tagInfo.chunkLeft - b.maxRight >= 32 &&
+                  tagInfo.chunkLeft - b.minLeft <= 320,
+              );
+            const inLocalLeftMargin =
+              !overlapsNearbyFormula &&
+              nearbyFormulaBounds.some(
+                (b) =>
+                  b.minLeft - tagInfo.chunkRight >= 32 &&
+                  b.maxRight - tagInfo.chunkRight <= 320,
+              );
+            const sharesLeftFormulaEdge =
+              !matchesConfirmedMargin &&
+              nearbyFormulaBounds.some(
+                (b) =>
+                  b.minLeft <= tagInfo.chunkRight + 16 &&
+                  b.maxRight >= tagInfo.chunkLeft - 24,
+              );
+            separatedOnLine =
+              matchesConfirmedMargin ||
+              (!isLiteralInSource &&
+                (inRightMargin ||
+                  inLocalRightMargin ||
+                  ((inLeftMargin || inLocalLeftMargin) && !sharesLeftFormulaEdge)));
           }
-          const overlapsNearbyFormula = nearbyFormulaBounds.some(
-            (b) => b.minLeft < tagInfo.chunkRight + 24 && b.maxRight > tagInfo.chunkLeft - 24,
-          );
-          const inLocalRightMargin =
-            !overlapsNearbyFormula &&
-            nearbyFormulaBounds.some(
-              (b) =>
-                tagInfo.chunkLeft - b.maxRight >= 32 &&
-                tagInfo.chunkLeft - b.minLeft <= 320,
-            );
-          const inLocalLeftMargin =
-            !overlapsNearbyFormula &&
-            nearbyFormulaBounds.some(
-              (b) =>
-                b.minLeft - tagInfo.chunkRight >= 32 &&
-                b.maxRight - tagInfo.chunkRight <= 320,
-            );
-          const sharesLeftFormulaEdge =
-            !matchesConfirmedMargin &&
-            nearbyFormulaBounds.some(
-              (b) =>
-                b.minLeft <= tagInfo.chunkRight + 16 &&
-                b.maxRight >= tagInfo.chunkLeft - 24,
-            );
-          separatedOnLine =
-            matchesConfirmedMargin ||
-            (!isLiteralInSource &&
-              (inRightMargin ||
-                inLocalRightMargin ||
-                ((inLeftMargin || inLocalLeftMargin) && !sharesLeftFormulaEdge)));
-        }
 
-        if (separatedOnLine) {
-          const tagCharXs = chunk.chars.length > 0
-            ? chunk.charXs.slice(tagInfo.trimStart, tagInfo.trimEnd + 1)
-            : [];
-          const left = tagCharXs[0];
-          const width = Math.max(0, tagCharXs[tagCharXs.length - 1] - left);
-          tokens.push({
-            text: tagInfo.rawTrimmed,
-            norm: tagInfo.isCustomTag
-              ? normalizeEquationTagText(tagInfo.rawTrimmed)
-              : tagInfo.rawTrimmed.replace(/[()]/g, '').toLowerCase(),
-            rawSym: tagInfo.rawTrimmed,
-            isEquationTag: true,
-            left,
-            top: chunk.top,
-            width,
-            height: chunkHeight,
-            baselineY: line.baselineY,
-            lineIndex: lineIdx,
-            wordIndex: tokens.length,
-            gutterBefore: pendingGutter,
-            charXs: tagCharXs,
-          });
-          pendingGutter = false;
-          continue;
+          if (separatedOnLine) {
+            const tagCharXs = chunk.chars.length > 0
+              ? chunk.charXs.slice(tagInfo.trimStart, tagInfo.trimEnd + 1)
+              : [];
+            const left = tagCharXs[0];
+            const width = Math.max(0, tagCharXs[tagCharXs.length - 1] - left);
+            tokens.push({
+              text: tagInfo.rawTrimmed,
+              norm: tagInfo.isCustomTag
+                ? normalizeEquationTagText(tagInfo.rawTrimmed)
+                : tagInfo.rawTrimmed.replace(/[()]/g, '').toLowerCase(),
+              rawSym: tagInfo.rawTrimmed,
+              isEquationTag: true,
+              left,
+              top: chunk.top,
+              width,
+              height: chunkHeight,
+              baselineY: line.baselineY,
+              lineIndex: lineIdx,
+              wordIndex: tokens.length,
+              gutterBefore: pendingGutter,
+              charXs: tagCharXs,
+            });
+            pendingGutter = false;
+            continue;
+          }
         }
-      }
 
       const emitChunkSlice = (
         start: number,
@@ -5370,6 +5924,7 @@ export function buildPdfMathTokens(
         }
 
         i++;
+      }
       }
     }
   }
@@ -6325,8 +6880,11 @@ export function refineForwardSyncTarget(
           includeMathSymbols: true,
           mathMode: Boolean(opts?.mathMode || opts?.initialInMath),
           initialInMath: opts?.initialInMath,
+          declaredLengthMacros: opts?.declaredLengthMacros,
         }
-      : undefined,
+      : opts?.declaredLengthMacros
+        ? { declaredLengthMacros: opts.declaredLengthMacros }
+        : undefined,
   );
   let activeToken = pickActiveSourceToken(tokens, safeCol);
   if (!activeToken) {
@@ -6339,7 +6897,11 @@ export function refineForwardSyncTarget(
   let useMath = wantMath;
   if (wantMath && !opts?.mathMode && !activeToken.inMath) {
     useMath = false;
-    tokens = tokenizeLatexLine(sourceLineText);
+    tokens = tokenizeLatexLine(
+      sourceLineText,
+      undefined,
+      opts?.declaredLengthMacros ? { declaredLengthMacros: opts.declaredLengthMacros } : undefined,
+    );
     activeToken = pickActiveSourceToken(tokens, safeCol);
     if (!activeToken) {
       return finalizeForwardTarget(
@@ -6348,7 +6910,14 @@ export function refineForwardSyncTarget(
     }
   }
 
-  const lineBlockAnalysis = useMath ? analyzeDisplayMathBlock([sourceLineText], 1, 1) : null;
+  const lineBlockAnalysis = useMath
+    ? analyzeDisplayMathBlock(
+        [sourceLineText],
+        1,
+        1,
+        opts?.declaredLengthMacros ? { declaredLengthMacros: opts.declaredLengthMacros } : undefined,
+      )
+    : null;
   const forwardLiteralTags = lineBlockAnalysis?.standaloneLiteralParenTags;
   let forwardExplicitTags: ReadonlySet<string> | undefined = opts?.explicitTagLabels;
   if (lineBlockAnalysis && lineBlockAnalysis.explicitTagLabels.size > 0) {
@@ -6362,6 +6931,10 @@ export function refineForwardSyncTarget(
     ? buildPdfMathTokens(unrotPageData, Boolean(opts?.mathMode), {
         allowEquationTags: opts?.allowEquationTags,
         literalParenTags: forwardLiteralTags,
+        multiChunkLiteralParenTags:
+          lineBlockAnalysis && lineBlockAnalysis.literalParenTags.size > 0
+            ? lineBlockAnalysis.literalParenTags
+            : undefined,
         explicitTagLabels:
           forwardExplicitTags && forwardExplicitTags.size > 0 ? forwardExplicitTags : undefined,
       })
@@ -6946,6 +7519,64 @@ function computeDisplayBandOrdinalMap(
   };
 }
 
+const STRONG_MATH_LINE_SYMBOLS = new Set([
+  ...RELATION_SYMBOLS,
+  '+', '\u2212', '±', '×', '÷',
+  '∫', '∑', '∏',
+  '∈', '∉', '⊂', '⊃', '∪', '∩',
+  '←', '↔',
+]);
+
+function displayBlockHasMultiAlignmentColumns(
+  lines: ReadonlyArray<string>,
+  block: DisplayMathBlock,
+  analysis: AnalyzedDisplayMathBlock,
+): boolean {
+  for (let ln = block.startLine; ln <= block.endLine; ln++) {
+    const info = analysis.byLine.get(ln);
+    if (!info || info.isNonBody) continue;
+    const rawLine = lines[ln - 1] ?? '';
+    for (const seg of info.segments) {
+      if (!seg.hasBody) continue;
+      let ampersands = 0;
+      let depth = 0;
+      let nestedEnvDepth = 0;
+      const hi = Math.min(seg.endCol, rawLine.length);
+      for (let i = Math.max(0, seg.startCol); i < hi; i++) {
+        const ch = rawLine[i];
+        if (ch === '\\' && i + 1 < hi) {
+          if (rawLine[i + 1] === 'b' && rawLine.startsWith('\\begin', i)) {
+            const parsed = readBracedEnvName(rawLine, i + 6, hi);
+            if (parsed) {
+              if (!DISPLAY_MATH_ENVS.has(parsed.envName)) nestedEnvDepth += 1;
+              i = parsed.nextPos - 1;
+              continue;
+            }
+          } else if (rawLine[i + 1] === 'e' && rawLine.startsWith('\\end', i)) {
+            const parsed = readBracedEnvName(rawLine, i + 4, hi);
+            if (parsed) {
+              if (!DISPLAY_MATH_ENVS.has(parsed.envName) && nestedEnvDepth > 0) nestedEnvDepth -= 1;
+              i = parsed.nextPos - 1;
+              continue;
+            }
+          }
+          i += 1;
+          continue;
+        }
+        if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}' && depth > 0) {
+          depth -= 1;
+        } else if (ch === '&' && depth === 0 && nestedEnvDepth === 0) {
+          ampersands += 1;
+          if (ampersands >= 2) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Refine an inverse SyncTeX jump to exact `[fromCol, toCol]` word bounds and `cursorCol`
  * inside the source file using PDF text geometry and surrounding token context.
@@ -6956,7 +7587,11 @@ export function refineInverseSyncTarget(
   vpY: number,
   sourceFileText: string,
   syncTexLine: number,
-  opts?: { fromKeyboard?: boolean; pageDisplayLines?: ReadonlyArray<number> },
+  opts?: {
+    fromKeyboard?: boolean;
+    pageDisplayLines?: ReadonlyArray<number>;
+    declaredLengthMacros?: ReadonlySet<string>;
+  },
 ): RefinedInverseTarget {
   const lines = sourceFileText.split(/\r\n|\r|\n/);
   const lineCount = Math.max(1, lines.length);
@@ -6994,11 +7629,24 @@ export function refineInverseSyncTarget(
       : null;
 
   const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
+  const localDeclaredLengths = extractDeclaredLengthMacros(
+    lines,
+    displayBlock ? displayBlock.endLine : Math.min(lineCount, baseLine + 2),
+  );
+  const effectiveDeclaredLengths =
+    opts?.declaredLengthMacros && opts.declaredLengthMacros.size > 0
+      ? new Set([...localDeclaredLengths, ...opts.declaredLengthMacros])
+      : localDeclaredLengths;
   const displayBlockAnalysis = displayBlock
     ? analyzeDisplayMathBlock(lines, displayBlock.startLine, displayBlock.endLine, {
         envName: displayBlock.envName,
+        declaredLengthMacros: effectiveDeclaredLengths,
       })
     : null;
+  const blockHasMultiAlignmentColumns =
+    displayBlock && displayBlockAnalysis
+      ? displayBlockHasMultiAlignmentColumns(lines, displayBlock, displayBlockAnalysis)
+      : false;
   const isLineNonBody = (ln: number): boolean =>
     displayBlockAnalysis?.byLine.get(ln)?.isNonBody ?? isNonBodyDisplayLine(lines[ln - 1] ?? '');
   const displayLogicalRows = displayBlock
@@ -7086,6 +7734,26 @@ export function refineInverseSyncTarget(
   const uVpX = uPt.x;
   const uVpY = uPt.y;
   const unrotPageData = hasRotation ? toUnrotatedPageData(pageTextData) : pageTextData;
+  const unrotVisualLines = groupSpansIntoLines(filterDecorativePdfSpans(unrotPageData.spans));
+  const pageColSplitX = detectPageColumnSplitX(
+    unrotVisualLines.map((vl) =>
+      vl.spans.map((s) => ({
+        left: s.left,
+        right: s.left + Math.max(0, s.width),
+        text: s.str,
+      })),
+    ),
+    unrotPageData.viewportWidth,
+    displayBlockAnalysis?.explicitTagLabels,
+  );
+  const filterItemsToCol = <T extends { left: number; width: number }>(
+    items: ReadonlyArray<T>,
+    targetX: number,
+  ): T[] => {
+    if (pageColSplitX === null) return [...items];
+    const targetLeft = targetX < pageColSplitX;
+    return items.filter((it) => (it.left + it.width * 0.5 < pageColSplitX) === targetLeft);
+  };
 
   let hasMathInWindow = displayBlock !== null;
   if (!hasMathInWindow) {
@@ -7127,6 +7795,10 @@ export function refineInverseSyncTarget(
             )
           : true,
         literalParenTags: scopedLiteralParenTags,
+        multiChunkLiteralParenTags:
+          displayBlockAnalysis && displayBlockAnalysis.literalParenTags.size > 0
+            ? displayBlockAnalysis.literalParenTags
+            : undefined,
         explicitTagLabels:
           displayBlockAnalysis && displayBlockAnalysis.explicitTagLabels.size > 0
             ? displayBlockAnalysis.explicitTagLabels
@@ -7210,11 +7882,33 @@ export function refineInverseSyncTarget(
 
   const tokensByLine = new Map<number, SourceToken[]>();
   const windowTokens: SourceToken[] = [];
+  const adjacentProseTokens: SourceToken[] = [];
+  const nonDisplayProseTokens: SourceToken[] = [];
+
   for (let ln = minLine; ln <= maxLine; ln++) {
     const lineText = lines[ln - 1] ?? '';
     const lineInDisplayMath = Boolean(
       displayBlock && ln >= displayBlock.startLine && ln <= displayBlock.endLine,
     );
+    if (lineInDisplayMath) {
+      const proseRanges = displayBlockAnalysis?.byLine.get(ln)?.proseRanges;
+      if (proseRanges && proseRanges.length > 0) {
+        const proseChars = Array.from({ length: lineText.length }, () => ' ');
+        for (const pr of proseRanges) {
+          const hi = Math.min(lineText.length, pr.endCol);
+          for (let c = Math.max(0, pr.startCol); c < hi; c++) {
+            proseChars[c] = lineText[c];
+          }
+        }
+        const adjToks = tokenizeLatexLine(proseChars.join(''), ln, {
+          includeMathSymbols: true,
+          mathMode: false,
+          initialInMath: false,
+          declaredLengthMacros: effectiveDeclaredLengths,
+        });
+        adjacentProseTokens.push(...adjToks);
+      }
+    }
     if (lineInDisplayMath && isLineNonBody(ln)) {
       tokensByLine.set(ln, []);
       continue;
@@ -7230,8 +7924,11 @@ export function refineInverseSyncTarget(
             includeMathSymbols: true,
             mathMode: lineInDisplayMath,
             initialInMath: Boolean(lineInDisplayMath && displayBlock && ln > displayBlock.startLine),
+            declaredLengthMacros: effectiveDeclaredLengths,
           }
-        : undefined,
+        : effectiveDeclaredLengths.size > 0
+          ? { declaredLengthMacros: effectiveDeclaredLengths }
+          : undefined,
     );
     if (lineInDisplayMath) {
       const bodySegs = displayBlockAnalysis?.byLine.get(ln)?.segments.filter((s) => s.hasBody);
@@ -7240,22 +7937,35 @@ export function refineInverseSyncTarget(
           bodySegs.some((s) => tok.startCol >= s.startCol && tok.startCol < s.endCol),
         );
       }
+    } else {
+      nonDisplayProseTokens.push(...lineTokens);
     }
     tokensByLine.set(ln, lineTokens);
     windowTokens.push(...lineTokens);
   }
 
-  const rowBands = hasMathInWindow
+  const clickedMathTok = clickedWord as PdfMathToken;
+  const expandedAllTokens = hasMathInWindow
+    ? expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
+        keepWordIdx: clickedWord.wordIndex,
+      })
+    : null;
+  const clickedTokCenter = clickedWord.left + clickedWord.width * 0.5;
+  const scopeMathToClickedCol =
+    !clickedMathTok.isEquationTag &&
+    pageColSplitX !== null &&
+    displayBlock !== null &&
+    !blockHasMultiAlignmentColumns;
+  const rowBands = expandedAllTokens
     ? clusterMathRowBands(
-        expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
-          keepWordIdx: clickedWord.wordIndex,
-        }),
+        scopeMathToClickedCol
+          ? filterItemsToCol(expandedAllTokens, clickedTokCenter)
+          : expandedAllTokens,
       )
     : null;
-  const clickedMathTok = clickedWord as PdfMathToken;
 
   // Clicking a right/left margin equation number (e.g. (1), (2), (3)) jumps to that equation row
-  if (hasMathInWindow && clickedMathTok.isEquationTag && rowBands) {
+  if (hasMathInWindow && clickedMathTok.isEquationTag && expandedAllTokens && rowBands) {
     const isTagGeometricallyLinkedToBand = (tag: PdfMathToken, b: MathRowBand): boolean => {
       const tagTop = tag.top;
       const tagBottom = tag.top + tag.height;
@@ -7283,25 +7993,6 @@ export function refineInverseSyncTarget(
       Math.abs(b.baselineY - tag.baselineY) +
       Math.abs((b.top + b.bottom) * 0.5 - (tag.top + tag.height * 0.5)) * 0.5;
 
-    const otherTags = (words as PdfMathToken[]).filter(
-      (t) => t.isEquationTag && !isSameMathToken(t, clickedMathTok),
-    );
-    let tagBand: MathRowBand | null = null;
-    let bestTagDist = Number.POSITIVE_INFINITY;
-    for (const b of rowBands) {
-      if (!isTagGeometricallyLinkedToBand(clickedMathTok, b)) continue;
-      const dist = tagBandDist(clickedMathTok, b);
-      const claimedCloserByOther = otherTags.some(
-        (other) =>
-          isTagGeometricallyLinkedToBand(other, b) &&
-          tagBandDist(other, b) + 1.5 < dist,
-      );
-      if (claimedCloserByOther) continue;
-      if (dist < bestTagDist) {
-        bestTagDist = dist;
-        tagBand = b;
-      }
-    }
     const filterTagBandToFormulaSide = (
       bandTokens: ReadonlyArray<PdfMathToken>,
       tagTok: PdfMathToken,
@@ -7312,48 +8003,16 @@ export function refineInverseSyncTarget(
       if (leftSide.length === 0 || rightSide.length === 0) {
         return [...bandTokens];
       }
-      const rowsForScore =
-        displayLogicalRows.length > 0
-          ? displayLogicalRows
-          : Array.from(tokensByLine.keys()).map((ln, idx) => ({
-              rowIndex: idx,
-              lines: [ln],
-              segments: [{ line: ln, startCol: 0, endCol: (lines[ln - 1] ?? '').length }],
-              representativeLine: ln,
-            }));
-      const maxScoreFor = (side: ReadonlyArray<PdfMathToken>): number => {
-        let best = 0;
-        for (const row of rowsForScore) {
-          const s = scoreMathRowAgainstLine(side, collectDisplayRowTokens(row, tokensByLine));
-          if (s > best) best = s;
-        }
-        return best;
-      };
-      const leftScore = maxScoreFor(leftSide);
-      const rightScore = maxScoreFor(rightSide);
-      if (Math.abs(leftScore - rightScore) > 1e-6) {
-        return leftScore > rightScore ? leftSide : rightSide;
+      const splitRef =
+        pageColSplitX ??
+        (Number.isFinite(unrotPageData.viewportWidth) && unrotPageData.viewportWidth > 0
+          ? unrotPageData.viewportWidth * 0.5
+          : Number.NaN);
+      if (Number.isFinite(splitRef)) {
+        return tagCenter < splitRef ? leftSide : rightSide;
       }
       return [...bandTokens];
     };
-    const rowTokens: PdfMathToken[] = tagBand
-      ? filterTagBandToFormulaSide(tagBand.tokens, clickedMathTok)
-      : [];
-
-    const ordinalResult =
-      tagBand && rowBands
-        ? computeDisplayBandOrdinalMap(
-            rowBands,
-            tagBand,
-            displayLogicalRows,
-            tokensByLine,
-            opts?.pageDisplayLines,
-          )
-        : null;
-    const ordinalMap = ordinalResult?.ordinalMap ?? null;
-    const constrainedLines = ordinalResult?.constrainedLines ?? null;
-    const effectiveTagLines =
-      constrainedLines ?? ordinalResult?.pageLines ?? displayPageHintLines;
 
     const candStart = displayBlock ? displayBlock.startLine : minLine;
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
@@ -7373,99 +8032,203 @@ export function refineInverseSyncTarget(
           return singleRows;
         })();
     const clickedTagNorm = normalizeEquationTagText(clickedMathTok.text);
-    const scanTagRange = (
-      limitSet: ReadonlySet<number> | null,
-    ): {
-      row: DisplayMathLogicalRow | null;
-      rawRowScore: number;
-      maxRawRowScore: number;
-      tiedCount: number;
-      pickedHasExplicitTagMatch: boolean;
-      explicitTagMatchCount: number;
-    } => {
-      let picked: DisplayMathLogicalRow | null = null;
-      let pickedRawRowScore = 0;
-      let maxRawRowScore = 0;
-      let bestRowScore = -1;
-      let bestDist = Number.POSITIVE_INFINITY;
-      let tiedCount = 0;
-      let pickedHasExplicitTagMatch = false;
-      let explicitTagMatchCount = 0;
-      for (const row of tagCandidateRows) {
-        if (limitSet && !row.lines.some((ln) => limitSet.has(ln))) continue;
-        const rowToks = collectDisplayRowTokens(row, tokensByLine);
-        const rawRowScore = scoreMathRowAgainstLine(rowTokens, rowToks);
-        if (rawRowScore > maxRawRowScore) {
-          maxRawRowScore = rawRowScore;
-        }
-        const inEffective = Boolean(
-          effectiveTagLines && row.lines.some((ln) => effectiveTagLines.has(ln)),
+
+    const solveForTagBands = (
+      activeBands: ReadonlyArray<MathRowBand>,
+      activeOtherTags: ReadonlyArray<PdfMathToken>,
+    ) => {
+      let tagBand: MathRowBand | null = null;
+      let bestTagDist = Number.POSITIVE_INFINITY;
+      for (const b of activeBands) {
+        if (!isTagGeometricallyLinkedToBand(clickedMathTok, b)) continue;
+        const dist = tagBandDist(clickedMathTok, b);
+        const claimedCloserByOther = activeOtherTags.some(
+          (other) =>
+            isTagGeometricallyLinkedToBand(other, b) &&
+            tagBandDist(other, b) + 1.5 < dist,
         );
-        const ordWeight =
-          ordinalResult?.ordinalByRowIndex?.get(row.rowIndex) ??
-          (ordinalMap ? Math.max(...row.lines.map((ln) => ordinalMap.get(ln) ?? 0)) : 0);
-        const hasExplicitTagMatch = Boolean(
-          clickedTagNorm && row.explicitTagLabels?.has(clickedTagNorm),
-        );
-        if (hasExplicitTagMatch) {
-          explicitTagMatchCount += 1;
-        }
-        const rowScore =
-          rawRowScore +
-          (inEffective ? 0.3 : 0) +
-          ordWeight * 0.15 +
-          (hasExplicitTagMatch ? 0.5 : 0);
-        const dist = Math.min(...row.lines.map((ln) => Math.abs(ln - baseLine)));
-        if (picked === null || rowScore > bestRowScore + 1e-6) {
-          picked = row;
-          pickedRawRowScore = rawRowScore;
-          bestRowScore = rowScore;
-          bestDist = dist;
-          tiedCount = 1;
-          pickedHasExplicitTagMatch = hasExplicitTagMatch;
-        } else if (Math.abs(rowScore - bestRowScore) <= 1e-6) {
-          tiedCount += 1;
-          if (dist < bestDist) {
-            picked = row;
-            pickedRawRowScore = rawRowScore;
-            bestDist = dist;
-            pickedHasExplicitTagMatch = hasExplicitTagMatch;
-          }
+        if (claimedCloserByOther) continue;
+        if (dist < bestTagDist) {
+          bestTagDist = dist;
+          tagBand = b;
         }
       }
+
+      const rowTokens: PdfMathToken[] = tagBand
+        ? filterTagBandToFormulaSide(tagBand.tokens, clickedMathTok)
+        : [];
+
+      const ordinalResult = tagBand
+        ? computeDisplayBandOrdinalMap(
+            activeBands,
+            tagBand,
+            displayLogicalRows,
+            tokensByLine,
+            opts?.pageDisplayLines,
+          )
+        : null;
+      const ordinalMap = ordinalResult?.ordinalMap ?? null;
+      const constrainedLines = ordinalResult?.constrainedLines ?? null;
+      const effectiveTagLines =
+        constrainedLines ?? ordinalResult?.pageLines ?? displayPageHintLines;
+
+      const scanTagRange = (
+        limitSet: ReadonlySet<number> | null,
+      ): {
+        row: DisplayMathLogicalRow | null;
+        rawRowScore: number;
+        maxRawRowScore: number;
+        tiedCount: number;
+        pickedHasExplicitTagMatch: boolean;
+        explicitTagMatchCount: number;
+      } => {
+        let picked: DisplayMathLogicalRow | null = null;
+        let pickedRawRowScore = 0;
+        let maxRawRowScore = 0;
+        let bestRowScore = -1;
+        let bestDist = Number.POSITIVE_INFINITY;
+        let tiedCount = 0;
+        let pickedHasExplicitTagMatch = false;
+        let explicitTagMatchCount = 0;
+        for (const row of tagCandidateRows) {
+          if (limitSet && !row.lines.some((ln) => limitSet.has(ln))) continue;
+          const rowToks = collectDisplayRowTokens(row, tokensByLine);
+          const rawRowScore = scoreMathRowAgainstLine(rowTokens, rowToks);
+          if (rawRowScore > maxRawRowScore) {
+            maxRawRowScore = rawRowScore;
+          }
+          const inEffective = Boolean(
+            effectiveTagLines && row.lines.some((ln) => effectiveTagLines.has(ln)),
+          );
+          const ordWeight =
+            ordinalResult?.ordinalByRowIndex?.get(row.rowIndex) ??
+            (ordinalMap ? Math.max(...row.lines.map((ln) => ordinalMap.get(ln) ?? 0)) : 0);
+          const hasExplicitTagMatch = Boolean(
+            clickedTagNorm && row.explicitTagLabels?.has(clickedTagNorm),
+          );
+          if (hasExplicitTagMatch) {
+            explicitTagMatchCount += 1;
+          }
+          const rowScore =
+            rawRowScore +
+            (inEffective ? 0.3 : 0) +
+            ordWeight * 0.15 +
+            (hasExplicitTagMatch ? 0.5 : 0);
+          const dist = Math.min(...row.lines.map((ln) => Math.abs(ln - baseLine)));
+          if (picked === null || rowScore > bestRowScore + 1e-6) {
+            picked = row;
+            pickedRawRowScore = rawRowScore;
+            bestRowScore = rowScore;
+            bestDist = dist;
+            tiedCount = 1;
+            pickedHasExplicitTagMatch = hasExplicitTagMatch;
+          } else if (Math.abs(rowScore - bestRowScore) <= 1e-6) {
+            tiedCount += 1;
+            if (dist < bestDist) {
+              picked = row;
+              pickedRawRowScore = rawRowScore;
+              bestDist = dist;
+              pickedHasExplicitTagMatch = hasExplicitTagMatch;
+            }
+          }
+        }
+        return {
+          row: picked,
+          rawRowScore: pickedRawRowScore,
+          maxRawRowScore,
+          tiedCount,
+          pickedHasExplicitTagMatch,
+          explicitTagMatchCount,
+        };
+      };
+
+      let tagScan =
+        effectiveTagLines && effectiveTagLines.size > 0
+          ? scanTagRange(effectiveTagLines)
+          : {
+              row: null,
+              rawRowScore: 0,
+              maxRawRowScore: 0,
+              tiedCount: 0,
+              pickedHasExplicitTagMatch: false,
+              explicitTagMatchCount: 0,
+            };
+      let usedOutsideConstraint = false;
+      if (tagScan.row === null) {
+        tagScan = scanTagRange(null);
+        if (
+          tagScan.row !== null &&
+          effectiveTagLines &&
+          effectiveTagLines.size > 0 &&
+          !tagScan.row.lines.some((ln) => effectiveTagLines.has(ln))
+        ) {
+          usedOutsideConstraint = true;
+        }
+      }
+
+      const uniqueExplicitTagMatch =
+        tagScan.pickedHasExplicitTagMatch && tagScan.explicitTagMatchCount === 1;
+      const tagRowAmbiguous = uniqueExplicitTagMatch
+        ? tagScan.tiedCount >= 2 || tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6
+        : Boolean(ordinalResult?.ambiguousRow) ||
+          tagScan.tiedCount >= 2 ||
+          tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6;
+
       return {
-        row: picked,
-        rawRowScore: pickedRawRowScore,
-        maxRawRowScore,
-        tiedCount,
-        pickedHasExplicitTagMatch,
-        explicitTagMatchCount,
+        tagBand,
+        rowTokens,
+        effectiveTagLines,
+        tagScan,
+        usedOutsideConstraint,
+        tagRowAmbiguous,
       };
     };
 
-    let tagScan =
-      effectiveTagLines && effectiveTagLines.size > 0
-        ? scanTagRange(effectiveTagLines)
-        : {
-            row: null,
-            rawRowScore: 0,
-            maxRawRowScore: 0,
-            tiedCount: 0,
-            pickedHasExplicitTagMatch: false,
-            explicitTagMatchCount: 0,
-          };
-    let usedOutsideConstraint = false;
-    if (tagScan.row === null) {
-      tagScan = scanTagRange(null);
-      if (
-        tagScan.row !== null &&
-        effectiveTagLines &&
-        effectiveTagLines.size > 0 &&
-        !tagScan.row.lines.some((ln) => effectiveTagLines.has(ln))
-      ) {
-        usedOutsideConstraint = true;
+    const allOtherTags = (words as PdfMathToken[]).filter(
+      (t) => t.isEquationTag && !isSameMathToken(t, clickedMathTok),
+    );
+    let chosenTagSolution =
+      pageColSplitX !== null
+        ? solveForTagBands(
+            clusterMathRowBands(filterItemsToCol(expandedAllTokens, clickedTokCenter)),
+            filterItemsToCol(allOtherTags, clickedTokCenter),
+          )
+        : solveForTagBands(rowBands, allOtherTags);
+
+    if (
+      pageColSplitX !== null &&
+      blockHasMultiAlignmentColumns &&
+      unrotPageData.viewportWidth > 0 &&
+      Math.abs(clickedTokCenter - pageColSplitX) >= unrotPageData.viewportWidth * 0.22
+    ) {
+      const fullSolution = solveForTagBands(rowBands, allOtherTags);
+      if (fullSolution.tagBand && fullSolution.tagScan.row !== null) {
+        const oppSideTokens = fullSolution.tagBand.tokens.filter(
+          (t) =>
+            (t.left + t.width * 0.5 < pageColSplitX) !==
+            (clickedTokCenter < pageColSplitX),
+        );
+        const oppRowScore =
+          oppSideTokens.length > 0
+            ? scoreMathRowAgainstLine(
+                oppSideTokens,
+                collectDisplayRowTokens(fullSolution.tagScan.row, tokensByLine),
+              )
+            : 0;
+        if (
+          oppRowScore > 0.25 &&
+          fullSolution.tagScan.rawRowScore > chosenTagSolution.tagScan.rawRowScore + 0.05 &&
+          (chosenTagSolution.tagScan.row === null ||
+            fullSolution.tagScan.row === chosenTagSolution.tagScan.row ||
+            (chosenTagSolution.tagRowAmbiguous && !fullSolution.tagRowAmbiguous))
+        ) {
+          chosenTagSolution = fullSolution;
+        }
       }
     }
+
+    const { tagScan, rowTokens, effectiveTagLines, usedOutsideConstraint, tagRowAmbiguous } =
+      chosenTagSolution;
 
     if (tagScan.row !== null) {
       const bestRow = tagScan.row;
@@ -7486,8 +8249,6 @@ export function refineInverseSyncTarget(
         evidence.rowActiveLen + evidence.lineActiveLen > 0
           ? (2 * evidence.matchedCount) / (evidence.rowActiveLen + evidence.lineActiveLen)
           : 0;
-      const uniqueExplicitTagMatch =
-        tagScan.pickedHasExplicitTagMatch && tagScan.explicitTagMatchCount === 1;
       const lexicalRowEvidence =
         rowTokens.length > 0 &&
         tagScan.rawRowScore >= 0.45 &&
@@ -7496,11 +8257,6 @@ export function refineInverseSyncTarget(
         (Math.max(evidence.rowActiveLen, evidence.lineActiveLen) < 2 ||
           evidence.matchedCount >= 2);
       const hasRowEvidence = lexicalRowEvidence;
-      const tagRowAmbiguous = uniqueExplicitTagMatch
-        ? tagScan.tiedCount >= 2 || tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6
-        : Boolean(ordinalResult?.ambiguousRow) ||
-          tagScan.tiedCount >= 2 ||
-          tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6;
       const tagExact = hasRowEvidence && !tagRowAmbiguous && !usedOutsideConstraint;
       return {
         line: bestLn,
@@ -7929,10 +8685,13 @@ export function refineInverseSyncTarget(
         clickedSubAtom = atom;
       }
     }
+    const atomExpandedTokens = expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
+      forceExpandWordIdx: clickedMathTok.wordIndex,
+    });
     const atomRowBands = clusterMathRowBands(
-      expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
-        forceExpandWordIdx: clickedMathTok.wordIndex,
-      }),
+      scopeMathToClickedCol
+        ? filterItemsToCol(atomExpandedTokens, clickedTokCenter)
+        : atomExpandedTokens,
     );
     const atomEval = evaluateCandidate(clickedSubAtom, atomRowBands, null);
 
@@ -7981,6 +8740,206 @@ export function refineInverseSyncTarget(
     chosenEval.word === clickedWord
       ? baseGeom
       : buildClickedGeometry(chosenEval.word, chosenEval.charIdx);
+
+  const computeInverseCursorCol = (
+    tok: SourceToken,
+    activeWord: PdfWord,
+    activeCharIdx: number,
+    activeHyphen: PdfWord | null,
+    partnerSource: ReadonlyArray<PdfWord>,
+  ): number => {
+    const wordGraphemeLen = (w: PdfWord): number => Math.max(1, w.charXs.length - 1);
+    let col: number;
+    if (tok.kind === 'macro') {
+      col = tok.startCol;
+    } else if (
+      activeHyphen?.splitJoinedNorm &&
+      tok.norm === activeHyphen.splitJoinedNorm &&
+      tok.norm !== activeHyphen.norm &&
+      activeHyphen.splitPartnerIndex !== undefined &&
+      activeHyphen.splitPrefixLen !== undefined
+    ) {
+      const partner = partnerSource[activeHyphen.splitPartnerIndex];
+      const activeLen = wordGraphemeLen(activeHyphen);
+      const partnerLen = partner ? wordGraphemeLen(partner) : 0;
+      const totalJoinedLen = partner
+        ? activeHyphen.endsWithHyphen
+          ? activeLen + partnerLen
+          : partnerLen + activeLen
+        : Math.max(1, activeHyphen.splitPrefixLen + activeLen);
+      const joinedRenderedIdx = activeHyphen.endsWithHyphen
+        ? activeCharIdx
+        : activeHyphen.splitPrefixLen + activeCharIdx;
+      const snapEnd = Boolean(activeHyphen.endsWithHyphen && activeCharIdx >= activeLen);
+      col = renderedCharIdxToSourceCol(tok, joinedRenderedIdx, totalJoinedLen, snapEnd);
+    } else {
+      col = renderedCharIdxToSourceCol(tok, activeCharIdx, wordGraphemeLen(activeWord));
+    }
+    return Math.max(tok.startCol, Math.min(tok.endCol, col));
+  };
+
+  // Evaluate prose adjacent to display delimiters (e.g. `\[\opaqueMacro\] See item 2.`) independently
+  // from display formula matching so prose clicks still resolve cleanly without leaking into formulas.
+  if (adjacentProseTokens.length > 0 && !clickedMathTok.isEquationTag && displayBlock) {
+    if (!proseWordsCache) {
+      proseWordsCache = buildPdfTextWords(unrotPageData);
+    }
+    const clickedProseWord = findClickedPdfWord(proseWordsCache, uVpX, uVpY);
+    if (clickedProseWord) {
+      const proseCenter = clickedProseWord.left + clickedProseWord.width * 0.5;
+      const sameLineProseWords = proseWordsCache
+        .filter(
+          (w) =>
+            w.lineIndex === clickedProseWord.lineIndex &&
+            (pageColSplitX === null ||
+              (w.left + w.width * 0.5 < pageColSplitX) === (proseCenter < pageColSplitX)),
+        )
+        .sort((a, b) => a.left - b.left);
+      const pIdx = sameLineProseWords.indexOf(clickedProseWord);
+      const proseLeftNorms: string[] = [];
+      if (pIdx > 0 && !clickedProseWord.gutterBefore) {
+        for (let i = pIdx - 1; i >= 0 && proseLeftNorms.length < 3; i--) {
+          proseLeftNorms.push(sameLineProseWords[i].norm);
+          if (sameLineProseWords[i].gutterBefore) break;
+        }
+      }
+      const proseRightNorms: string[] = [];
+      if (pIdx >= 0) {
+        for (
+          let i = pIdx + 1;
+          i < sameLineProseWords.length && proseRightNorms.length < 3;
+          i++
+        ) {
+          if (sameLineProseWords[i].gutterBefore) break;
+          proseRightNorms.push(sameLineProseWords[i].norm);
+        }
+      }
+
+      const proseEvalTokens = [...adjacentProseTokens, ...nonDisplayProseTokens].sort(
+        (a, b) => (a.line ?? 0) - (b.line ?? 0) || a.startCol - b.startCol,
+      );
+      const collectSameRegionProseNeighbors = (idx: number, direction: -1 | 1): string[] => {
+        const originTok = proseEvalTokens[idx];
+        const originLine = originTok.line ?? baseLine;
+        const originRanges = displayBlockAnalysis?.byLine.get(originLine)?.proseRanges;
+        const originSplitRange =
+          originRanges && originRanges.length >= 2
+            ? originRanges.find((r) => originTok.startCol >= r.startCol && originTok.startCol < r.endCol)
+            : undefined;
+        const norms: string[] = [];
+        for (
+          let i = idx + direction, steps = 0;
+          i >= 0 && i < proseEvalTokens.length && steps < 6 && norms.length < 5;
+          i += direction, steps++
+        ) {
+          const candTok = proseEvalTokens[i];
+          const candLine = candTok.line ?? originLine;
+          if (originSplitRange) {
+            if (candLine === originLine) {
+              if (candTok.startCol < originSplitRange.startCol || candTok.startCol >= originSplitRange.endCol) {
+                break;
+              }
+            } else if (originSplitRange.startCol === 0 ? candLine > originLine : candLine < originLine) {
+              break;
+            }
+          }
+          const sameLineOrPostDisplayContinuation =
+            candLine === originLine ||
+            (originLine >= displayBlock.endLine &&
+              candLine >= displayBlock.endLine &&
+              candLine !== displayBlock.startLine) ||
+            (originLine <= displayBlock.startLine &&
+              candLine <= displayBlock.startLine &&
+              candLine !== displayBlock.endLine);
+          if (!sameLineOrPostDisplayContinuation) break;
+          if (candTok.kind !== 'macro' && candTok.norm.length > 0) {
+            norms.push(candTok.norm);
+          }
+        }
+        return norms;
+      };
+
+      const activeClickedProse = clickedProseWord.splitJoinedNorm
+        ? { norm: clickedProseWord.norm, splitJoinedNorm: clickedProseWord.splitJoinedNorm }
+        : { norm: clickedProseWord.norm };
+      let bestProseTok: SourceToken | null = null;
+      let bestProseScore = -1;
+      let bestProseBaseScore = 0;
+      let bestProseContextScore = 0;
+
+      for (let idx = 0; idx < proseEvalTokens.length; idx++) {
+        const tok = proseEvalTokens[idx];
+        if (tok.kind === 'macro' || !tok.norm) continue;
+        const base = scoreBaseTokenPair(tok, activeClickedProse, false);
+        if (base === 0) continue;
+        const srcLeft = collectSameRegionProseNeighbors(idx, -1);
+        const srcRight = collectSameRegionProseNeighbors(idx, 1);
+        const contextScore =
+          scoreContextAlignment(proseLeftNorms, srcLeft, [35, 20, 10], false) +
+          scoreContextAlignment(proseRightNorms, srcRight, [35, 20, 10], false);
+        const tokLine = tok.line ?? baseLine;
+        const delta = Math.abs(tokLine - baseLine);
+        const lineBonus = delta === 0 ? 25 : delta === 1 ? 10 : 0;
+        const total = base + contextScore + lineBonus;
+        if (total > bestProseScore + 1e-6) {
+          bestProseTok = tok;
+          bestProseScore = total;
+          bestProseBaseScore = base;
+          bestProseContextScore = contextScore;
+        }
+      }
+
+      const clickedLineLooksLikeMath = (words as PdfMathToken[]).some(
+        (t) =>
+          !t.isEquationTag &&
+          Math.abs(t.baselineY - clickedProseWord.baselineY) <= 6 &&
+          (pageColSplitX === null ||
+            (t.left + t.width * 0.5 < pageColSplitX) === (proseCenter < pageColSplitX)) &&
+          (STRONG_MATH_LINE_SYMBOLS.has(t.rawSym ?? '') ||
+            STRONG_MATH_LINE_SYMBOLS.has(t.text)),
+      );
+      const isUnambiguousProseWord =
+        clickedProseWord.norm.length >= 2 &&
+        /^[a-z]+$/i.test(clickedProseWord.norm) &&
+        !MATH_WORD_OPERATORS.has(clickedProseWord.norm);
+      const proseRegionValid =
+        bestProseTok !== null &&
+        bestProseScore >= 65 &&
+        (bestProseContextScore >= 20 ||
+          (bestProseBaseScore >= 70 && isUnambiguousProseWord && !clickedLineLooksLikeMath));
+      const formulaHasLexical =
+        chosenEval.bestTok !== null &&
+        chosenEval.bestScore >= 65 &&
+        chosenEval.bestTok.kind !== 'macro';
+
+      if (
+        proseRegionValid &&
+        bestProseTok !== null &&
+        (!formulaHasLexical ||
+          (bestProseContextScore > chosenEval.bestContextScore &&
+            bestProseScore > chosenEval.bestScore))
+      ) {
+        const proseCharIdx = closestCharIdxFor(clickedProseWord);
+        const proseGeom = buildClickedGeometry(clickedProseWord, proseCharIdx);
+        const proseHyphen = clickedProseWord.splitJoinedNorm ? clickedProseWord : null;
+        return {
+          line: bestProseTok.line ?? baseLine,
+          fromCol: bestProseTok.startCol,
+          toCol: bestProseTok.endCol,
+          cursorCol: computeInverseCursorCol(
+            bestProseTok,
+            clickedProseWord,
+            proseCharIdx,
+            proseHyphen,
+            proseWordsCache,
+          ),
+          matchedWord: true,
+          matchQuality: bestProseBaseScore >= 70 ? 'exact' : 'context',
+          ...proseGeom,
+        };
+      }
+    }
+  }
 
   if (windowTokens.length === 0) {
     return collapsedFallbackFor(
@@ -8051,47 +9010,13 @@ export function refineInverseSyncTarget(
     const activeWord = chosenEval.word;
     const activeCharIdx = chosenEval.charIdx;
     const activeHyphen = activeWord === clickedWord ? hyphenProseWord : null;
-    const wordGraphemeLen = (w: PdfWord): number => Math.max(1, w.charXs.length - 1);
-
-    let cursorCol: number;
-    if (bestTok.kind === 'macro') {
-      cursorCol = bestTok.startCol;
-    } else if (
-      activeHyphen?.splitJoinedNorm &&
-      bestTok.norm === activeHyphen.splitJoinedNorm &&
-      bestTok.norm !== activeHyphen.norm &&
-      activeHyphen.splitPartnerIndex !== undefined &&
-      activeHyphen.splitPrefixLen !== undefined
-    ) {
-      const partnerSource = proseWordsCache ?? words;
-      const partner = partnerSource[activeHyphen.splitPartnerIndex];
-      const activeLen = wordGraphemeLen(activeHyphen);
-      const partnerLen = partner ? wordGraphemeLen(partner) : 0;
-      const totalJoinedLen = partner
-        ? activeHyphen.endsWithHyphen
-          ? activeLen + partnerLen
-          : partnerLen + activeLen
-        : Math.max(1, activeHyphen.splitPrefixLen + activeLen);
-      const joinedRenderedIdx = activeHyphen.endsWithHyphen
-        ? activeCharIdx
-        : activeHyphen.splitPrefixLen + activeCharIdx;
-      const snapEnd = Boolean(
-        activeHyphen.endsWithHyphen && activeCharIdx >= activeLen,
-      );
-      cursorCol = renderedCharIdxToSourceCol(
-        bestTok,
-        joinedRenderedIdx,
-        totalJoinedLen,
-        snapEnd,
-      );
-    } else {
-      cursorCol = renderedCharIdxToSourceCol(
-        bestTok,
-        activeCharIdx,
-        wordGraphemeLen(activeWord),
-      );
-    }
-    cursorCol = Math.max(bestTok.startCol, Math.min(bestTok.endCol, cursorCol));
+    const cursorCol = computeInverseCursorCol(
+      bestTok,
+      activeWord,
+      activeCharIdx,
+      activeHyphen,
+      proseWordsCache ?? words,
+    );
 
     const isExactLexical =
       bestTok.kind !== 'macro' &&

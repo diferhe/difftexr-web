@@ -70,6 +70,7 @@ import {
   collectDisplayMathLogicalRows,
   displayBlockCanHaveTags,
   extractDeclaredLengthMacros,
+  extractProjectDeclaredLengthMacros,
   filterDecorativePdfSpans,
   findEnclosingDisplayMathBlock,
   isNonBodyDisplayLine,
@@ -9791,4 +9792,351 @@ test('synctex-text: Round-16 review fixes (#1, #2, #3)', () => {
   ]) {
     assert.equal(extractDeclaredLengthMacros(nonDeclLines).has('alpha'), false);
   }
+});
+
+test('synctex-text: Round-17 review fixes (#1, #2, #3)', () => {
+  // #1a: Cross-column lexical stealing cannot misroute left-col or right-col tags
+  const twoColStealSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  A &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const twoColStealPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 260, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A = 2 + 3', left: 340, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invLeftColTagNoSteal = refineInverseSyncTarget(
+    twoColStealPage,
+    268,
+    105,
+    twoColStealSrc,
+    1,
+  );
+  assert.equal(invLeftColTagNoSteal.line, 2);
+  assert.equal(
+    '  x &= 1 \\tag{A} \\\\'.slice(invLeftColTagNoSteal.fromCol, invLeftColTagNoSteal.toCol),
+    'x',
+  );
+  assert.equal(invLeftColTagNoSteal.matchQuality, 'exact');
+
+  // Even when row 1 is an opaque macro rendering y = 9, right-col `A = 2 + 3` cannot steal `(A)` onto row 2
+  const twoColMacroStealSrc = [
+    '\\begin{align}',
+    '  \\opaqueMacro \\tag{A} \\\\',
+    '  A &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const twoColMacroStealPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 260, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A = 2 + 3', left: 340, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invMacroTagNoSteal = refineInverseSyncTarget(
+    twoColMacroStealPage,
+    268,
+    105,
+    twoColMacroStealSrc,
+    1,
+  );
+  assert.equal(invMacroTagNoSteal.line, 2);
+  assert.equal(invMacroTagNoSteal.matchQuality, 'context');
+
+  // Tight \columnsep = 16pt still separates left and right columns cleanly
+  const tightSepPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 274, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A = 2 + 3', left: 306, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invTightSep = refineInverseSyncTarget(tightSepPage, 282, 105, twoColStealSrc, 1);
+  assert.equal(invTightSep.line, 2);
+  assert.equal(invTightSep.matchQuality, 'exact');
+
+  // Mirror: right-column leqno (A) + x = 1 with left-column A = 2 + 3 on the same baseline
+  const rightColLeqnoStealPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'A = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 320, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'x = 1', left: 390, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2 + 3', left: 390, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invRightLeqnoNoSteal = refineInverseSyncTarget(
+    rightColLeqnoStealPage,
+    328,
+    105,
+    twoColStealSrc,
+    1,
+  );
+  assert.equal(invRightLeqnoNoSteal.line, 2);
+  assert.equal(
+    '  x &= 1 \\tag{A} \\\\'.slice(invRightLeqnoNoSteal.fromCol, invRightLeqnoNoSteal.toCol),
+    'x',
+  );
+  assert.equal(invRightLeqnoNoSteal.matchQuality, 'exact');
+
+  // #1b: Isolated (2) in right col (both outer margin x=530 and inner margin x=320, with/without right-col body)
+  // never causes left-col leqno (A) to be suppressed to formula text
+  const leftLeqnoSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  A &= 2',
+    '\\end{align}',
+  ].join('\n');
+  for (const rightColTagX of [530, 320]) {
+    for (const includeRightBody of [false, true]) {
+      const spans = [
+        { str: '(A)', left: 40, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+        { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+        { str: '(2)', left: rightColTagX, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+        { str: 'A = 2', left: 100, top: 130, width: 30, height: 10, baselineY: 138, hasEOL: true },
+      ];
+      if (includeRightBody) {
+        spans.push({
+          str: 'y = 3',
+          left: 420,
+          top: 130,
+          width: 30,
+          height: 10,
+          baselineY: 138,
+          hasEOL: true,
+        });
+      }
+      const page = { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans };
+      const toks = buildPdfMathTokens(page, true, {
+        allowEquationTags: true,
+        explicitTagLabels: new Set(['(a)']),
+      });
+      assert.equal(
+        toks.some((t) => t.isEquationTag && t.text === '(A)'),
+        true,
+        `expected (A) tag at rightColTagX=${rightColTagX}, includeRightBody=${includeRightBody}`,
+      );
+      const inv = refineInverseSyncTarget(page, 48, 105, leftLeqnoSrc, 1);
+      assert.equal(inv.line, 2);
+      assert.equal('  x &= 1 \\tag{A} \\\\'.slice(inv.fromCol, inv.toCol), 'x');
+      assert.equal(inv.matchQuality, 'exact');
+    }
+  }
+
+  // Single-column flalign with literal left (2) aligned with body a = b and right tag (1) preserves literal (2)
+  const flalignLitDualSrc = [
+    '\\begin{flalign}',
+    '  (2) \\quad a &= b & \\tag{1} \\\\',
+    '  a &= b & \\\\',
+    '\\end{flalign}',
+  ].join('\n');
+  const flalignLitDualPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(2)', left: 72, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'a = b', left: 130, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'a = b', left: 72, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invFlalignLit = refineInverseSyncTarget(
+    flalignLitDualPage,
+    80,
+    105,
+    flalignLitDualSrc,
+    2,
+  );
+  assert.equal(invFlalignLit.line, 2);
+  assert.equal(invFlalignLit.fromCol, flalignLitDualSrc.split('\n')[1].indexOf('2'));
+  assert.equal(invFlalignLit.matchQuality, 'exact');
+
+  // #2: Prose sharing a source line with a display preserves precise inverse sync without leaking into display math
+  const sharedDisplayProseSrc = '\\[\\opaqueMacro\\] See item 2.';
+  const sharedDisplayProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'See item 2.', left: 72, top: 130, width: 64, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const proseItemOffset = sharedDisplayProseSrc.indexOf('item');
+  const invSharedItem = refineInverseSyncTarget(sharedDisplayProsePage, 102, 135, sharedDisplayProseSrc, 1);
+  assert.equal(invSharedItem.line, 1);
+  assert.equal(invSharedItem.fromCol, proseItemOffset);
+  assert.equal(sharedDisplayProseSrc.slice(invSharedItem.fromCol, invSharedItem.toCol), 'item');
+  assert.equal(invSharedItem.matchQuality, 'exact');
+
+  const invSharedProseTwo = refineInverseSyncTarget(
+    sharedDisplayProsePage,
+    126,
+    135,
+    sharedDisplayProseSrc,
+    1,
+  );
+  assert.equal(invSharedProseTwo.line, 1);
+  assert.equal(invSharedProseTwo.fromCol, sharedDisplayProseSrc.indexOf('2'));
+  assert.equal(invSharedProseTwo.matchQuality, 'exact');
+
+  const invSharedMathTwo = refineInverseSyncTarget(
+    sharedDisplayProsePage,
+    244,
+    105,
+    sharedDisplayProseSrc,
+    1,
+  );
+  assert.equal(invSharedMathTwo.matchQuality, 'fallback');
+  assert.equal(invSharedMathTwo.cursorCol, 0);
+
+  // Prose before opener and after multiline \end{align}
+  const preOpenerSrc = 'Before item 2. \\[\\opaqueMacro\\]';
+  const preOpenerPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Before item 2.', left: 72, top: 80, width: 78, height: 10, baselineY: 88, hasEOL: true },
+      { str: '2', left: 240, top: 110, width: 8, height: 10, baselineY: 118, hasEOL: true },
+    ],
+  };
+  const invPreItem = refineInverseSyncTarget(preOpenerPage, 118, 85, preOpenerSrc, 1);
+  assert.equal(invPreItem.line, 1);
+  assert.equal(preOpenerSrc.slice(invPreItem.fromCol, invPreItem.toCol), 'item');
+  assert.equal(invPreItem.matchQuality, 'exact');
+  const invPreMathTwo = refineInverseSyncTarget(preOpenerPage, 244, 115, preOpenerSrc, 1);
+  assert.equal(invPreMathTwo.matchQuality, 'fallback');
+
+  const endAlignProseSrc = [
+    '\\begin{align}',
+    '  \\opaqueMacro',
+    '\\end{align} See item 2.',
+  ].join('\n');
+  const invEndAlignItem = refineInverseSyncTarget(sharedDisplayProsePage, 102, 135, endAlignProseSrc, 3);
+  assert.equal(invEndAlignItem.line, 3);
+  assert.equal(endAlignProseSrc.split('\n')[2].slice(invEndAlignItem.fromCol, invEndAlignItem.toCol), 'item');
+  assert.equal(invEndAlignItem.matchQuality, 'exact');
+  const invEndAlignMathTwo = refineInverseSyncTarget(sharedDisplayProsePage, 244, 105, endAlignProseSrc, 2);
+  assert.equal(invEndAlignMathTwo.matchQuality, 'fallback');
+
+  // Formula x and prose x on the same line resolve cleanly to their respective occurrences
+  const formulaAndProseXSrc = '\\[x = 1\\] See x and item 2.';
+  const formulaAndProseXPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 240, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'See x and item 2.', left: 72, top: 130, width: 96, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invFormulaX = refineInverseSyncTarget(formulaAndProseXPage, 242, 105, formulaAndProseXSrc, 1);
+  assert.equal(invFormulaX.fromCol, formulaAndProseXSrc.indexOf('x = 1'));
+  assert.equal(invFormulaX.matchQuality, 'exact');
+
+  const invProseX = refineInverseSyncTarget(formulaAndProseXPage, 97, 135, formulaAndProseXSrc, 1);
+  assert.equal(invProseX.fromCol, formulaAndProseXSrc.indexOf('x and'));
+  assert.equal(invProseX.matchQuality, 'exact');
+
+  // #3: Project-wide declared length macros visible to included files without leaking post-include/commented ones
+  const projectFiles = [
+    {
+      path: 'main.tex',
+      text: [
+        '\\documentclass{article}',
+        '\\usepackage{defs}',
+        '\\input{preamble}',
+        '\\newlength{\\rowgap}',
+        '% \\newlength{\\commentedlen}',
+        '\\begin{document}',
+        '\\input{sections/math}',
+        '\\newlength{\\aftergap}',
+        '\\end{document}',
+      ].join('\n'),
+    },
+    {
+      path: 'defs.sty',
+      text: '\\newlength{\\stylegap}\n\\begin{verbatim}\n\\newlength{\\verbgap}\n\\end{verbatim}',
+    },
+    {
+      path: 'preamble.tex',
+      text: '\\input{sections/cycle}\n\\newdimen\\pregap',
+    },
+    {
+      path: 'sections/cycle.tex',
+      text: '\\input{../preamble}',
+    },
+    {
+      path: 'sections/math.tex',
+      text: [
+        '\\begin{align}',
+        '  \\macroProducesTwo \\\\[2\\rowgap]',
+        '  \\macroProducesTwo \\\\[2\\stylegap]',
+        '  y &= b',
+        '\\end{align}',
+      ].join('\n'),
+    },
+  ];
+  const projectLengths = extractProjectDeclaredLengthMacros(
+    projectFiles,
+    'main.tex',
+    'sections/math.tex',
+    5,
+  );
+  assert.equal(projectLengths.has('rowgap'), true);
+  assert.equal(projectLengths.has('stylegap'), true);
+  assert.equal(projectLengths.has('pregap'), true);
+  assert.equal(projectLengths.has('aftergap'), false);
+  assert.equal(projectLengths.has('commentedlen'), false);
+  assert.equal(projectLengths.has('verbgap'), false);
+
+  const twoOnlyPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invIncludedRowgap = refineInverseSyncTarget(
+    twoOnlyPage,
+    244,
+    105,
+    projectFiles[4].text,
+    2,
+    { declaredLengthMacros: projectLengths },
+  );
+  assert.equal(invIncludedRowgap.line, 2);
+  assert.notEqual(invIncludedRowgap.matchQuality, 'exact');
+
+  const invIncludedStylegap = refineInverseSyncTarget(
+    twoOnlyPage,
+    244,
+    105,
+    projectFiles[4].text,
+    3,
+    { declaredLengthMacros: projectLengths },
+  );
+  assert.equal(invIncludedStylegap.line, 3);
+  assert.notEqual(invIncludedStylegap.matchQuality, 'exact');
 });
