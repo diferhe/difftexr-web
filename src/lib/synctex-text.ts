@@ -59,6 +59,13 @@ export interface ForwardRefineOptions {
   initialInMath?: boolean;
   blockLineIndex?: number;
   blockLineCount?: number;
+  allowEquationTags?: boolean;
+}
+
+export interface BuildPdfMathTokenOptions {
+  allowEquationTags?: boolean;
+  allowIsolatedMarginTags?: boolean;
+  literalParenTags?: ReadonlySet<string>;
 }
 
 export interface RefinedForwardTarget {
@@ -452,6 +459,29 @@ const DISPLAY_MATH_ENVS = new Set([
   'eqnarray',
   'eqnarray*',
 ]);
+
+const UNNUMBERED_DISPLAY_MATH_ENVS = new Set([
+  'equation*',
+  'displaymath',
+  'align*',
+  'gather*',
+  'multline*',
+  'flalign*',
+  'alignat*',
+  'xalignat*',
+  'xxalignat',
+  'eqnarray*',
+  '\\[',
+  '$$',
+]);
+
+/**
+ * Return whether a display-math environment can produce equation tags on its margins.
+ */
+export function displayBlockCanHaveTags(envName: string, hasExplicitTag: boolean): boolean {
+  if (hasExplicitTag) return true;
+  return !UNNUMBERED_DISPLAY_MATH_ENVS.has(envName) && !envName.endsWith('*');
+}
 
 const MULTI_ROW_MATH_ENVS = new Set([
   'align',
@@ -1374,31 +1404,383 @@ export function isNonBodyDisplayLine(lineText: string): boolean {
   return parseNonBodyDisplayLine(lineText) !== 'body';
 }
 
+const LITERAL_PAREN_TAG_RE =
+  /(?:\\(?:left|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\(\s*(\d+(?:\.\d+)*[a-z]?)\s*(?:\\(?:right|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\)/gi;
+
+function extractLiteralParenTags(maskedText: string, out: Set<string>): void {
+  if (!maskedText || !maskedText.includes('(')) return;
+  LITERAL_PAREN_TAG_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LITERAL_PAREN_TAG_RE.exec(maskedText)) !== null) {
+    out.add(`(${m[1].toLowerCase()})`);
+  }
+}
+
+export interface AnalyzedDisplayMathLine {
+  lineNumber: number;
+  kind: 'blank' | 'delimiter' | 'metadata' | 'body';
+  isNonBody: boolean;
+  maskedText: string;
+  endsRow: boolean;
+  hasExplicitTag: boolean;
+}
+
+export interface AnalyzedDisplayMathBlock {
+  byLine: Map<number, AnalyzedDisplayMathLine>;
+  hasExplicitTag: boolean;
+  literalParenTags: Set<string>;
+}
+
+/**
+ * Analyze a display-math block across lines, tracking multi-line metadata continuations,
+ * explicit `\tag`, row terminators (`\\` outside nested sub-environments), and literal `(n)`
+ * body expressions while preserving character column offsets in `maskedText`.
+ */
+export function analyzeDisplayMathBlock(
+  lines: ReadonlyArray<string>,
+  startLine: number,
+  endLine: number,
+): AnalyzedDisplayMathBlock {
+  const byLine = new Map<number, AnalyzedDisplayMathLine>();
+  const literalParenTags = new Set<string>();
+  let blockHasExplicitTag = false;
+
+  interface PendingMetaState {
+    allowStar: boolean;
+    remainingOptional: number;
+    remainingRequired: number;
+    inDelim: { open: '[' | '{'; close: ']' | '}'; depth: number } | null;
+  }
+
+  let pending: PendingMetaState | null = null;
+  let innerEnvDepth = 0;
+
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const rawLine = lines[ln - 1] ?? '';
+    const end = findUnescapedCommentStart(rawLine);
+    const maskedChars = rawLine.slice(0, end).split('');
+    const maskRange = (from: number, to: number): void => {
+      const lo = Math.max(0, from);
+      const hi = Math.min(end, to);
+      for (let k = lo; k < hi; k++) {
+        maskedChars[k] = ' ';
+      }
+    };
+
+    let sawBody = false;
+    let sawDelimiter = false;
+    let sawMetadata = false;
+    let sawLineBreak = false;
+    let endsRow = false;
+    let lineHasExplicitTag = false;
+    let i = 0;
+
+    while (i < end) {
+      if (pending !== null) {
+        if (pending.inDelim !== null) {
+          sawMetadata = true;
+          if (rawLine[i] === '\\' && i + 1 < end) {
+            maskRange(i, i + 2);
+            i += 2;
+            continue;
+          }
+          const ch = rawLine[i];
+          maskRange(i, i + 1);
+          if (ch === pending.inDelim.open) {
+            pending.inDelim.depth += 1;
+          } else if (ch === pending.inDelim.close) {
+            pending.inDelim.depth -= 1;
+            if (pending.inDelim.depth <= 0) {
+              if (pending.inDelim.open === '[') {
+                pending.remainingOptional = Math.max(0, pending.remainingOptional - 1);
+              } else {
+                pending.remainingRequired = Math.max(0, pending.remainingRequired - 1);
+              }
+              pending.inDelim = null;
+              if (
+                pending.remainingOptional === 0 &&
+                pending.remainingRequired === 0 &&
+                !pending.allowStar
+              ) {
+                pending = null;
+              }
+            }
+          }
+          i += 1;
+          continue;
+        }
+
+        const ch = rawLine[i];
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          i += 1;
+          continue;
+        }
+        if (pending.allowStar && ch === '*') {
+          sawMetadata = true;
+          maskRange(i, i + 1);
+          pending.allowStar = false;
+          if (pending.remainingOptional === 0 && pending.remainingRequired === 0) {
+            pending = null;
+          }
+          i += 1;
+          continue;
+        }
+        if (pending.remainingOptional > 0) {
+          if (ch === '[') {
+            sawMetadata = true;
+            maskRange(i, i + 1);
+            pending.allowStar = false;
+            pending.inDelim = { open: '[', close: ']', depth: 1 };
+            i += 1;
+            continue;
+          }
+          pending.remainingOptional = 0;
+          if (pending.remainingRequired === 0) {
+            pending = null;
+          }
+          continue;
+        }
+        if (pending.remainingRequired > 0) {
+          if (ch === '{') {
+            sawMetadata = true;
+            maskRange(i, i + 1);
+            pending.allowStar = false;
+            pending.inDelim = { open: '{', close: '}', depth: 1 };
+            i += 1;
+            continue;
+          }
+          pending = null;
+          continue;
+        }
+        pending = null;
+        continue;
+      }
+
+      const verbEnd = skipInlineVerbatim(rawLine, i, end);
+      if (verbEnd !== null) {
+        sawBody = true;
+        i = verbEnd;
+        continue;
+      }
+
+      const ch = rawLine[i];
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        i += 1;
+        continue;
+      }
+
+      if (ch === '$' && i + 1 < end && rawLine[i + 1] === '$') {
+        sawDelimiter = true;
+        i += 2;
+        continue;
+      }
+
+      if (ch !== '\\') {
+        sawBody = true;
+        i += 1;
+        continue;
+      }
+
+      if (i + 1 >= end) {
+        sawBody = true;
+        i += 1;
+        continue;
+      }
+
+      const nextCh = rawLine[i + 1];
+      if (nextCh === '[' || nextCh === ']') {
+        sawDelimiter = true;
+        i += 2;
+        continue;
+      }
+
+      if (nextCh === '\\') {
+        sawLineBreak = true;
+        if (innerEnvDepth === 0) {
+          endsRow = true;
+        }
+        let cur = i + 2;
+        if (cur < end && rawLine[cur] === '*') cur++;
+        const sp = skipSpaces(rawLine, cur, end);
+        if (sp < end && rawLine[sp] === '[') {
+          const close = findMatchingDelim(rawLine, sp, end, '[', ']');
+          if (close !== -1) {
+            const dimText = rawLine.slice(sp + 1, close).trim();
+            if (
+              dimText === '' ||
+              /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)$/i.test(
+                dimText,
+              ) ||
+              /^[+-]?\\[a-zA-Z]+$/.test(dimText)
+            ) {
+              cur = close + 1;
+            }
+          }
+        }
+        i = cur;
+        continue;
+      }
+
+      if (!isAsciiLetter(nextCh)) {
+        sawBody = true;
+        i += 2;
+        continue;
+      }
+
+      let cmdEnd = i + 1;
+      while (cmdEnd < end && isAsciiLetter(rawLine[cmdEnd])) {
+        cmdEnd++;
+      }
+      const cmd = rawLine.slice(i + 1, cmdEnd);
+
+      if (DISPLAY_MATH_METADATA_ZERO_ARG.has(cmd)) {
+        sawMetadata = true;
+        maskRange(i, cmdEnd);
+        i = cmdEnd;
+        continue;
+      }
+
+      const metaSpec = DISPLAY_MATH_METADATA_SPECS.get(cmd);
+      if (metaSpec) {
+        if (cmd === 'tag') {
+          lineHasExplicitTag = true;
+        }
+        sawMetadata = true;
+        maskRange(i, cmdEnd);
+        if (metaSpec.allowStar || metaSpec.maxOptional > 0 || metaSpec.required > 0) {
+          pending = {
+            allowStar: metaSpec.allowStar,
+            remainingOptional: metaSpec.maxOptional,
+            remainingRequired: metaSpec.required,
+            inDelim: null,
+          };
+        }
+        i = cmdEnd;
+        continue;
+      }
+
+      if (cmd === 'begin' || cmd === 'end') {
+        const parsed = readBracedEnvName(rawLine, cmdEnd, end);
+        if (parsed && DISPLAY_MATH_ENVS.has(parsed.envName)) {
+          sawDelimiter = true;
+          let cur = parsed.nextPos;
+          if (cmd === 'begin') {
+            let remainingReq = DISPLAY_MATH_ENV_REQUIRED_ARGS.get(parsed.envName) ?? 0;
+            while (remainingReq > 0) {
+              const argSp = skipSpaces(rawLine, cur, end);
+              if (argSp >= end || rawLine[argSp] !== '{') break;
+              const argClose = findMatchingDelim(rawLine, argSp, end, '{', '}');
+              if (argClose === -1) break;
+              cur = argClose + 1;
+              remainingReq -= 1;
+            }
+            if (remainingReq > 0) {
+              pending = {
+                allowStar: false,
+                remainingOptional: 0,
+                remainingRequired: remainingReq,
+                inDelim: null,
+              };
+            }
+          }
+          i = cur;
+          continue;
+        }
+        if (parsed) {
+          if (cmd === 'begin') {
+            innerEnvDepth += 1;
+          } else if (innerEnvDepth > 0) {
+            innerEnvDepth -= 1;
+          }
+          sawBody = true;
+          i = parsed.nextPos;
+          continue;
+        }
+      }
+
+      sawBody = true;
+      i = cmdEnd;
+    }
+
+    const kind: AnalyzedDisplayMathLine['kind'] = sawBody
+      ? 'body'
+      : sawDelimiter && !sawLineBreak
+        ? 'delimiter'
+        : sawMetadata || sawLineBreak || sawDelimiter
+          ? 'metadata'
+          : 'blank';
+    const isNonBody = kind !== 'body';
+    const maskedText = maskedChars.join('');
+    if (!isNonBody) {
+      extractLiteralParenTags(maskedText, literalParenTags);
+    }
+    if (lineHasExplicitTag) {
+      blockHasExplicitTag = true;
+    }
+    byLine.set(ln, {
+      lineNumber: ln,
+      kind,
+      isNonBody,
+      maskedText,
+      endsRow,
+      hasExplicitTag: lineHasExplicitTag,
+    });
+  }
+
+  return {
+    byLine,
+    hasExplicitTag: blockHasExplicitTag,
+    literalParenTags,
+  };
+}
+
 export function collectDisplayMathBodyLines(
   lines: ReadonlyArray<string>,
   startLine: number,
   endLine: number,
+  analysis?: AnalyzedDisplayMathBlock,
 ): number[] {
-  const bodyLines: number[] = [];
+  const block = analysis ?? analyzeDisplayMathBlock(lines, startLine, endLine);
+  interface LogicalRow {
+    bodyLines: number[];
+    tokenizedLines: number[];
+  }
+  const rows: LogicalRow[] = [];
+  let currentRow: LogicalRow = { bodyLines: [], tokenizedLines: [] };
+
   for (let ln = startLine; ln <= endLine; ln++) {
-    const txt = lines[ln - 1] ?? '';
-    if (
-      !isNonBodyDisplayLine(txt) &&
-      tokenizeLatexLine(txt, ln, {
-        includeMathSymbols: true,
-        mathMode: true,
-        initialInMath: ln > startLine,
-      }).length > 0
-    ) {
-      bodyLines.push(ln);
+    const info = block.byLine.get(ln);
+    const masked = info ? info.maskedText : (lines[ln - 1] ?? '');
+    const isNonBody = info ? info.isNonBody : isNonBodyDisplayLine(masked);
+    if (!isNonBody) {
+      currentRow.bodyLines.push(ln);
+      if (
+        tokenizeLatexLine(masked, ln, {
+          includeMathSymbols: true,
+          mathMode: true,
+          initialInMath: ln > startLine,
+        }).length > 0
+      ) {
+        currentRow.tokenizedLines.push(ln);
+      }
+    }
+    if (info?.endsRow) {
+      if (currentRow.bodyLines.length > 0 || currentRow.tokenizedLines.length > 0) {
+        rows.push(currentRow);
+      }
+      currentRow = { bodyLines: [], tokenizedLines: [] };
     }
   }
-  if (bodyLines.length === 0) {
-    for (let ln = startLine; ln <= endLine; ln++) {
-      const txt = lines[ln - 1] ?? '';
-      if (!isNonBodyDisplayLine(txt)) {
-        bodyLines.push(ln);
-      }
+  if (currentRow.bodyLines.length > 0 || currentRow.tokenizedLines.length > 0) {
+    rows.push(currentRow);
+  }
+
+  const bodyLines: number[] = [];
+  for (const row of rows) {
+    if (row.tokenizedLines.length > 0) {
+      bodyLines.push(...row.tokenizedLines);
+    } else if (row.bodyLines.length > 0) {
+      bodyLines.push(row.bodyLines[0]);
     }
   }
   if (bodyLines.length === 0) {
@@ -3307,6 +3689,7 @@ function appendChunkChars(
 export function buildPdfMathTokens(
   pageData: PdfPageTextData,
   displayMathContext = false,
+  opts?: BuildPdfMathTokenOptions,
 ): PdfMathToken[] {
   if (!pageData || !pageData.spans || pageData.spans.length === 0) {
     return [];
@@ -3319,9 +3702,21 @@ export function buildPdfMathTokens(
   const visualLines = groupSpansIntoLines(filteredSpans);
   if (visualLines.length === 0) return [];
 
+  const allowTags = opts?.allowEquationTags ?? true;
+  const allowIsolatedTags =
+    (opts?.allowIsolatedMarginTags ?? allowTags) && allowTags && displayMathContext;
+  const literalParenTags = opts?.literalParenTags;
   const tokens: PdfMathToken[] = [];
   const chunksByLine: MathRunChunk[][] = [];
   const confirmedTagMargins: Array<{ left: number; right: number }> = [];
+  const multiChunkTagIndicesByLine: Set<number>[] = [];
+  interface LineBodyBound {
+    baselineY: number;
+    minLeft: number;
+    maxRight: number;
+    isWideProse: boolean;
+  }
+  const lineBodyBounds: Array<LineBodyBound | null> = [];
 
   const getTagCandidateInfo = (
     chunk: MathRunChunk,
@@ -3463,19 +3858,77 @@ export function buildPdfMathTokens(
     }
     chunksByLine.push(chunks);
 
-    if (chunks.length >= 2) {
+    const tagInfos = chunks.map((ch, cIdx) => getTagCandidateInfo(ch, chunks, cIdx));
+    const tagIndices = new Set<number>();
+    if (allowTags && chunks.length >= 2) {
+      const hasRightOuterTagCandidate =
+        Number.isFinite(unrot.viewportWidth) &&
+        unrot.viewportWidth > 0 &&
+        tagInfos.some(
+          (ti) => Boolean(ti && ti.multiChunkSeparated && ti.chunkLeft > unrot.viewportWidth * 0.65),
+        );
       for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-        const tagInfo = getTagCandidateInfo(chunks[cIdx], chunks, cIdx);
-        if (tagInfo && tagInfo.multiChunkSeparated) {
-          confirmedTagMargins.push({ left: tagInfo.chunkLeft, right: tagInfo.chunkRight });
+        const ti = tagInfos[cIdx];
+        if (!ti || !ti.multiChunkSeparated) continue;
+        if (
+          cIdx === 0 &&
+          hasRightOuterTagCandidate &&
+          literalParenTags?.has(ti.rawTrimmed.toLowerCase())
+        ) {
+          continue;
+        }
+        tagIndices.add(cIdx);
+        confirmedTagMargins.push({ left: ti.chunkLeft, right: ti.chunkRight });
+      }
+    }
+    multiChunkTagIndicesByLine.push(tagIndices);
+
+    let minLeft = Number.POSITIVE_INFINITY;
+    let maxRight = Number.NEGATIVE_INFINITY;
+    let longWordCount = 0;
+    let hasRel = false;
+    let hasBodyChunk = false;
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      if (tagIndices.has(cIdx)) continue;
+      if (chunks.length === 1 && tagInfos[0] !== null) continue;
+      const ch = chunks[cIdx];
+      hasBodyChunk = true;
+      minLeft = Math.min(minLeft, ch.charXs[0] ?? ch.right);
+      maxRight = Math.max(maxRight, ch.right);
+      const rawStr = ch.chars.map((c) => foldMathChar(c.char)).join('');
+      for (const rel of RELATION_SYMBOLS) {
+        if (rawStr.includes(rel)) {
+          hasRel = true;
+          break;
         }
       }
+      const wordsInChunk = rawStr.match(/[A-Za-z]{3,}/g);
+      if (wordsInChunk) {
+        longWordCount += wordsInChunk.length;
+      }
+    }
+    if (hasBodyChunk && Number.isFinite(minLeft) && Number.isFinite(maxRight)) {
+      const isWideProse =
+        Number.isFinite(unrot.viewportWidth) &&
+        unrot.viewportWidth > 0 &&
+        maxRight - minLeft > unrot.viewportWidth * 0.55 &&
+        longWordCount >= 4 &&
+        !hasRel;
+      lineBodyBounds.push({
+        baselineY: line.baselineY,
+        minLeft,
+        maxRight,
+        isWideProse,
+      });
+    } else {
+      lineBodyBounds.push(null);
     }
   }
 
   for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
     const line = visualLines[lineIdx];
     const chunks = chunksByLine[lineIdx];
+    const tagIndices = multiChunkTagIndicesByLine[lineIdx];
     let pendingGutter = false;
 
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
@@ -3489,21 +3942,41 @@ export function buildPdfMathTokens(
 
       // Equation number tags like (1), (2), (3a), (2.1) horizontally separated from formula body
       const tagInfo = getTagCandidateInfo(chunk, chunks, cIdx);
-      if (tagInfo) {
-        const inOuterMargin =
-          Number.isFinite(unrot.viewportWidth) &&
-          unrot.viewportWidth > 0 &&
-          (tagInfo.chunkLeft > unrot.viewportWidth * 0.65 ||
-            tagInfo.chunkRight < unrot.viewportWidth * 0.35);
-        const matchesConfirmedMargin = confirmedTagMargins.some(
-          (m) =>
-            Math.abs(tagInfo.chunkLeft - m.left) <= 12 ||
-            Math.abs(tagInfo.chunkRight - m.right) <= 12,
-        );
-        const separatedOnLine =
-          chunks.length >= 2
-            ? tagInfo.multiChunkSeparated
-            : displayMathContext && (inOuterMargin || matchesConfirmedMargin);
+      if (tagInfo && allowTags) {
+        let separatedOnLine = false;
+        if (chunks.length >= 2) {
+          separatedOnLine = tagIndices.has(cIdx);
+        } else if (allowIsolatedTags) {
+          const rawLower = tagInfo.rawTrimmed.toLowerCase();
+          const isLiteralInSource = Boolean(literalParenTags?.has(rawLower));
+          const hasViewportW =
+            Number.isFinite(unrot.viewportWidth) && unrot.viewportWidth > 0;
+          const inRightMargin =
+            hasViewportW && tagInfo.chunkLeft > unrot.viewportWidth * 0.65;
+          const inLeftMargin =
+            hasViewportW && tagInfo.chunkRight < unrot.viewportWidth * 0.35;
+          const matchesConfirmedMargin = confirmedTagMargins.some(
+            (m) =>
+              Math.abs(tagInfo.chunkLeft - m.left) <= 12 ||
+              Math.abs(tagInfo.chunkRight - m.right) <= 12,
+          );
+          const sharesLeftFormulaEdge =
+            inLeftMargin &&
+            !matchesConfirmedMargin &&
+            lineBodyBounds.some(
+              (b, otherIdx) =>
+                b !== null &&
+                otherIdx !== lineIdx &&
+                !b.isWideProse &&
+                Math.abs(b.baselineY - line.baselineY) <= 80 &&
+                b.minLeft <= tagInfo.chunkRight + 16,
+            );
+          separatedOnLine =
+            !isLiteralInSource &&
+            (matchesConfirmedMargin ||
+              inRightMargin ||
+              (inLeftMargin && !sharesLeftFormulaEdge));
+        }
 
         if (separatedOnLine) {
           const tagCharXs = chunk.chars.length > 0
@@ -4670,8 +5143,14 @@ export function refineForwardSyncTarget(
     }
   }
 
+  const forwardLiteralTags = useMath
+    ? analyzeDisplayMathBlock([sourceLineText], 1, 1).literalParenTags
+    : undefined;
   const mathAllTokens = useMath
-    ? buildPdfMathTokens(unrotPageData, Boolean(opts?.mathMode))
+    ? buildPdfMathTokens(unrotPageData, Boolean(opts?.mathMode), {
+        allowEquationTags: opts?.allowEquationTags,
+        literalParenTags: forwardLiteralTags,
+      })
     : null;
   const basePdfTokens = mathAllTokens
     ? mathAllTokens.filter((t) => !t.isEquationTag)
@@ -5188,7 +5667,6 @@ export function refineInverseSyncTarget(
     1,
     Math.min(Number.isFinite(syncTexLine) ? Math.round(syncTexLine) : 1, lineCount),
   );
-  const baseLineText = lines[baseLine - 1] ?? '';
   const firstNonWsFor = (ln: number): number => {
     const idx = (lines[ln - 1] ?? '').search(/\S/);
     return idx === -1 ? 0 : idx;
@@ -5219,13 +5697,18 @@ export function refineInverseSyncTarget(
       : null;
 
   const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
+  const displayBlockAnalysis = displayBlock
+    ? analyzeDisplayMathBlock(lines, displayBlock.startLine, displayBlock.endLine)
+    : null;
+  const isLineNonBody = (ln: number): boolean =>
+    displayBlockAnalysis?.byLine.get(ln)?.isNonBody ?? isNonBodyDisplayLine(lines[ln - 1] ?? '');
+
   let displayPageHintLines: ReadonlySet<number> | null = null;
   if (displayBlock && pageLineSet) {
     const hinted: number[] = [];
     let totalBody = 0;
     for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-      const txt = lines[ln - 1] ?? '';
-      if (isNonBodyDisplayLine(txt)) continue;
+      if (isLineNonBody(ln)) continue;
       totalBody += 1;
       if (pageLineSet.has(ln)) {
         hinted.push(ln);
@@ -5254,8 +5737,7 @@ export function refineInverseSyncTarget(
       let bestDist = Number.POSITIVE_INFINITY;
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
         if (limitSet && !limitSet.has(ln)) continue;
-        const txt = lines[ln - 1] ?? '';
-        if (isNonBodyDisplayLine(txt)) continue;
+        if (isLineNonBody(ln)) continue;
         const s = rowScoreByLine?.get(ln) ?? 0;
         const dist = Math.abs(ln - baseLine);
         if (bestLn === -1 || s > bestScore + 1e-6 || (Math.abs(s - bestScore) <= 1e-6 && dist < bestDist)) {
@@ -5275,7 +5757,7 @@ export function refineInverseSyncTarget(
     return unrestricted !== -1 ? unrestricted : baseLine;
   };
 
-  const baseIsPureDelimiter = Boolean(displayBlock && isNonBodyDisplayLine(baseLineText));
+  const baseIsPureDelimiter = Boolean(displayBlock && isLineNonBody(baseLine));
 
   if (
     !pageTextData ||
@@ -5309,7 +5791,15 @@ export function refineInverseSyncTarget(
   }
 
   const words: PdfWord[] = hasMathInWindow
-    ? buildPdfMathTokens(unrotPageData, displayBlock !== null)
+    ? buildPdfMathTokens(unrotPageData, displayBlock !== null, {
+        allowEquationTags: displayBlock
+          ? displayBlockCanHaveTags(
+              displayBlock.envName,
+              Boolean(displayBlockAnalysis?.hasExplicitTag),
+            )
+          : true,
+        literalParenTags: displayBlockAnalysis?.literalParenTags,
+      })
     : buildPdfTextWords(unrotPageData);
 
   if (words.length === 0) {
@@ -5393,12 +5883,15 @@ export function refineInverseSyncTarget(
     const lineInDisplayMath = Boolean(
       displayBlock && ln >= displayBlock.startLine && ln <= displayBlock.endLine,
     );
-    if (lineInDisplayMath && isNonBodyDisplayLine(lineText)) {
+    if (lineInDisplayMath && isLineNonBody(ln)) {
       tokensByLine.set(ln, []);
       continue;
     }
+    const tokenText = lineInDisplayMath
+      ? (displayBlockAnalysis?.byLine.get(ln)?.maskedText ?? lineText)
+      : lineText;
     const lineTokens = tokenizeLatexLine(
-      lineText,
+      tokenText,
       ln,
       hasMathInWindow
         ? {
@@ -5412,15 +5905,14 @@ export function refineInverseSyncTarget(
     windowTokens.push(...lineTokens);
   }
 
-  const displayBodyLines: number[] = [];
-  if (displayBlock) {
-    for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-      const txt = lines[ln - 1] ?? '';
-      if (isNonBodyDisplayLine(txt)) continue;
-      if ((tokensByLine.get(ln) ?? []).length === 0) continue;
-      displayBodyLines.push(ln);
-    }
-  }
+  const displayBodyLines = displayBlock
+    ? collectDisplayMathBodyLines(
+        lines,
+        displayBlock.startLine,
+        displayBlock.endLine,
+        displayBlockAnalysis ?? undefined,
+      )
+    : [];
 
   const rowBands = hasMathInWindow
     ? clusterMathRowBands(
@@ -5509,8 +6001,7 @@ export function refineInverseSyncTarget(
       let tiedCount = 0;
       for (let ln = candStart; ln <= candEnd; ln++) {
         if (limitSet && !limitSet.has(ln)) continue;
-        const txt = lines[ln - 1] ?? '';
-        if (isNonBodyDisplayLine(txt)) continue;
+        if (isLineNonBody(ln)) continue;
         const lineToks = tokensByLine.get(ln) ?? [];
         const rawRowScore = scoreMathRowAgainstLine(rowTokens, lineToks);
         if (rawRowScore > maxRawRowScore) {
@@ -5675,7 +6166,7 @@ export function refineInverseSyncTarget(
       pageLines = ordinalResult?.pageLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-        if (isNonBodyDisplayLine(lines[ln - 1] ?? '')) continue;
+        if (isLineNonBody(ln)) continue;
         rowScoreByLine.set(
           ln,
           scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75 +

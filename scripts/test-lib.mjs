@@ -63,9 +63,11 @@ import {
   viewportPointToSyncTexPoint,
 } from '../src/lib/synctex.ts';
 import {
+  analyzeDisplayMathBlock,
   buildPdfMathTokens,
   buildPdfTextWords,
   collectDisplayMathBodyLines,
+  displayBlockCanHaveTags,
   filterDecorativePdfSpans,
   findEnclosingDisplayMathBlock,
   isNonBodyDisplayLine,
@@ -8356,5 +8358,248 @@ test('synctex-text: Round-10 review fixes (#1, #2)', () => {
   assert.ok(
     fwdFirstRow.viewportRect.top < 115,
     `expected first PDF row top < 115, got ${fwdFirstRow.viewportRect.top}`,
+  );
+});
+
+test('synctex-text: Round-11 review fixes (#1, #2, #3)', () => {
+  // #1: Unnumbered flalign* left-aligned literal (2) vs numbered leqno left-margin (2)
+  assert.equal(displayBlockCanHaveTags('flalign*', false), false);
+  assert.equal(displayBlockCanHaveTags('flalign*', true), true);
+  assert.equal(displayBlockCanHaveTags('align', false), true);
+
+  const flalignSrcLines = [
+    '\\begin{flalign*}',
+    '  a &= b & \\\\',
+    '  (2) &',
+    '\\end{flalign*}',
+  ];
+  const flalignSrc = flalignSrcLines.join('\n');
+  const flalignPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b', left: 72, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: '(2)', left: 72, top: 124, width: 16, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const invFlalignTwo = refineInverseSyncTarget(flalignPage, 80, 129, flalignSrc, 2);
+  assert.equal(invFlalignTwo.line, 3);
+  assert.equal(flalignSrcLines[2].slice(invFlalignTwo.fromCol, invFlalignTwo.toCol), '2');
+  assert.equal(invFlalignTwo.matchQuality, 'exact');
+
+  const fwdFlalignTwo = refineForwardSyncTarget(
+    [
+      { left: 70, top: 96, width: 32, height: 16 },
+      { left: 70, top: 120, width: 20, height: 16 },
+    ],
+    flalignPage,
+    flalignSrcLines[2],
+    flalignSrcLines[2].indexOf('2'),
+    {
+      mathMode: true,
+      allowEquationTags: false,
+      blockLineIndex: 1,
+      blockLineCount: 2,
+    },
+  );
+  assert.ok(fwdFlalignTwo && fwdFlalignTwo.matchedWord);
+  assert.equal(fwdFlalignTwo.matchedText, '2');
+  assert.ok(fwdFlalignTwo.viewportRect.top >= 120);
+
+  // Even direct buildPdfMathTokens without source options keeps left-aligned (2) sharing formula left edge as non-tag
+  const directFlalignTokens = buildPdfMathTokens(flalignPage, true);
+  assert.equal(directFlalignTokens.some((t) => t.isEquationTag), false);
+  assert.equal(directFlalignTokens.some((t) => !t.isEquationTag && t.norm === '2'), true);
+
+  // Numbered align with leqno glyphless row 1 (2) + centered row 2 (no (3) on row 2) + wide prose line above STILL classifies (2) as tag
+  const leqnoSoloSrc = [
+    '\\begin{align}',
+    '  \\firstGlyphless \\\\',
+    '  c &= d + 2',
+    '\\end{align}',
+  ].join('\n');
+  const leqnoSoloPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'Taking inner products yields the standard energy identity below:',
+        left: 60,
+        top: 68,
+        width: 480,
+        height: 10,
+        baselineY: 76,
+        hasEOL: true,
+      },
+      { str: '(2)', left: 64, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = d + 2', left: 240, top: 124, width: 48, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const leqnoSoloTokens = buildPdfMathTokens(leqnoSoloPage, true);
+  assert.equal(
+    leqnoSoloTokens.some((t) => t.isEquationTag && t.text === '(2)'),
+    true,
+  );
+  const invLeqnoSolo = refineInverseSyncTarget(leqnoSoloPage, 72, 105, leqnoSoloSrc, 2);
+  assert.equal(invLeqnoSolo.line, 2);
+  assert.equal(invLeqnoSolo.matchQuality, 'context');
+
+  // #2: Multi-line metadata continuations (\displaybreak\n[2], \tag\n{2}, \tag{\n  2\n}, [2] x &= a)
+  const multiLineMetaSrc = [
+    '\\begin{align}',
+    '  \\macroProducesTwo \\\\',
+    '  \\displaybreak',
+    '  [2]',
+    '  \\tag',
+    '  {2}',
+    '  \\tag{',
+    '    2',
+    '  }',
+    '  y &= b',
+    '\\end{align}',
+  ].join('\n');
+  const multiLineMetaPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invMultiMetaTwo = refineInverseSyncTarget(multiLineMetaPage, 244, 105, multiLineMetaSrc, 2);
+  assert.equal(invMultiMetaTwo.line, 2);
+  assert.notEqual(invMultiMetaTwo.matchQuality, 'exact');
+
+  // Continuation [2] on same line as formula preserves exact source columns for following tokens
+  const sameContSrcLines = [
+    '\\begin{align}',
+    '  \\displaybreak',
+    '  [2] x &= a',
+    '\\end{align}',
+  ];
+  const sameContAnalysis = analyzeDisplayMathBlock(sameContSrcLines, 1, sameContSrcLines.length);
+  assert.equal(sameContAnalysis.byLine.get(2)?.isNonBody, true);
+  assert.equal(sameContAnalysis.byLine.get(3)?.isNonBody, false);
+  const maskedLine3 = sameContAnalysis.byLine.get(3)?.maskedText ?? '';
+  assert.equal(maskedLine3.length, sameContSrcLines[2].length);
+  assert.equal(maskedLine3.indexOf('a'), sameContSrcLines[2].indexOf('a'));
+
+  const sameContPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = a', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSameContA = refineInverseSyncTarget(
+    sameContPage,
+    264,
+    105,
+    sameContSrcLines.join('\n'),
+    3,
+  );
+  assert.equal(invSameContA.line, 3);
+  assert.equal(sameContSrcLines[2].slice(invSameContA.fromCol, invSameContA.toCol), 'a');
+  assert.equal(invSameContA.matchQuality, 'exact');
+
+  // Forward row ordinals exclude multiline \displaybreak\n[1] and \tag\n{2}
+  const fwdMultiMetaLines = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  \\displaybreak',
+    '  [1]',
+    '  x &= a \\\\',
+    '  \\tag',
+    '  {2}',
+    '  x &= a',
+    '\\end{align}',
+  ];
+  const fwdMultiBodyLines = collectDisplayMathBodyLines(
+    fwdMultiMetaLines,
+    1,
+    fwdMultiMetaLines.length,
+  );
+  assert.deepEqual(fwdMultiBodyLines, [2, 5, 8]);
+  const fwdThreeSamePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = a', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'x = a', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'x = a', left: 240, top: 160, width: 28, height: 10, baselineY: 168, hasEOL: true },
+    ],
+  };
+  const fwdThreeSameRects = [
+    { left: 235, top: 96, width: 40, height: 18 },
+    { left: 235, top: 126, width: 40, height: 18 },
+    { left: 235, top: 156, width: 40, height: 18 },
+  ];
+  const fwdMultiMetaRow1 = refineForwardSyncTarget(
+    fwdThreeSameRects,
+    fwdThreeSamePage,
+    fwdMultiMetaLines[1],
+    fwdMultiMetaLines[1].indexOf('a'),
+    {
+      mathMode: true,
+      blockLineIndex: fwdMultiBodyLines.indexOf(2),
+      blockLineCount: fwdMultiBodyLines.length,
+    },
+  );
+  assert.ok(fwdMultiMetaRow1 && fwdMultiMetaRow1.matchedWord);
+  assert.ok(fwdMultiMetaRow1.viewportRect.top < 115);
+
+  // #3: Opaque macro-only row \sameEquation \\ preserves 3 logical rows; \displaystyle without \\ does not inflate
+  const macroRowLines = [
+    '\\begin{align}',
+    '  \\sameEquation \\\\',
+    '  x &= a \\\\',
+    '  x &= a',
+    '\\end{align}',
+  ];
+  const macroBodyLines = collectDisplayMathBodyLines(macroRowLines, 1, macroRowLines.length);
+  assert.deepEqual(macroBodyLines, [2, 3, 4]);
+  const fwdMacroRow2 = refineForwardSyncTarget(
+    fwdThreeSameRects,
+    fwdThreeSamePage,
+    macroRowLines[2],
+    macroRowLines[2].indexOf('a'),
+    {
+      mathMode: true,
+      blockLineIndex: macroBodyLines.indexOf(3),
+      blockLineCount: macroBodyLines.length,
+    },
+  );
+  assert.ok(fwdMacroRow2 && fwdMacroRow2.matchedWord);
+  assert.ok(
+    fwdMacroRow2.viewportRect.top >= 120 && fwdMacroRow2.viewportRect.top < 148,
+    `expected second PDF row (120..148), got ${fwdMacroRow2.viewportRect.top}`,
+  );
+
+  const trailingMacroLines = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  x &= a \\\\',
+    '  \\sameEquation',
+    '\\end{align}',
+  ];
+  assert.deepEqual(
+    collectDisplayMathBodyLines(trailingMacroLines, 1, trailingMacroLines.length),
+    [2, 3, 4],
+  );
+
+  const nonTermMacroLines = [
+    '\\begin{align}',
+    '  \\displaystyle',
+    '  x &= a \\\\',
+    '  x &= a',
+    '\\end{align}',
+  ];
+  assert.deepEqual(
+    collectDisplayMathBodyLines(nonTermMacroLines, 1, nonTermMacroLines.length),
+    [3, 4],
   );
 });

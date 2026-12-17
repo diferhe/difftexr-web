@@ -38,7 +38,9 @@
     type SyncTexIndex,
   } from './lib/synctex';
   import {
+    analyzeDisplayMathBlock,
     collectDisplayMathBodyLines,
+    displayBlockCanHaveTags,
     findEnclosingDisplayMathBlock,
     isPureMathDelimiterLine,
     refineForwardSyncTarget,
@@ -2193,10 +2195,16 @@
         ) ?? forwardSync(index, filePath, line);
       if (!match) return null;
 
+      const blockAnalysis = analyzeDisplayMathBlock(
+        lines,
+        displayBlock.startLine,
+        displayBlock.endLine,
+      );
       const bodyLines = collectDisplayMathBodyLines(
         lines,
         displayBlock.startLine,
         displayBlock.endLine,
+        blockAnalysis,
       );
 
       const clampedLine = Math.max(1, Math.floor(line));
@@ -2216,13 +2224,17 @@
 
       return {
         match,
-        lineText: lines[clampedLine - 1] ?? '',
+        lineText: blockAnalysis.byLine.get(clampedLine)?.maskedText ?? (lines[clampedLine - 1] ?? ''),
         cursorCol: column,
         refineOpts: {
           mathMode: true,
           initialInMath: clampedLine > displayBlock.startLine,
           blockLineIndex,
           blockLineCount: bodyLines.length,
+          allowEquationTags: displayBlockCanHaveTags(
+            displayBlock.envName,
+            blockAnalysis.hasExplicitTag,
+          ),
         },
       };
     }
