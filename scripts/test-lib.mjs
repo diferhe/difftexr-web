@@ -65,8 +65,10 @@ import {
 import {
   buildPdfMathTokens,
   buildPdfTextWords,
+  collectDisplayMathBodyLines,
   filterDecorativePdfSpans,
   findEnclosingDisplayMathBlock,
+  isNonBodyDisplayLine,
   isPureMathDelimiterLine,
   normalizeMatchKey,
   refineForwardSyncTarget,
@@ -8218,4 +8220,141 @@ test('synctex-text: Round-9 review fixes (#1, #2, #3)', () => {
   });
   assert.equal(invMacroBody.line, 3);
   assert.equal(invMacroBody.matchQuality, 'fallback');
+});
+
+test('synctex-text: Round-10 review fixes (#1, #2)', () => {
+  // #1a: Isolated left-margin (leqno) equation tag on glyphless row recognizes isEquationTag and stays coarse/context
+  const leqnoSrc = [
+    '\\begin{align}',
+    '  \\firstGlyphless \\\\',
+    '  c &= d + 2',
+    '\\end{align}',
+  ].join('\n');
+  const leqnoPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(2)', left: 64, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: '(3)', left: 64, top: 116, width: 16, height: 10, baselineY: 124, hasEOL: false },
+      { str: 'c = d + 2', left: 240, top: 116, width: 48, height: 10, baselineY: 124, hasEOL: true },
+    ],
+  };
+  const leqnoTokens = buildPdfMathTokens(leqnoPage, true);
+  assert.equal(
+    leqnoTokens.some((t) => t.isEquationTag && t.text === '(2)'),
+    true,
+  );
+  const invLeftTag = refineInverseSyncTarget(leqnoPage, 70, 105, leqnoSrc, 2);
+  assert.equal(invLeftTag.line, 2);
+  assert.equal(invLeftTag.matchQuality, 'context');
+
+  // #1b: Two-column inner left-margin isolated (2) aligned with (3) at left=315 is also recognized; centered (2) is not
+  const twoColLeftPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(2)', left: 315, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: '(3)', left: 315, top: 124, width: 16, height: 10, baselineY: 132, hasEOL: false },
+      { str: 'c = d + 2', left: 390, top: 124, width: 48, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  assert.equal(
+    buildPdfMathTokens(twoColLeftPage, true).some((t) => t.isEquationTag && t.text === '(2)'),
+    true,
+  );
+  const centeredParenPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(2)', left: 292, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  assert.equal(
+    buildPdfMathTokens(centeredParenPage, true).some((t) => t.isEquationTag),
+    false,
+  );
+
+  // #2a: Display metadata arguments (\displaybreak[2], \tag{2}) never supply inverse tokens or emit '2'
+  assert.equal(isNonBodyDisplayLine('  \\displaybreak[2]'), true);
+  assert.equal(isNonBodyDisplayLine('  \\tag{2}'), true);
+  assert.deepEqual(
+    tokenizeLatexLine('  x &= a \\displaybreak[2]', 2, { includeMathSymbols: true, mathMode: true }).map(
+      (t) => t.norm,
+    ),
+    ['x', '=', 'a'],
+  );
+  assert.deepEqual(
+    tokenizeLatexLine('  x &= a \\tag{2}', 2, { includeMathSymbols: true, mathMode: true }).map(
+      (t) => t.norm,
+    ),
+    ['x', '=', 'a'],
+  );
+
+  const metaTokenSrc = [
+    '\\begin{align}',
+    '  \\macroProducesTwo \\\\',
+    '  \\displaybreak[2]',
+    '  \\tag{2}',
+    '  y &= b',
+    '\\end{align}',
+  ].join('\n');
+  const metaTokenPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invMacroTwo = refineInverseSyncTarget(metaTokenPage, 244, 105, metaTokenSrc, 2);
+  assert.notEqual(invMacroTwo.line, 3);
+  assert.notEqual(invMacroTwo.line, 4);
+  assert.notEqual(invMacroTwo.matchQuality, 'exact');
+
+  // #2b: Forward row ordinals exclude standalone display metadata (\displaybreak[1], \tag{2})
+  const fwdMetaLines = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  \\displaybreak[1]',
+    '  x &= a \\\\',
+    '  \\tag{2}',
+    '  x &= a',
+    '\\end{align}',
+  ];
+  const bodyLines = collectDisplayMathBodyLines(fwdMetaLines, 1, fwdMetaLines.length);
+  assert.deepEqual(bodyLines, [2, 4, 6]);
+  const fwdPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = a', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'x = a', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'x = a', left: 240, top: 160, width: 28, height: 10, baselineY: 168, hasEOL: true },
+    ],
+  };
+  const fwdRects = [
+    { left: 235, top: 96, width: 40, height: 18 },
+    { left: 235, top: 126, width: 40, height: 18 },
+    { left: 235, top: 156, width: 40, height: 18 },
+  ];
+  const fwdFirstRow = refineForwardSyncTarget(
+    fwdRects,
+    fwdPage,
+    fwdMetaLines[1],
+    fwdMetaLines[1].indexOf('a'),
+    {
+      mathMode: true,
+      blockLineIndex: bodyLines.indexOf(2),
+      blockLineCount: bodyLines.length,
+    },
+  );
+  assert.ok(fwdFirstRow && fwdFirstRow.matchedWord);
+  assert.ok(
+    fwdFirstRow.viewportRect.top < 115,
+    `expected first PDF row top < 115, got ${fwdFirstRow.viewportRect.top}`,
+  );
 });

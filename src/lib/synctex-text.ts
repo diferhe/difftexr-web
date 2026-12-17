@@ -186,6 +186,10 @@ const ZERO_ARG_SKIP_MACROS = new Set([
   'DIFaddend',
   'DIFdelbegin',
   'DIFdelend',
+  'DIFaddbeginFL',
+  'DIFaddendFL',
+  'DIFdelbeginFL',
+  'DIFdelendFL',
   'and',
   'hline',
   'newline',
@@ -198,8 +202,6 @@ const ZERO_ARG_SKIP_MACROS = new Set([
   'clearpage',
   'cleardoublepage',
   'newpage',
-  'pagebreak',
-  'linebreak',
   'maketitle',
   'tableofcontents',
   'listoffigures',
@@ -214,8 +216,11 @@ const ZERO_ARG_SKIP_MACROS = new Set([
   'vfill',
   'nonumber',
   'notag',
+  'phantomsection',
   'protect',
   'relax',
+  'break',
+  'nobreak',
   'left',
   'right',
 ]);
@@ -332,6 +337,14 @@ const SKIP_MACRO_SPECS = new Map<string, SkipMacroSpec>([
   ['RequirePackage', { required: 1, allowStar: false, maxOptional: 1 }],
   ['LoadClass', { required: 1, allowStar: false, maxOptional: 1 }],
   ['label', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['tag', { required: 1, allowStar: true, maxOptional: 0 }],
+  ['index', { required: 1, allowStar: false, maxOptional: 0 }],
+  ['displaybreak', { required: 0, allowStar: false, maxOptional: 1 }],
+  ['allowdisplaybreaks', { required: 0, allowStar: false, maxOptional: 1 }],
+  ['pagebreak', { required: 0, allowStar: false, maxOptional: 1 }],
+  ['nopagebreak', { required: 0, allowStar: false, maxOptional: 1 }],
+  ['linebreak', { required: 0, allowStar: false, maxOptional: 1 }],
+  ['nolinebreak', { required: 0, allowStar: false, maxOptional: 1 }],
   ['input', { required: 1, allowStar: false, maxOptional: 0 }],
   ['include', { required: 1, allowStar: false, maxOptional: 0 }],
   ['includeonly', { required: 1, allowStar: false, maxOptional: 0 }],
@@ -1357,8 +1370,43 @@ export function isPureMathDelimiterLine(lineText: string): boolean {
   return parseNonBodyDisplayLine(lineText) === 'delimiter';
 }
 
-function isNonBodyDisplayLine(lineText: string): boolean {
+export function isNonBodyDisplayLine(lineText: string): boolean {
   return parseNonBodyDisplayLine(lineText) !== 'body';
+}
+
+export function collectDisplayMathBodyLines(
+  lines: ReadonlyArray<string>,
+  startLine: number,
+  endLine: number,
+): number[] {
+  const bodyLines: number[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const txt = lines[ln - 1] ?? '';
+    if (
+      !isNonBodyDisplayLine(txt) &&
+      tokenizeLatexLine(txt, ln, {
+        includeMathSymbols: true,
+        mathMode: true,
+        initialInMath: ln > startLine,
+      }).length > 0
+    ) {
+      bodyLines.push(ln);
+    }
+  }
+  if (bodyLines.length === 0) {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      const txt = lines[ln - 1] ?? '';
+      if (!isNonBodyDisplayLine(txt)) {
+        bodyLines.push(ln);
+      }
+    }
+  }
+  if (bodyLines.length === 0) {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      bodyLines.push(ln);
+    }
+  }
+  return bodyLines;
 }
 
 const GRAPHEME_SEGMENTER =
@@ -3272,6 +3320,45 @@ export function buildPdfMathTokens(
   if (visualLines.length === 0) return [];
 
   const tokens: PdfMathToken[] = [];
+  const chunksByLine: MathRunChunk[][] = [];
+  const confirmedTagMargins: Array<{ left: number; right: number }> = [];
+
+  const getTagCandidateInfo = (
+    chunk: MathRunChunk,
+    chunks: ReadonlyArray<MathRunChunk>,
+    cIdx: number,
+  ) => {
+    const len = chunk.chars.length;
+    let trimStart = 0;
+    while (trimStart < len && WHITESPACE_CHAR_RE.test(chunk.chars[trimStart].char)) trimStart++;
+    let trimEnd = len;
+    while (trimEnd > trimStart && WHITESPACE_CHAR_RE.test(chunk.chars[trimEnd - 1].char)) trimEnd--;
+    const rawTrimmed = chunk.chars
+      .slice(trimStart, trimEnd)
+      .map((c) => c.char)
+      .join('');
+    if (!/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(rawTrimmed)) {
+      return null;
+    }
+    const chunkLeft = chunk.charXs[trimStart] ?? chunk.charXs[0];
+    const chunkRight = chunk.charXs[trimEnd] ?? chunk.right;
+    const leftGap = cIdx > 0 ? chunkLeft - chunks[cIdx - 1].right : Number.POSITIVE_INFINITY;
+    const rightGap =
+      cIdx + 1 < chunks.length ? chunks[cIdx + 1].charXs[0] - chunkRight : Number.POSITIVE_INFINITY;
+    const multiChunkSeparated =
+      chunks.length >= 2 &&
+      ((cIdx === chunks.length - 1 && leftGap >= 32) ||
+        (cIdx === 0 && rightGap >= 32) ||
+        (leftGap >= 32 && rightGap >= 32));
+    return {
+      trimStart,
+      trimEnd,
+      rawTrimmed,
+      chunkLeft,
+      chunkRight,
+      multiChunkSeparated,
+    };
+  };
 
   for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
     const line = visualLines[lineIdx];
@@ -3374,7 +3461,21 @@ export function buildPdfMathTokens(
     if (current !== null) {
       chunks.push(current);
     }
+    chunksByLine.push(chunks);
 
+    if (chunks.length >= 2) {
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const tagInfo = getTagCandidateInfo(chunks[cIdx], chunks, cIdx);
+        if (tagInfo && tagInfo.multiChunkSeparated) {
+          confirmedTagMargins.push({ left: tagInfo.chunkLeft, right: tagInfo.chunkRight });
+        }
+      }
+    }
+  }
+
+  for (let lineIdx = 0; lineIdx < visualLines.length; lineIdx++) {
+    const line = visualLines[lineIdx];
+    const chunks = chunksByLine[lineIdx];
     let pendingGutter = false;
 
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
@@ -3387,39 +3488,33 @@ export function buildPdfMathTokens(
       const chunkHeight = Math.max(0, chunk.bottom - chunk.top);
 
       // Equation number tags like (1), (2), (3a), (2.1) horizontally separated from formula body
-      let trimStart = 0;
-      while (trimStart < len && WHITESPACE_CHAR_RE.test(chunk.chars[trimStart].char)) trimStart++;
-      let trimEnd = len;
-      while (trimEnd > trimStart && WHITESPACE_CHAR_RE.test(chunk.chars[trimEnd - 1].char)) trimEnd--;
-      const rawTrimmed = chunk.chars
-        .slice(trimStart, trimEnd)
-        .map((c) => c.char)
-        .join('');
-
-      if (/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(rawTrimmed)) {
-        const chunkLeft = chunk.charXs[trimStart] ?? chunk.charXs[0];
-        const chunkRight = chunk.charXs[trimEnd] ?? chunk.right;
-        const leftGap = cIdx > 0 ? chunkLeft - chunks[cIdx - 1].right : Number.POSITIVE_INFINITY;
-        const rightGap =
-          cIdx + 1 < chunks.length ? chunks[cIdx + 1].charXs[0] - chunkRight : Number.POSITIVE_INFINITY;
+      const tagInfo = getTagCandidateInfo(chunk, chunks, cIdx);
+      if (tagInfo) {
+        const inOuterMargin =
+          Number.isFinite(unrot.viewportWidth) &&
+          unrot.viewportWidth > 0 &&
+          (tagInfo.chunkLeft > unrot.viewportWidth * 0.65 ||
+            tagInfo.chunkRight < unrot.viewportWidth * 0.35);
+        const matchesConfirmedMargin = confirmedTagMargins.some(
+          (m) =>
+            Math.abs(tagInfo.chunkLeft - m.left) <= 12 ||
+            Math.abs(tagInfo.chunkRight - m.right) <= 12,
+        );
         const separatedOnLine =
           chunks.length >= 2
-            ? (cIdx === chunks.length - 1 && leftGap >= 32) ||
-              (cIdx === 0 && rightGap >= 32) ||
-              (leftGap >= 32 && rightGap >= 32)
-            : displayMathContext &&
-              Number.isFinite(unrot.viewportWidth) &&
-              unrot.viewportWidth > 0 &&
-              chunkLeft > unrot.viewportWidth * 0.65;
+            ? tagInfo.multiChunkSeparated
+            : displayMathContext && (inOuterMargin || matchesConfirmedMargin);
 
         if (separatedOnLine) {
-          const tagCharXs = chunk.charXs.slice(trimStart, trimEnd + 1);
+          const tagCharXs = chunk.chars.length > 0
+            ? chunk.charXs.slice(tagInfo.trimStart, tagInfo.trimEnd + 1)
+            : [];
           const left = tagCharXs[0];
           const width = Math.max(0, tagCharXs[tagCharXs.length - 1] - left);
           tokens.push({
-            text: rawTrimmed,
-            norm: rawTrimmed.replace(/[()]/g, '').toLowerCase(),
-            rawSym: rawTrimmed,
+            text: tagInfo.rawTrimmed,
+            norm: tagInfo.rawTrimmed.replace(/[()]/g, '').toLowerCase(),
+            rawSym: tagInfo.rawTrimmed,
             isEquationTag: true,
             left,
             top: chunk.top,
@@ -5294,11 +5389,16 @@ export function refineInverseSyncTarget(
   const tokensByLine = new Map<number, SourceToken[]>();
   const windowTokens: SourceToken[] = [];
   for (let ln = minLine; ln <= maxLine; ln++) {
+    const lineText = lines[ln - 1] ?? '';
     const lineInDisplayMath = Boolean(
       displayBlock && ln >= displayBlock.startLine && ln <= displayBlock.endLine,
     );
+    if (lineInDisplayMath && isNonBodyDisplayLine(lineText)) {
+      tokensByLine.set(ln, []);
+      continue;
+    }
     const lineTokens = tokenizeLatexLine(
-      lines[ln - 1] ?? '',
+      lineText,
       ln,
       hasMathInWindow
         ? {

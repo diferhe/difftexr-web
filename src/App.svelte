@@ -38,11 +38,11 @@
     type SyncTexIndex,
   } from './lib/synctex';
   import {
+    collectDisplayMathBodyLines,
     findEnclosingDisplayMathBlock,
     isPureMathDelimiterLine,
     refineForwardSyncTarget,
     refineInverseSyncTarget,
-    tokenizeLatexLine,
     type ForwardRefineOptions,
     type RefinedForwardTarget,
     type RefinedInverseTarget,
@@ -2193,25 +2193,11 @@
         ) ?? forwardSync(index, filePath, line);
       if (!match) return null;
 
-      const bodyLines: number[] = [];
-      for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-        const txt = lines[ln - 1] ?? '';
-        if (
-          !isPureMathDelimiterLine(txt) &&
-          tokenizeLatexLine(txt, ln, {
-            includeMathSymbols: true,
-            mathMode: true,
-            initialInMath: ln > displayBlock.startLine,
-          }).length > 0
-        ) {
-          bodyLines.push(ln);
-        }
-      }
-      if (bodyLines.length === 0) {
-        for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-          bodyLines.push(ln);
-        }
-      }
+      const bodyLines = collectDisplayMathBodyLines(
+        lines,
+        displayBlock.startLine,
+        displayBlock.endLine,
+      );
 
       const clampedLine = Math.max(1, Math.floor(line));
       let blockLineIndex = bodyLines.indexOf(clampedLine);
