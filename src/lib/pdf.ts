@@ -34,6 +34,23 @@ export interface PendingTextLayerPayload {
   nodes: Node[];
 }
 
+export interface PendingRasterPayload {
+  scratch: HTMLCanvasElement;
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  baseViewport: PageViewport;
+  takeOwnership: () => void;
+}
+
+export interface PendingTextReadyPayload {
+  payload: PendingTextLayerPayload | null;
+  textData: PdfPageTextData | null;
+  textLayerFailed: boolean;
+  baseViewport: PageViewport;
+}
+
 export interface RenderedPageResult {
   width: number;
   height: number;
@@ -165,6 +182,9 @@ export function extractPageTextData(
       height: maxY - minY,
       baselineX: bx,
       baselineY: by,
+      dirX: ux,
+      dirY: uy,
+      advance: adv,
       fontName,
       fontFamily,
       hasEOL: Boolean(textItem.hasEOL),
@@ -211,7 +231,11 @@ export function renderPdfPage(
   canvas: HTMLCanvasElement,
   scale: number,
   textLayerEl?: HTMLDivElement | null,
-  opts?: { onCommitTextLayer?: (payload: PendingTextLayerPayload | null) => void },
+  opts?: {
+    onRasterReady?: (raster: PendingRasterPayload) => void;
+    onTextReady?: (text: PendingTextReadyPayload) => void;
+    onCommitTextLayer?: (payload: PendingTextLayerPayload | null) => void;
+  },
 ): PdfRenderHandle {
   let cancelled = false;
   let activeTask: RenderTask | null = null;
@@ -249,6 +273,10 @@ export function renderPdfPage(
   const promise = (async (): Promise<RenderedPageResult> => {
     const page = await doc.getPage(pageNum);
     const scratch = document.createElement('canvas');
+    let ownsScratch = true;
+    const takeOwnership = () => {
+      ownsScratch = false;
+    };
     try {
       if (cancelled) {
         return cancelledResult();
@@ -289,6 +317,36 @@ export function renderPdfPage(
         return cancelledResult();
       }
 
+      // Phase 1: publish raster bitmap immediately before potentially slow text extraction / TextLayer build.
+      if (opts?.onRasterReady) {
+        opts.onRasterReady({
+          scratch,
+          width: viewport.width,
+          height: viewport.height,
+          pixelWidth,
+          pixelHeight,
+          baseViewport,
+          takeOwnership,
+        });
+      } else {
+        const dstCtx = canvas.getContext('2d', { alpha: false });
+        if (!dstCtx) {
+          throw new Error('Unable to acquire target 2D canvas context for PDF display');
+        }
+        if (canvas.width !== pixelWidth) {
+          canvas.width = pixelWidth;
+        }
+        if (canvas.height !== pixelHeight) {
+          canvas.height = pixelHeight;
+        }
+        dstCtx.drawImage(scratch, 0, 0);
+      }
+
+      if (cancelled) {
+        return cancelledResult();
+      }
+
+      // Phase 2: extract selectable text geometry and build TextLayer nodes independently.
       let textData: PdfPageTextData | null = null;
       let staging: HTMLDivElement | null = null;
       let textLayerFailed = false;
@@ -300,7 +358,7 @@ export function renderPdfPage(
         }
         textData = extractPageTextData(pageNum, textContent, baseViewport);
 
-        if (textLayerEl || opts?.onCommitTextLayer) {
+        if (textLayerEl || opts?.onTextReady || opts?.onCommitTextLayer) {
           staging = document.createElement('div');
           activeTextLayer = new TextLayer({
             textContentSource: textContent,
@@ -339,18 +397,6 @@ export function renderPdfPage(
         return cancelledResult();
       }
 
-      const dstCtx = canvas.getContext('2d', { alpha: false });
-      if (!dstCtx) {
-        throw new Error('Unable to acquire target 2D canvas context for PDF display');
-      }
-      if (canvas.width !== pixelWidth) {
-        canvas.width = pixelWidth;
-      }
-      if (canvas.height !== pixelHeight) {
-        canvas.height = pixelHeight;
-      }
-      dstCtx.drawImage(scratch, 0, 0);
-
       const payload: PendingTextLayerPayload | null = staging
         ? {
             mainRotation: staging.getAttribute('data-main-rotation'),
@@ -361,7 +407,14 @@ export function renderPdfPage(
           }
         : null;
 
-      if (opts?.onCommitTextLayer) {
+      if (opts?.onTextReady) {
+        opts.onTextReady({
+          payload,
+          textData,
+          textLayerFailed,
+          baseViewport,
+        });
+      } else if (opts?.onCommitTextLayer) {
         opts.onCommitTextLayer(payload);
       } else if (textLayerEl) {
         if (payload) {
@@ -415,8 +468,10 @@ export function renderPdfPage(
     } finally {
       activeTask = null;
       activeTextLayer = null;
-      scratch.width = 0;
-      scratch.height = 0;
+      if (ownsScratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+      }
       page.cleanup();
     }
   })();

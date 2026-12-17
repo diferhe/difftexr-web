@@ -2139,6 +2139,7 @@
 
     cancelPendingCursorFollow();
     const mySyncSeq = ++syncRequestSeq;
+    pdfPreviewRef?.cancelPendingSyncScroll();
 
     if (resolved.kind === 'diff-source') {
       if (outputTab === 'pdf') {
@@ -2196,7 +2197,11 @@
         const txt = lines[ln - 1] ?? '';
         if (
           !isPureMathDelimiterLine(txt) &&
-          tokenizeLatexLine(txt, ln, { includeMathSymbols: true, mathMode: true }).length > 0
+          tokenizeLatexLine(txt, ln, {
+            includeMathSymbols: true,
+            mathMode: true,
+            initialInMath: ln > displayBlock.startLine,
+          }).length > 0
         ) {
           bodyLines.push(ln);
         }
@@ -2228,6 +2233,7 @@
         cursorCol: column,
         refineOpts: {
           mathMode: true,
+          initialInMath: clampedLine > displayBlock.startLine,
           blockLineIndex,
           blockLineCount: bodyLines.length,
         },
@@ -2268,6 +2274,7 @@
   ): Promise<void> {
     cancelPendingCursorFollow();
     const mySyncSeq = ++syncRequestSeq;
+    pdfPreviewRef?.cancelPendingSyncScroll();
     if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
       return;
@@ -2327,12 +2334,14 @@
     );
     await pdfPreviewRef?.scrollToSyncTarget(match.page, fallbackRects, targetPdfId, {
       viewportRect: refined?.viewportRect,
+      isCurrent: () => !unmounted && mySyncSeq === syncRequestSeq,
     });
   }
 
   async function handleForwardSyncFromDiff(compiledLine: number, column = 0): Promise<void> {
     cancelPendingCursorFollow();
     const mySyncSeq = ++syncRequestSeq;
+    pdfPreviewRef?.cancelPendingSyncScroll();
     if (!latestPdfBytes) {
       showSyncNotice('Compile PDF first for SyncTeX');
       return;
@@ -2405,6 +2414,7 @@
     );
     await pdfPreviewRef?.scrollToSyncTarget(match.page, fallbackRects, targetPdfId, {
       viewportRect: refined?.viewportRect,
+      isCurrent: () => !unmounted && mySyncSeq === syncRequestSeq,
     });
   }
 
@@ -2466,6 +2476,7 @@
     await pdfPreviewRef?.scrollToSyncTarget(match.page, fallbackRects, targetPdfId, {
       gentle: true,
       viewportRect: refined?.viewportRect,
+      isCurrent: () => !unmounted && myFollowSeq === followSeq && mySyncSeq === syncRequestSeq,
     });
   }
 
@@ -2547,6 +2558,7 @@
     const { page, xPt, yPt, vpX, vpY, fromKeyboard } = payload;
     cancelPendingCursorFollow();
     const mySyncSeq = ++syncRequestSeq;
+    pdfPreviewRef?.cancelPendingSyncScroll();
     if (!isPdfSyncReady) {
       showSyncNotice(
         isPdfStale || pdfRevision !== sourceRevision
@@ -2606,7 +2618,7 @@
         { fromKeyboard },
       );
 
-      if (!srcMatch.exact && refined.matchQuality !== 'exact' && diffMatch) {
+      if (refined.matchQuality !== 'exact' && diffMatch) {
         const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
         const diffRefined = refineInverseSyncTarget(
           ctx?.textData ?? null,
@@ -2616,7 +2628,11 @@
           diffMatch.line,
           { fromKeyboard },
         );
-        if (diffMatch.exact || diffRefined.matchQuality === 'exact') {
+        const diffLexicallyBetter =
+          diffRefined.matchQuality === 'exact' ||
+          (diffRefined.matchedWord && !refined.matchedWord) ||
+          (!srcMatch.exact && diffMatch.exact && refined.matchQuality === 'fallback');
+        if (diffLexicallyBetter) {
           await commitDiffInverseJump(diffMatch, diffRefined, page, mySyncSeq);
           return;
         }

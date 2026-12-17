@@ -112,6 +112,9 @@ export interface PdfTextSpan {
   height: number;
   baselineX?: number;
   baselineY: number;
+  dirX?: number;
+  dirY?: number;
+  advance?: number;
   fontName?: string;
   fontFamily?: string;
   hasEOL: boolean;

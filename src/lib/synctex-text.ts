@@ -18,6 +18,8 @@ export interface DisplayMathBlock {
   endLine: number;
   envName: string;
   isMultiRow: boolean;
+  startCol?: number;
+  endCol?: number;
 }
 
 export interface PdfWord {
@@ -36,17 +38,24 @@ export interface PdfWord {
   splitPartnerIndex?: number;
   splitJoinedNorm?: string;
   splitPrefixLen?: number;
+  dirX?: number;
+  dirY?: number;
+  advanceOriginX?: number;
+  advanceOriginY?: number;
+  charOffsets?: number[];
 }
 
 export interface PdfMathToken extends PdfWord {
   rawSym?: string;
   isEquationTag?: boolean;
   isMathSym?: boolean;
+  isSubAtom?: boolean;
   subAtoms?: PdfMathToken[];
 }
 
 export interface ForwardRefineOptions {
   mathMode?: boolean;
+  initialInMath?: boolean;
   blockLineIndex?: number;
   blockLineCount?: number;
 }
@@ -448,6 +457,14 @@ const MULTI_ROW_MATH_ENVS = new Set([
   'eqnarray*',
 ]);
 
+const DISPLAY_MATH_ENV_REQUIRED_ARGS = new Map<string, number>([
+  ['alignat', 1],
+  ['alignat*', 1],
+  ['xalignat', 1],
+  ['xalignat*', 1],
+  ['xxalignat', 1],
+]);
+
 const MATH_COMMAND_TO_CANONICAL: Record<string, string> = {
   // Lowercase Greek + variants
   alpha: 'α',
@@ -676,11 +693,6 @@ const TEXT_IN_MATH_MACROS = new Set([
   'mathrm',
   'mathsf',
   'mathtt',
-]);
-
-const MATH_2LETTER_KEEP = new Set([
-  'ln', 'lg', 'Pr', 'Tr', 'tr', 'Re', 'Im',
-  'dB', 'Hz', 'ms', 'cm', 'mm', 'nm', 'eV', 'kB', 'MB', 'GB',
 ]);
 
 const GREEK_CHAR_RE = /[\u0370-\u03FF]/;
@@ -1048,7 +1060,7 @@ export function findEnclosingDisplayMathBlock(
   const blocks: DisplayMathBlock[] = [];
 
   let activeVerbatimEnv: string | null = null;
-  let activeBlock: { startLine: number; envName: string; sameEnvDepth: number } | null = null;
+  let activeBlock: { startLine: number; startCol: number; envName: string; sameEnvDepth: number } | null = null;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const ln = idx + 1;
@@ -1080,7 +1092,7 @@ export function findEnclosingDisplayMathBlock(
 
         if (nextCh === '[') {
           if (activeBlock === null) {
-            activeBlock = { startLine: ln, envName: '\\[', sameEnvDepth: 1 };
+            activeBlock = { startLine: ln, startCol: i, envName: '\\[', sameEnvDepth: 1 };
           }
           i += 2;
           continue;
@@ -1121,7 +1133,7 @@ export function findEnclosingDisplayMathBlock(
             if (DISPLAY_MATH_ENVS.has(envName)) {
               if (cmd === 'begin') {
                 if (activeBlock === null) {
-                  activeBlock = { startLine: ln, envName, sameEnvDepth: 1 };
+                  activeBlock = { startLine: ln, startCol: i, envName, sameEnvDepth: 1 };
                 } else if (activeBlock.envName === envName) {
                   activeBlock.sameEnvDepth += 1;
                 }
@@ -1148,7 +1160,7 @@ export function findEnclosingDisplayMathBlock(
 
       if (ch === '$' && i + 1 < end && rawLine[i + 1] === '$') {
         if (activeBlock === null) {
-          activeBlock = { startLine: ln, envName: '$$', sameEnvDepth: 1 };
+          activeBlock = { startLine: ln, startCol: i, envName: '$$', sameEnvDepth: 1 };
         } else if (activeBlock.envName === '$$') {
           blocks.push({
             startLine: activeBlock.startLine,
@@ -1261,15 +1273,17 @@ export function isPureMathDelimiterLine(lineText: string): boolean {
       sawDelimiter = true;
       let cur = parsed.nextPos;
       if (cmd === 'begin') {
-        const optSp = skipSpaces(lineText, cur, end);
-        if (optSp < end && lineText[optSp] === '[') {
-          const optClose = findMatchingDelim(lineText, optSp, end, '[', ']');
-          if (optClose !== -1) cur = optClose + 1;
-        }
-        const argSp = skipSpaces(lineText, cur, end);
-        if (argSp < end && lineText[argSp] === '{') {
+        const reqArgs = DISPLAY_MATH_ENV_REQUIRED_ARGS.get(parsed.envName) ?? 0;
+        for (let r = 0; r < reqArgs; r++) {
+          const argSp = skipSpaces(lineText, cur, end);
+          if (argSp >= end || lineText[argSp] !== '{') {
+            return false;
+          }
           const argClose = findMatchingDelim(lineText, argSp, end, '{', '}');
-          if (argClose !== -1) cur = argClose + 1;
+          if (argClose === -1) {
+            return false;
+          }
+          cur = argClose + 1;
         }
       }
       i = cur;
@@ -1282,6 +1296,31 @@ export function isPureMathDelimiterLine(lineText: string): boolean {
   return sawDelimiter;
 }
 
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+function splitGraphemes(s: string): string[] {
+  if (!s) return [];
+  if (GRAPHEME_SEGMENTER) {
+    const segments: string[] = [];
+    for (const seg of GRAPHEME_SEGMENTER.segment(s)) {
+      segments.push(seg.segment);
+    }
+    return segments;
+  }
+  const graphemes: string[] = [];
+  for (const cp of s) {
+    if (COMBINING_MARK_RE.test(cp) && graphemes.length > 0) {
+      graphemes[graphemes.length - 1] += cp;
+    } else {
+      graphemes.push(cp);
+    }
+  }
+  return graphemes;
+}
+
 /**
  * Tokenize a single line of LaTeX source into word, number, macro, and optional math tokens
  * with exact 0-based raw `[startCol, endCol]` character offsets.
@@ -1289,17 +1328,21 @@ export function isPureMathDelimiterLine(lineText: string): boolean {
 export function tokenizeLatexLine(
   lineText: string,
   lineNumber?: number,
-  opts?: { includeMathSymbols?: boolean; mathMode?: boolean },
+  opts?: { includeMathSymbols?: boolean; mathMode?: boolean; initialInMath?: boolean },
 ): SourceToken[] {
   const tokens: SourceToken[] = [];
   const visibleEnd = findUnescapedCommentStart(lineText);
   const includeMath = Boolean(opts?.includeMathSymbols);
-  let inMath = Boolean(opts?.mathMode);
+  let inMath =
+    opts?.initialInMath !== undefined ? Boolean(opts.initialInMath) : Boolean(opts?.mathMode);
 
-  // Single-line / opening display math delimiters (\[...\], $$...$$) start outside math mode
-  if (includeMath && inMath) {
+  // Single-line / opening display math delimiters (\[...\], \begin{eq}...\end{eq}, $$...$$)
+  // start outside math mode when initialInMath was not explicitly supplied.
+  if (includeMath && inMath && opts?.initialInMath === undefined) {
     let firstOpenBracket = -1;
     let firstCloseBracket = -1;
+    let firstBeginMathEnv = -1;
+    let firstEndMathEnv = -1;
     let dollarDollarCount = 0;
     let firstDollarDollarPos = -1;
     let k = 0;
@@ -1316,8 +1359,22 @@ export function tokenizeLatexLine(
           if (nc === '[' && firstOpenBracket === -1) firstOpenBracket = k;
           else if (nc === ']' && firstCloseBracket === -1) firstCloseBracket = k;
           if (isAsciiLetter(nc)) {
-            k += 2;
-            while (k < visibleEnd && isAsciiLetter(lineText[k])) k++;
+            let cEnd = k + 2;
+            while (cEnd < visibleEnd && isAsciiLetter(lineText[cEnd])) cEnd++;
+            const envCmd = lineText.slice(k + 1, cEnd);
+            if (envCmd === 'begin' || envCmd === 'end') {
+              const parsed = readBracedEnvName(lineText, cEnd, visibleEnd);
+              if (parsed && DISPLAY_MATH_ENVS.has(parsed.envName)) {
+                if (envCmd === 'begin' && firstBeginMathEnv === -1) {
+                  firstBeginMathEnv = k;
+                } else if (envCmd === 'end' && firstEndMathEnv === -1) {
+                  firstEndMathEnv = k;
+                }
+                k = parsed.nextPos;
+                continue;
+              }
+            }
+            k = cEnd;
             continue;
           }
         }
@@ -1332,17 +1389,49 @@ export function tokenizeLatexLine(
       }
       k++;
     }
+
+    const hasMathLikeSyntax = (s: string): boolean => {
+      if (!s) return false;
+      if (
+        /[=+*^_<>|∫∑∏∇∂≤≥≠≈≡∼→⇒∈⊂∪∩]|(?:^|\s)[+\-](?:\s|\d|[A-Za-z])|\\[A-Za-z]+/.test(
+          s,
+        )
+      ) {
+        return true;
+      }
+      return /^(?:[A-Za-z]|\d+(?:\.\d+)?)$/.test(s);
+    };
+
     if (
+      firstBeginMathEnv !== -1 &&
+      (firstEndMathEnv === -1 || firstBeginMathEnv < firstEndMathEnv)
+    ) {
+      inMath = false;
+    } else if (
       firstOpenBracket !== -1 &&
       (firstCloseBracket === -1 || firstOpenBracket < firstCloseBracket)
     ) {
       inMath = false;
-    } else if (
-      dollarDollarCount >= 2 ||
-      (dollarDollarCount === 1 &&
-        lineText.slice(0, firstDollarDollarPos).trim().length === 0)
-    ) {
+    } else if (dollarDollarCount >= 2) {
       inMath = false;
+    } else if (dollarDollarCount === 1) {
+      const beforeDollar = lineText
+        .slice(0, firstDollarDollarPos)
+        .replace(/\\DIF(?:add|del)(?:begin|end)(?:FL)?\b/g, '')
+        .trim();
+      const afterDollar = lineText
+        .slice(firstDollarDollarPos + 2, visibleEnd)
+        .replace(/\\DIF(?:add|del)(?:begin|end)(?:FL)?\b/g, '')
+        .trim();
+      const beforeOutsideInline = beforeDollar.replace(/\$[^$]*\$/g, '').trim();
+      if (
+        beforeDollar.length === 0 ||
+        (afterDollar.length > 0 &&
+          hasMathLikeSyntax(afterDollar) &&
+          !hasMathLikeSyntax(beforeOutsideInline))
+      ) {
+        inMath = false;
+      }
     }
   }
 
@@ -1393,8 +1482,7 @@ export function tokenizeLatexLine(
       const kind: SourceToken['kind'] = !hasLetter && hasDigit ? 'number' : 'word';
       const hasCharOffsets =
         foldedCharStarts.length > 0 &&
-        foldedCharStarts.length === foldedChars.length &&
-        foldedCharEnds.length === foldedChars.length;
+        foldedCharStarts.length === foldedCharEnds.length;
       pushDirectToken(
         tokStart,
         tokEnd,
@@ -1422,9 +1510,21 @@ export function tokenizeLatexLine(
     }
     tokEnd = end;
     foldedChars += folded;
-    for (let k = 0; k < folded.length; k++) {
-      foldedCharStarts.push(start);
-      foldedCharEnds.push(end);
+    const codePoints = Array.from(folded);
+    const isCombiningOnly =
+      codePoints.length > 0 && codePoints.every((cp) => COMBINING_MARK_RE.test(cp));
+    if (
+      isCombiningOnly &&
+      foldedCharStarts.length > 0 &&
+      foldedCharEnds[foldedCharEnds.length - 1] === start
+    ) {
+      foldedCharEnds[foldedCharEnds.length - 1] = end;
+    } else {
+      const graphemes = splitGraphemes(folded);
+      for (let k = 0; k < graphemes.length; k++) {
+        foldedCharStarts.push(start);
+        foldedCharEnds.push(end);
+      }
     }
     if (letter) hasLetter = true;
     if (digit) hasDigit = true;
@@ -1678,6 +1778,18 @@ export function tokenizeLatexLine(
             }
             const envName = lineText.slice(braceStart + 1, close).trim();
             cur = close + 1;
+            if (includeMath && DISPLAY_MATH_ENVS.has(envName)) {
+              if (cmd === 'begin') {
+                const reqArgs = DISPLAY_MATH_ENV_REQUIRED_ARGS.get(envName) ?? 0;
+                for (let r = 0; r < reqArgs; r++) {
+                  cur = skipRequiredBrace(cur, end);
+                }
+              }
+              flushToken();
+              inMath = cmd === 'begin';
+              i = cur;
+              continue;
+            }
             if (cmd === 'begin') {
               if (ENV_WITH_OPT_OPTION.has(envName)) {
                 cur = skipOptionalBracket(cur, end);
@@ -1906,6 +2018,24 @@ interface ExpandedSpanChar {
   isTrueHyphen: boolean;
 }
 
+interface RotatedSpanInfo {
+  dirX: number;
+  dirY: number;
+  originX: number;
+  originY: number;
+  totalAdv: number;
+}
+
+function isRotatedTextSpan(span: PdfTextSpan): boolean {
+  return (
+    span.dirX !== undefined &&
+    span.dirY !== undefined &&
+    Number.isFinite(span.dirX) &&
+    Number.isFinite(span.dirY) &&
+    (Math.abs(span.dirY) > 0.35 || span.dirX < -0.5)
+  );
+}
+
 function getCharWeight(ch: string): number {
   if (WHITESPACE_CHAR_RE.test(ch)) return 0.4;
   if (COMBINING_MARK_RE.test(ch)) return 0;
@@ -1915,9 +2045,19 @@ function getCharWeight(ch: string): number {
   return 1.0;
 }
 
-function expandSpanChars(span: PdfTextSpan): { chars: ExpandedSpanChar[]; charXs: number[] } {
+function expandSpanChars(span: PdfTextSpan): {
+  chars: ExpandedSpanChar[];
+  charXs: number[];
+  rotated?: RotatedSpanInfo;
+  charOffsets?: number[];
+} {
   const expanded: ExpandedSpanChar[] = [];
   for (const rawCh of span.str) {
+    if (COMBINING_MARK_RE.test(rawCh) && expanded.length > 0) {
+      expanded[expanded.length - 1].char += rawCh;
+      continue;
+    }
+
     const lig = LIGATURE_MAP[rawCh];
     if (lig) {
       for (const subCh of lig) {
@@ -1957,26 +2097,122 @@ function expandSpanChars(span: PdfTextSpan): { chars: ExpandedSpanChar[]; charXs
   const width = Number.isFinite(span.width) ? Math.max(0, span.width) : 0;
   const totalWeight = expanded.reduce((acc, item) => acc + item.weight, 0);
 
-  const charXs: number[] = [left];
-  if (expanded.length === 0) {
-    return { chars: expanded, charXs };
-  }
-
-  if (width <= 0 || totalWeight <= 0) {
-    for (let i = 0; i < expanded.length; i++) {
-      charXs.push(left + (width * (i + 1)) / expanded.length);
+  const distributeLinear = (start: number, spanLen: number): number[] => {
+    const out: number[] = [start];
+    if (expanded.length === 0) return out;
+    if (spanLen <= 0 || totalWeight <= 0) {
+      for (let i = 0; i < expanded.length; i++) {
+        out.push(start + (spanLen * (i + 1)) / expanded.length);
+      }
+      return out;
     }
+    let acc = 0;
+    for (let i = 0; i < expanded.length; i++) {
+      acc += expanded[i].weight;
+      out.push(start + spanLen * (acc / totalWeight));
+    }
+    out[out.length - 1] = start + spanLen;
+    return out;
+  };
+
+  const charXs = distributeLinear(left, width);
+  if (!isRotatedTextSpan(span)) {
     return { chars: expanded, charXs };
   }
 
-  let acc = 0;
-  for (let i = 0; i < expanded.length; i++) {
-    acc += expanded[i].weight;
-    charXs.push(left + width * (acc / totalWeight));
-  }
-  charXs[charXs.length - 1] = left + width;
+  const rawDx = span.dirX!;
+  const rawDy = span.dirY!;
+  const dLen = Math.hypot(rawDx, rawDy) || 1;
+  const ux = rawDx / dLen;
+  const uy = rawDy / dLen;
+  const spanW = Math.max(0, Number.isFinite(span.width) ? span.width : 0);
+  const spanH = Math.max(0, Number.isFinite(span.height) ? span.height : 0);
+  const totalAdv =
+    span.advance !== undefined && Number.isFinite(span.advance) && span.advance > 0
+      ? span.advance
+      : Math.abs(uy) >= Math.abs(ux)
+        ? spanH
+        : spanW;
+  const hasBx = span.baselineX !== undefined && Number.isFinite(span.baselineX);
+  const originX = hasBx
+    ? span.baselineX!
+    : ux < -0.5
+      ? left + spanW
+      : ux > 0.5
+        ? left
+        : left + spanW * 0.5;
+  const originY = hasBx
+    ? span.baselineY
+    : uy < -0.35
+      ? (Number.isFinite(span.top) ? span.top : 0) + spanH
+      : uy > 0.35
+        ? (Number.isFinite(span.top) ? span.top : 0)
+        : span.baselineY;
 
-  return { chars: expanded, charXs };
+  const charOffsets = distributeLinear(0, totalAdv);
+  return {
+    chars: expanded,
+    charXs,
+    rotated: { dirX: ux, dirY: uy, originX, originY, totalAdv },
+    charOffsets,
+  };
+}
+
+function sliceRotatedWordBounds(
+  span: PdfTextSpan,
+  rot: RotatedSpanInfo,
+  offStart: number,
+  offEnd: number,
+): { left: number; top: number; width: number; height: number } {
+  const spanW = Math.max(0, span.width);
+  const spanH = Math.max(0, span.height);
+  if (Math.abs(rot.dirY) > 0.35 && Math.abs(rot.dirX) <= 0.35) {
+    const y0 = rot.originY + offStart * rot.dirY;
+    const y1 = rot.originY + offEnd * rot.dirY;
+    const top = Math.max(span.top, Math.min(span.top + spanH, Math.min(y0, y1)));
+    const bottom = Math.max(span.top, Math.min(span.top + spanH, Math.max(y0, y1)));
+    return {
+      left: span.left,
+      top,
+      width: spanW,
+      height: Math.max(2, bottom - top),
+    };
+  }
+  if (rot.dirX < -0.5 && Math.abs(rot.dirY) <= 0.35) {
+    const x0 = rot.originX + offStart * rot.dirX;
+    const x1 = rot.originX + offEnd * rot.dirX;
+    const left = Math.max(span.left, Math.min(span.left + spanW, Math.min(x0, x1)));
+    const right = Math.max(span.left, Math.min(span.left + spanW, Math.max(x0, x1)));
+    return {
+      left,
+      top: span.top,
+      width: Math.max(2, right - left),
+      height: spanH,
+    };
+  }
+  const p0x = rot.originX + offStart * rot.dirX;
+  const p0y = rot.originY + offStart * rot.dirY;
+  const p1x = rot.originX + offEnd * rot.dirX;
+  const p1y = rot.originY + offEnd * rot.dirY;
+  const pad = Math.max(4, 0.5 * Math.min(spanW, spanH));
+  const left = Math.max(span.left, Math.min(p0x, p1x) - pad);
+  const right = Math.min(span.left + spanW, Math.max(p0x, p1x) + pad);
+  const top = Math.max(span.top, Math.min(p0y, p1y) - pad);
+  const bottom = Math.min(span.top + spanH, Math.max(p0y, p1y) + pad);
+  return {
+    left,
+    top,
+    width: Math.max(2, right - left),
+    height: Math.max(2, bottom - top),
+  };
+}
+
+function buildMonotonicBoundsXs(left: number, width: number, count: number): number[] {
+  const xs: number[] = [left];
+  for (let i = 1; i <= count; i++) {
+    xs.push(left + (width * i) / Math.max(1, count));
+  }
+  return xs;
 }
 
 interface VisualLineGroup {
@@ -1987,6 +2223,7 @@ interface VisualLineGroup {
   height: number;
   maxHeight: number;
   primaryBaselines: number[];
+  hasRotatedSpan: boolean;
 }
 
 function medianOf(nums: ReadonlyArray<number>): number {
@@ -2018,30 +2255,34 @@ function groupSpansIntoLines(spans: ReadonlyArray<PdfTextSpan>): VisualLineGroup
 
   for (const span of sorted) {
     const spanBottom = span.top + Math.max(0, span.height);
+    const spanRotated = isRotatedTextSpan(span);
     let bestLine: VisualLineGroup | null = null;
     let bestDy = Number.POSITIVE_INFINITY;
 
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      const maxH = Math.max(line.height, span.height, 1);
-      const minH = Math.min(line.height, span.height);
-      const dy = Math.abs(span.baselineY - line.baselineY);
-      if (dy > Math.max(8, 0.85 * maxH) && span.baselineY - line.baselineY > 20) {
-        break;
-      }
+    if (!spanRotated) {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (line.hasRotatedSpan) continue;
+        const maxH = Math.max(line.height, span.height, 1);
+        const minH = Math.min(line.height, span.height);
+        const dy = Math.abs(span.baselineY - line.baselineY);
+        if (dy > Math.max(8, 0.85 * maxH) && span.baselineY - line.baselineY > 20) {
+          break;
+        }
 
-      const isSubOrSuper = minH > 0 && minH <= 0.72 * maxH;
-      const tol = isSubOrSuper ? Math.max(4, 0.75 * maxH) : Math.max(4, 0.55 * maxH);
-      if (dy > tol) continue;
+        const isSubOrSuper = minH > 0 && minH <= 0.72 * maxH;
+        const tol = isSubOrSuper ? Math.max(4, 0.75 * maxH) : Math.max(4, 0.55 * maxH);
+        if (dy > tol) continue;
 
-      const overlap = Math.min(spanBottom, line.bottom) - Math.max(span.top, line.top);
-      const verticalCompatible =
-        overlap > -2 || line.height <= 0 || span.height <= 0;
-      if (!verticalCompatible) continue;
+        const overlap = Math.min(spanBottom, line.bottom) - Math.max(span.top, line.top);
+        const verticalCompatible =
+          overlap > -2 || line.height <= 0 || span.height <= 0;
+        if (!verticalCompatible) continue;
 
-      if (dy < bestDy) {
-        bestDy = dy;
-        bestLine = line;
+        if (dy < bestDy) {
+          bestDy = dy;
+          bestLine = line;
+        }
       }
     }
 
@@ -2071,12 +2312,19 @@ function groupSpansIntoLines(spans: ReadonlyArray<PdfTextSpan>): VisualLineGroup
         height: maxH,
         maxHeight: maxH,
         primaryBaselines: [span.baselineY],
+        hasRotatedSpan: spanRotated,
       });
     }
   }
 
   lines.sort((a, b) => a.baselineY - b.baselineY);
   return lines;
+}
+
+interface RotatedChunkContext {
+  span: PdfTextSpan;
+  rot: RotatedSpanInfo;
+  charOffsets: number[];
 }
 
 interface RunChunk {
@@ -2088,6 +2336,63 @@ interface RunChunk {
   heightSum: number;
   spanCount: number;
   gutterBefore: boolean;
+  rotatedSpan?: RotatedChunkContext;
+}
+
+function buildChunkSliceGeometry(
+  chunk: {
+    charXs: number[];
+    top: number;
+    bottom: number;
+    rotatedSpan?: RotatedChunkContext;
+  },
+  start: number,
+  end: number,
+): {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  charXs: number[];
+  dirX?: number;
+  dirY?: number;
+  advanceOriginX?: number;
+  advanceOriginY?: number;
+  charOffsets?: number[];
+} {
+  if (chunk.rotatedSpan) {
+    const { span, rot, charOffsets } = chunk.rotatedSpan;
+    const wordOffsets = charOffsets.slice(start, end + 1);
+    const offStart = wordOffsets[0] ?? 0;
+    const offEnd = wordOffsets[wordOffsets.length - 1] ?? offStart;
+    const bounds = sliceRotatedWordBounds(span, rot, offStart, offEnd);
+    return {
+      left: bounds.left,
+      top: bounds.top,
+      width: bounds.width,
+      height: bounds.height,
+      charXs: buildMonotonicBoundsXs(
+        bounds.left,
+        bounds.width,
+        Math.max(1, wordOffsets.length - 1),
+      ),
+      dirX: rot.dirX,
+      dirY: rot.dirY,
+      advanceOriginX: rot.originX,
+      advanceOriginY: rot.originY,
+      charOffsets: wordOffsets,
+    };
+  }
+  const wordCharXs = chunk.charXs.slice(start, end + 1);
+  const left = wordCharXs[0];
+  const width = Math.max(0, wordCharXs[wordCharXs.length - 1] - left);
+  return {
+    left,
+    top: chunk.top,
+    width,
+    height: Math.max(0, chunk.bottom - chunk.top),
+    charXs: wordCharXs,
+  };
 }
 
 interface LineWordCandidateInfo {
@@ -2191,6 +2496,31 @@ function fromUnrotatedCaret(
   H: number,
   rot: PageRotation,
 ): PdfSyncCaret {
+  if (c.width !== undefined) {
+    switch (rot) {
+      case 90:
+        return {
+          x: W - c.top,
+          top: c.x,
+          height: c.width,
+        };
+      case 180:
+        return {
+          x: W - (c.x + c.width),
+          top: H - c.top,
+          width: c.width,
+          height: 2,
+        };
+      case 270:
+        return {
+          x: c.top,
+          top: H - (c.x + c.width),
+          height: c.width,
+        };
+      default:
+        return c;
+    }
+  }
   switch (rot) {
     case 90:
       return {
@@ -2231,9 +2561,9 @@ function toUnrotatedPageData(pageData: PdfPageTextData): PdfPageTextData {
         : rot === 270
           ? span.left + span.width * 0.8
           : span.left;
-    const bx = span.baselineX !== undefined && Number.isFinite(span.baselineX)
-      ? span.baselineX
-      : defaultBx;
+    const hasExplicitBx =
+      span.baselineX !== undefined && Number.isFinite(span.baselineX);
+    const bx = hasExplicitBx ? span.baselineX! : defaultBx;
     const uBase = toUnrotatedPoint(bx, span.baselineY, W, H, rot);
     const out: PdfTextSpan = {
       str: span.str,
@@ -2244,6 +2574,27 @@ function toUnrotatedPageData(pageData: PdfPageTextData): PdfPageTextData {
       baselineY: uBase.y,
       hasEOL: span.hasEOL,
     };
+    if (hasExplicitBx) out.baselineX = uBase.x;
+    if (
+      span.dirX !== undefined &&
+      span.dirY !== undefined &&
+      Number.isFinite(span.dirX) &&
+      Number.isFinite(span.dirY)
+    ) {
+      const dx = span.dirX;
+      const dy = span.dirY;
+      if (rot === 90) {
+        out.dirX = dy;
+        out.dirY = -dx;
+      } else if (rot === 180) {
+        out.dirX = -dx;
+        out.dirY = -dy;
+      } else if (rot === 270) {
+        out.dirX = -dy;
+        out.dirY = dx;
+      }
+    }
+    if (span.advance !== undefined) out.advance = span.advance;
     if (span.fontName !== undefined) out.fontName = span.fontName;
     if (span.fontFamily !== undefined) out.fontFamily = span.fontFamily;
     return out;
@@ -2269,27 +2620,38 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
       // Dropped decorative glyphs such as \cancel slashes or cmex control glyphs
       continue;
     }
-    const trimmed = stripped.trim();
-    if (/^:+$/.test(trimmed)) {
-      if (span.fontName && /lasy/i.test(span.fontName)) {
-        continue;
-      }
-      if (trimmed.length >= 3 && span.height <= 8.5) {
-        // Dropped \uwave wavy-underline colon runs
-        continue;
-      }
-    }
     cleaned.push(stripped === span.str ? span : { ...span, str: stripped });
   }
 
-  return cleaned.filter((span) => {
-    const trimmed = span.str.trim();
-    if (!/^:+$/.test(trimmed) || span.height > 8.5) {
-      return true;
+  interface FontColonStats {
+    hasNonColon: boolean;
+    hasLongColonRun: boolean;
+    colonSpans: PdfTextSpan[];
+  }
+  const fontStats = new Map<string, FontColonStats>();
+  for (const span of cleaned) {
+    if (!span.fontName) continue;
+    let stats = fontStats.get(span.fontName);
+    if (!stats) {
+      stats = { hasNonColon: false, hasLongColonRun: false, colonSpans: [] };
+      fontStats.set(span.fontName, stats);
     }
+    const trimmed = span.str.trim();
+    if (!trimmed) continue;
+    if (/^:+$/.test(trimmed)) {
+      stats.colonSpans.push(span);
+      if (trimmed.length >= 3 && span.height <= 8.5) {
+        stats.hasLongColonRun = true;
+      }
+    } else {
+      stats.hasNonColon = true;
+    }
+  }
+
+  const hasCoveringSpanAbove = (span: PdfTextSpan): boolean => {
     const sLeft = span.left;
     const sRight = span.left + Math.max(0, span.width);
-    const hasCoveringSpanAbove = cleaned.some((other) => {
+    return cleaned.some((other) => {
       if (other === span || /^:+$/.test(other.str.trim())) return false;
       if (span.fontName && other.fontName && span.fontName === other.fontName) {
         return false;
@@ -2302,7 +2664,98 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
         oRight >= sLeft - 2
       );
     });
-    return !hasCoveringSpanAbove;
+  };
+
+  const isHorizontallyTiledColon = (a: PdfTextSpan, b: PdfTextSpan): boolean => {
+    if (a === b || a.height > 8.5 || b.height > 8.5) return false;
+    if (Math.abs(a.baselineY - b.baselineY) > 1.5) return false;
+    const aRight = a.left + Math.max(0, a.width);
+    const bRight = b.left + Math.max(0, b.width);
+    return Math.max(a.left - bRight, b.left - aRight) <= 3;
+  };
+
+  const confirmedWaveFonts = new Set<string>();
+  for (const [fontName, stats] of fontStats.entries()) {
+    if (/lasy/i.test(fontName)) {
+      confirmedWaveFonts.add(fontName);
+      continue;
+    }
+    if (!stats.hasNonColon && stats.hasLongColonRun) {
+      confirmedWaveFonts.add(fontName);
+      continue;
+    }
+    if (!stats.hasNonColon && stats.colonSpans.length >= 2) {
+      let foundTiledCoveredPair = false;
+      for (let i = 0; i < stats.colonSpans.length && !foundTiledCoveredPair; i++) {
+        for (let j = i + 1; j < stats.colonSpans.length; j++) {
+          const a = stats.colonSpans[i];
+          const b = stats.colonSpans[j];
+          if (
+            isHorizontallyTiledColon(a, b) &&
+            (hasCoveringSpanAbove(a) || hasCoveringSpanAbove(b))
+          ) {
+            foundTiledCoveredPair = true;
+            break;
+          }
+        }
+      }
+      if (foundTiledCoveredPair) {
+        confirmedWaveFonts.add(fontName);
+      }
+    }
+  }
+
+  return cleaned.filter((span) => {
+    const trimmed = span.str.trim();
+    if (!/^:+$/.test(trimmed)) {
+      return true;
+    }
+    if (span.fontName && /lasy/i.test(span.fontName)) {
+      return false;
+    }
+    if (trimmed.length >= 3 && span.height <= 8.5) {
+      return false;
+    }
+    if (span.height > 8.5) {
+      return true;
+    }
+    if (span.fontName && confirmedWaveFonts.has(span.fontName)) {
+      return false;
+    }
+
+    const hasInlineNeighbor = cleaned.some(
+      (other) =>
+        other !== span &&
+        !/^:+$/.test(other.str.trim()) &&
+        other.str.trim().length > 0 &&
+        Math.abs(other.baselineY - span.baselineY) <= 2.5,
+    );
+    if (hasInlineNeighbor || !hasCoveringSpanAbove(span)) {
+      return true;
+    }
+
+    const isTiled = cleaned.some(
+      (other) =>
+        /^:+$/.test(other.str.trim()) &&
+        isHorizontallyTiledColon(span, other) &&
+        (!span.fontName || !other.fontName || span.fontName === other.fontName),
+    );
+    const isTwoColonWaveOnly =
+      trimmed.length === 2 &&
+      Boolean(span.fontName && !fontStats.get(span.fontName)?.hasNonColon);
+    const isFontlessNearLongWave =
+      !span.fontName &&
+      cleaned.some(
+        (other) =>
+          other !== span &&
+          /^:{3,}$/.test(other.str.trim()) &&
+          other.height <= 8.5 &&
+          Math.abs(other.baselineY - span.baselineY) <= 10 &&
+          other.left <= span.left + Math.max(0, span.width) + 4 &&
+          other.left + Math.max(0, other.width) >= span.left - 4,
+      );
+
+    return !(isTiled || isTwoColonWaveOnly || isFontlessNearLongWave);
   });
 }
 
@@ -2342,11 +2795,13 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
         continue;
       }
 
-      const { chars, charXs } = expandSpanChars(span);
+      const { chars, charXs, rotated, charOffsets } = expandSpanChars(span);
       if (chars.length === 0) continue;
 
       const spanBottom = span.top + Math.max(0, span.height);
       const spanRight = span.left + Math.max(0, span.width);
+      const rotatedSpan =
+        rotated && charOffsets ? { span, rot: rotated, charOffsets } : undefined;
 
       if (current !== null) {
         const prevChunk: RunChunk = current;
@@ -2356,7 +2811,13 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
         const mergeLimit = Math.max(1.2, 0.22 * avgH);
         const overlapLimit = -Math.max(4, 0.5 * avgH);
 
-        if (!sawWhitespaceSpan && gap <= mergeLimit && gap >= overlapLimit) {
+        if (
+          !rotatedSpan &&
+          !prevChunk.rotatedSpan &&
+          !sawWhitespaceSpan &&
+          gap <= mergeLimit &&
+          gap >= overlapLimit
+        ) {
           const prevRight = prevChunk.charXs[prevChunk.charXs.length - 1];
           const nextLeft = charXs[0];
           const prevCharStart = prevChunk.charXs[Math.max(0, prevChunk.charXs.length - 2)];
@@ -2392,6 +2853,7 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
           heightSum: Math.max(0, span.height),
           spanCount: 1,
           gutterBefore: isGutter,
+          rotatedSpan,
         };
         sawWhitespaceSpan = false;
       } else {
@@ -2404,6 +2866,7 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
           heightSum: Math.max(0, span.height),
           spanCount: 1,
           gutterBefore: false,
+          rotatedSpan,
         };
         sawWhitespaceSpan = false;
       }
@@ -2493,24 +2956,30 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
         const norm = normalizeMatchKey(rawText);
         if (norm.length === 0) continue;
 
-        const wordCharXs = chunk.charXs.slice(start, end + 1);
-        const left = wordCharXs[0];
-        const width = Math.max(0, wordCharXs[wordCharXs.length - 1] - left);
+        const geom = buildChunkSliceGeometry(chunk, start, end);
         const wordIndex = words.length;
 
-        words.push({
+        const wordObj: PdfWord = {
           text: rawText,
           norm,
-          left,
-          top: chunk.top,
-          width,
-          height: chunkHeight,
+          left: geom.left,
+          top: geom.top,
+          width: geom.width,
+          height: geom.height,
           baselineY: line.baselineY,
           lineIndex: lineIdx,
           wordIndex,
           gutterBefore: pendingGutter,
-          charXs: wordCharXs,
-        });
+          charXs: geom.charXs,
+        };
+        if (geom.charOffsets) {
+          wordObj.dirX = geom.dirX;
+          wordObj.dirY = geom.dirY;
+          wordObj.advanceOriginX = geom.advanceOriginX;
+          wordObj.advanceOriginY = geom.advanceOriginY;
+          wordObj.charOffsets = geom.charOffsets;
+        }
+        words.push(wordObj);
         pendingGutter = false;
         chunkLastWordIdx = wordIndex;
         chunkLastWordEnd = end;
@@ -2520,16 +2989,16 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
             firstWordIdx: wordIndex,
             lastWordIdx: wordIndex,
             lastWordTrailingHyphen: false,
-            segLeft: left,
-            segRight: left + width,
+            segLeft: geom.left,
+            segRight: geom.left + geom.width,
             baselineY: line.baselineY,
             lineHeight: Math.max(line.height, chunkHeight, 10),
           };
         } else {
           activeSeg.lastWordIdx = wordIndex;
           activeSeg.lastWordTrailingHyphen = false;
-          activeSeg.segLeft = Math.min(activeSeg.segLeft, left);
-          activeSeg.segRight = Math.max(activeSeg.segRight, left + width);
+          activeSeg.segLeft = Math.min(activeSeg.segLeft, geom.left);
+          activeSeg.segRight = Math.max(activeSeg.segRight, geom.left + geom.width);
         }
       }
 
@@ -2566,7 +3035,7 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
     for (const seg of segsCur) {
       if (!seg.lastWordTrailingHyphen) continue;
       const lastWord = words[seg.lastWordIdx];
-      if (!lastWord || !LETTER_RE.test(lastWord.text[lastWord.text.length - 1] ?? '')) continue;
+      if (!lastWord || !LETTER_RE.test(lastWord.text.replace(/\p{M}+$/u, '').slice(-1))) continue;
 
       let targetNextSeg: LineWordCandidateInfo | null = null;
       if (segsCur.length === 1 && segsNext.length === 1) {
@@ -2596,7 +3065,7 @@ export function buildPdfTextWords(pageData: PdfPageTextData): PdfWord[] {
       const joinedNorm = normalizeMatchKey(lastWord.text + firstNext.text);
       if (!joinedNorm) continue;
 
-      const prefixLen = lastWord.text.length;
+      const prefixLen = Math.max(0, lastWord.charXs.length - 1);
       lastWord.endsWithHyphen = true;
       lastWord.splitPartnerIndex = firstNext.wordIndex;
       lastWord.splitJoinedNorm = joinedNorm;
@@ -2623,6 +3092,7 @@ interface MathRunChunk {
   lastSpanHeight: number;
   lastSpanBaselineY: number;
   lastSpanAsciiLettersOnly: boolean;
+  rotatedSpan?: RotatedChunkContext;
 }
 
 function appendChunkChars(
@@ -2700,7 +3170,7 @@ export function buildPdfMathTokens(
         continue;
       }
 
-      const { chars, charXs } = expandSpanChars(span);
+      const { chars, charXs, rotated, charOffsets } = expandSpanChars(span);
       if (chars.length === 0) continue;
 
       const spanHeight = Math.max(0, span.height);
@@ -2708,6 +3178,8 @@ export function buildPdfMathTokens(
       const spanRight = span.left + Math.max(0, span.width);
       const curAsciiOnly = ASCII_LETTER_ONLY_SPAN_RE.test(span.str);
       const curStartsUpper = /^[A-Z]/.test(span.str);
+      const rotatedSpan =
+        rotated && charOffsets ? { span, rot: rotated, charOffsets } : undefined;
 
       if (current !== null) {
         const prevChunk: MathRunChunk = current;
@@ -2723,6 +3195,8 @@ export function buildPdfMathTokens(
         const sameBaseline = Math.abs(span.baselineY - prevChunk.lastSpanBaselineY) <= 1.8;
 
         if (
+          !rotatedSpan &&
+          !prevChunk.rotatedSpan &&
           !sawWhitespaceSpan &&
           gap <= mergeLimit &&
           gap >= overlapLimit &&
@@ -2754,6 +3228,7 @@ export function buildPdfMathTokens(
           lastSpanHeight: spanHeight,
           lastSpanBaselineY: span.baselineY,
           lastSpanAsciiLettersOnly: curAsciiOnly,
+          rotatedSpan,
         };
         sawWhitespaceSpan = false;
       } else {
@@ -2769,6 +3244,7 @@ export function buildPdfMathTokens(
           lastSpanHeight: spanHeight,
           lastSpanBaselineY: span.baselineY,
           lastSpanAsciiLettersOnly: curAsciiOnly,
+          rotatedSpan,
         };
         sawWhitespaceSpan = false;
       }
@@ -2849,24 +3325,29 @@ export function buildPdfMathTokens(
         subAtoms?: PdfMathToken[],
       ): void => {
         if (!norm) return;
-        const sliceXs = chunk.charXs.slice(start, end + 1);
-        const left = sliceXs[0];
-        const width = Math.max(0, sliceXs[sliceXs.length - 1] - left);
+        const geom = buildChunkSliceGeometry(chunk, start, end);
         const tok: PdfMathToken = {
           text,
           norm,
           rawSym,
           isMathSym,
-          left,
-          top: chunk.top,
-          width,
-          height: chunkHeight,
+          left: geom.left,
+          top: geom.top,
+          width: geom.width,
+          height: geom.height,
           baselineY: line.baselineY,
           lineIndex: lineIdx,
           wordIndex: tokens.length,
           gutterBefore: pendingGutter,
-          charXs: sliceXs,
+          charXs: geom.charXs,
         };
+        if (geom.charOffsets) {
+          tok.dirX = geom.dirX;
+          tok.dirY = geom.dirY;
+          tok.advanceOriginX = geom.advanceOriginX;
+          tok.advanceOriginY = geom.advanceOriginY;
+          tok.charOffsets = geom.charOffsets;
+        }
         if (subAtoms && subAtoms.length > 0) {
           tok.subAtoms = subAtoms;
         }
@@ -2936,51 +3417,41 @@ export function buildPdfMathTokens(
 
           const runText = chunk.chars.slice(start, i).map((c) => c.char).join('');
           const isAsciiRun = ASCII_LETTER_ONLY_SPAN_RE.test(runText);
-          const isWordOp =
-            MATH_WORD_OPERATORS.has(runText) ||
-            MATH_WORD_OPERATORS.has(runText.toLowerCase());
-          const shouldSplitImmediate =
-            displayMathContext &&
-            isAsciiRun &&
-            !MATH_2LETTER_KEEP.has(runText) &&
-            !isWordOp &&
-            runText.length <= 5 &&
-            (/[a-z][A-Z]/.test(runText) || /[A-Z]{2}/.test(runText));
-          if (shouldSplitImmediate) {
+          const norm = normalizeMatchKey(runText);
+          let subAtoms: PdfMathToken[] | undefined;
+          if (isAsciiRun && runText.length >= 2 && runText.length <= 32) {
+            const parentWordIdx = tokens.length;
+            subAtoms = [];
             for (let k = start; k < i; k++) {
               const ch = chunk.chars[k].char;
-              emitChunkSlice(k, k + 1, ch, ch.toLowerCase(), ch, false);
-            }
-          } else {
-            const norm = normalizeMatchKey(runText);
-            let subAtoms: PdfMathToken[] | undefined;
-            if (isAsciiRun && !isWordOp && runText.length >= 2 && runText.length <= 6) {
-              const parentWordIdx = tokens.length;
-              subAtoms = [];
-              for (let k = start; k < i; k++) {
-                const ch = chunk.chars[k].char;
-                const sliceXs = chunk.charXs.slice(k, k + 2);
-                const aLeft = sliceXs[0];
-                const aWidth = Math.max(0, sliceXs[sliceXs.length - 1] - aLeft);
-                subAtoms.push({
-                  text: ch,
-                  norm: ch.toLowerCase(),
-                  rawSym: ch,
-                  isMathSym: false,
-                  left: aLeft,
-                  top: chunk.top,
-                  width: aWidth,
-                  height: chunkHeight,
-                  baselineY: line.baselineY,
-                  lineIndex: lineIdx,
-                  wordIndex: parentWordIdx,
-                  gutterBefore: k === start ? pendingGutter : false,
-                  charXs: sliceXs,
-                });
+              const geom = buildChunkSliceGeometry(chunk, k, k + 1);
+              const atom: PdfMathToken = {
+                text: ch,
+                norm: ch.toLowerCase(),
+                rawSym: ch,
+                isMathSym: false,
+                isSubAtom: true,
+                left: geom.left,
+                top: geom.top,
+                width: geom.width,
+                height: geom.height,
+                baselineY: line.baselineY,
+                lineIndex: lineIdx,
+                wordIndex: parentWordIdx,
+                gutterBefore: k === start ? pendingGutter : false,
+                charXs: geom.charXs,
+              };
+              if (geom.charOffsets) {
+                atom.dirX = geom.dirX;
+                atom.dirY = geom.dirY;
+                atom.advanceOriginX = geom.advanceOriginX;
+                atom.advanceOriginY = geom.advanceOriginY;
+                atom.charOffsets = geom.charOffsets;
               }
+              subAtoms.push(atom);
             }
-            emitChunkSlice(start, i, runText, norm, runText, false, subAtoms);
           }
+          emitChunkSlice(start, i, runText, norm, runText, false, subAtoms);
           continue;
         }
 
@@ -2992,11 +3463,32 @@ export function buildPdfMathTokens(
   return tokens;
 }
 
-function expandMathTokensForAtoms(tokens: ReadonlyArray<PdfMathToken>): PdfMathToken[] {
+function expandMathTokensForSource(
+  tokens: ReadonlyArray<PdfMathToken>,
+  sourceTokens: ReadonlyArray<SourceToken>,
+  opts?: { forceExpandNorm?: string; forceExpandWordIdx?: number; keepWordIdx?: number },
+): PdfMathToken[] {
+  const sourceWholeNorms = new Set<string>();
+  for (const t of sourceTokens) {
+    if (t.kind !== 'macro' && t.norm.length >= 2) {
+      sourceWholeNorms.add(t.norm);
+    }
+  }
   const expanded: PdfMathToken[] = [];
   for (const tok of tokens) {
-    if (tok.subAtoms && tok.subAtoms.length > 0) {
-      expanded.push(...tok.subAtoms);
+    if (opts?.keepWordIdx !== undefined && tok.wordIndex === opts.keepWordIdx) {
+      expanded.push(tok);
+      continue;
+    }
+    const shouldExpand =
+      tok.subAtoms &&
+      tok.subAtoms.length > 0 &&
+      (tok.wordIndex === opts?.forceExpandWordIdx ||
+        !sourceWholeNorms.has(tok.norm) ||
+        (opts?.forceExpandNorm !== undefined &&
+          tok.subAtoms.some((a) => a.norm === opts.forceExpandNorm)));
+    if (shouldExpand) {
+      expanded.push(...tok.subAtoms!);
     } else {
       expanded.push(tok);
     }
@@ -3005,9 +3497,10 @@ function expandMathTokensForAtoms(tokens: ReadonlyArray<PdfMathToken>): PdfMathT
 }
 
 function isCmexAliasMatch(
-  a: { rawSym?: string; norm: string },
-  b: { rawSym?: string; norm: string },
+  a: { rawSym?: string; norm: string; isSubAtom?: boolean },
+  b: { rawSym?: string; norm: string; isSubAtom?: boolean },
 ): boolean {
+  if (a.isSubAtom || b.isSubAtom) return false;
   const aRaw = a.rawSym ?? '';
   const bRaw = b.rawSym ?? '';
   return (
@@ -3311,7 +3804,8 @@ function scoreMathRowAgainstLine(
   rowTokens: ReadonlyArray<PdfMathToken>,
   lineTokens: ReadonlyArray<SourceToken>,
 ): number {
-  const rowActive = rowTokens.filter((t) => !t.isEquationTag && t.norm.length > 0);
+  const expandedRow = expandMathTokensForSource(rowTokens, lineTokens);
+  const rowActive = expandedRow.filter((t) => !t.isEquationTag && t.norm.length > 0);
   const lineActive = lineTokens.filter((t) => t.kind !== 'macro' && t.norm.length > 0);
   if (rowActive.length === 0 || lineActive.length === 0) return 0;
 
@@ -3711,6 +4205,44 @@ function renderedCharIdxToSourceCol(
   return starts[i];
 }
 
+function buildWordCaret(w: PdfWord, charIdx: number): PdfSyncCaret {
+  if (
+    w.charOffsets &&
+    w.dirX !== undefined &&
+    w.dirY !== undefined &&
+    w.advanceOriginX !== undefined &&
+    w.advanceOriginY !== undefined
+  ) {
+    const off = w.charOffsets[charIdx] ?? 0;
+    if (Math.abs(w.dirY) > Math.abs(w.dirX)) {
+      const caretY = Math.max(
+        w.top - 1,
+        Math.min(w.top + w.height + 1, w.advanceOriginY + off * w.dirY),
+      );
+      return {
+        x: w.left - 1,
+        top: caretY,
+        height: 2,
+        width: w.width + 2,
+      };
+    }
+    const caretX = Math.max(
+      w.left - 1,
+      Math.min(w.left + w.width + 1, w.advanceOriginX + off * w.dirX),
+    );
+    return {
+      x: caretX,
+      top: w.top - 1,
+      height: w.height + 2,
+    };
+  }
+  return {
+    x: w.charXs[charIdx] ?? w.left,
+    top: w.top - 1,
+    height: w.height + 2,
+  };
+}
+
 /**
  * Refine a forward SyncTeX highlight to a single PDF word/symbol and sub-character caret,
  * falling back cleanly to a single proportionally-placed SyncTeX rectangle.
@@ -3761,11 +4293,19 @@ export function refineForwardSyncTarget(
     );
   }
 
-  const wantMath = Boolean(opts?.mathMode || hasInlineMathSyntax(sourceLineText));
+  const wantMath = Boolean(
+    opts?.mathMode || opts?.initialInMath || hasInlineMathSyntax(sourceLineText),
+  );
   let tokens = tokenizeLatexLine(
     sourceLineText,
     undefined,
-    wantMath ? { includeMathSymbols: true, mathMode: Boolean(opts?.mathMode) } : undefined,
+    wantMath
+      ? {
+          includeMathSymbols: true,
+          mathMode: Boolean(opts?.mathMode || opts?.initialInMath),
+          initialInMath: opts?.initialInMath,
+        }
+      : undefined,
   );
   let activeToken = pickActiveSourceToken(tokens, safeCol);
   if (!activeToken) {
@@ -3790,12 +4330,15 @@ export function refineForwardSyncTarget(
   const mathAllTokens = useMath
     ? buildPdfMathTokens(unrotPageData, Boolean(opts?.mathMode))
     : null;
-  const expandAtoms =
-    useMath && Boolean(activeToken.inMath) && activeToken.norm.length === 1;
-  const words: PdfWord[] = mathAllTokens
-    ? expandAtoms
-      ? expandMathTokensForAtoms(mathAllTokens.filter((t) => !t.isEquationTag))
-      : mathAllTokens.filter((t) => !t.isEquationTag)
+  const basePdfTokens = mathAllTokens
+    ? mathAllTokens.filter((t) => !t.isEquationTag)
+    : null;
+  const expandOpts =
+    useMath && activeToken.inMath && activeToken.norm.length === 1
+      ? { forceExpandNorm: activeToken.norm }
+      : undefined;
+  const words: PdfWord[] = basePdfTokens
+    ? expandMathTokensForSource(basePdfTokens, tokens, expandOpts)
     : buildPdfTextWords(unrotPageData);
 
   if (words.length === 0) {
@@ -3926,11 +4469,11 @@ export function refineForwardSyncTarget(
 
     if (bestIdx !== -1 && bestScore >= 45) {
       const matched = words[bestIdx];
+      const matchedLen = Math.max(1, matched.charXs.length - 1);
       const caretIdx = Math.max(
         0,
-        Math.min(matched.text.length, Math.round(charRatio * matched.text.length)),
+        Math.min(matchedLen, Math.round(charRatio * matchedLen)),
       );
-      const caretX = matched.charXs[caretIdx] ?? matched.left;
       return finalizeForwardTarget({
         viewportRect: {
           left: matched.left - 1.5,
@@ -3938,11 +4481,7 @@ export function refineForwardSyncTarget(
           width: matched.width + 3,
           height: matched.height + 2,
         },
-        caret: {
-          x: caretX,
-          top: matched.top - 1,
-          height: matched.height + 2,
-        },
+        caret: buildWordCaret(matched, caretIdx),
         matchedWord: true,
         matchedText: matched.text,
       });
@@ -4024,9 +4563,10 @@ export function refineForwardSyncTarget(
   }
 
   let targetWord = words[candidateIndices[bestCandPos]];
+  const targetGraphemeLen = Math.max(1, targetWord.charXs.length - 1);
   let caretIdx = Math.max(
     0,
-    Math.min(targetWord.text.length, Math.round(charRatio * targetWord.text.length)),
+    Math.min(targetGraphemeLen, Math.round(charRatio * targetGraphemeLen)),
   );
 
   // Split cross-line hyphenated match: select exact half containing charRatio
@@ -4041,9 +4581,11 @@ export function refineForwardSyncTarget(
     if (partner) {
       const firstHalf = targetWord.endsWithHyphen ? targetWord : partner;
       const secondHalf = targetWord.endsWithHyphen ? partner : targetWord;
-      const totalJoinedLen = Math.max(1, firstHalf.text.length + secondHalf.text.length);
-      const splitFrac = firstHalf.text.length / totalJoinedLen;
-      const splitIdx = firstHalf.text.length;
+      const firstLen = Math.max(1, firstHalf.charXs.length - 1);
+      const secondLen = Math.max(1, secondHalf.charXs.length - 1);
+      const totalJoinedLen = Math.max(1, firstLen + secondLen);
+      const splitFrac = firstLen / totalJoinedLen;
+      const splitIdx = firstLen;
       const hasSoftHyphenGap =
         activeToken.charStarts &&
         activeToken.charEnds &&
@@ -4061,7 +4603,7 @@ export function refineForwardSyncTarget(
         const localRatio = splitFrac > 0 ? charRatio / splitFrac : 0;
         caretIdx = Math.max(
           0,
-          Math.min(firstHalf.text.length, Math.round(localRatio * firstHalf.text.length)),
+          Math.min(firstLen, Math.round(localRatio * firstLen)),
         );
       } else {
         targetWord = secondHalf;
@@ -4069,13 +4611,12 @@ export function refineForwardSyncTarget(
         const localRatio = remFrac > 0 ? Math.max(0, (charRatio - splitFrac) / remFrac) : 0;
         caretIdx = Math.max(
           0,
-          Math.min(secondHalf.text.length, Math.round(localRatio * secondHalf.text.length)),
+          Math.min(secondLen, Math.round(localRatio * secondLen)),
         );
       }
     }
   }
 
-  const caretX = targetWord.charXs[caretIdx] ?? targetWord.left;
   return finalizeForwardTarget({
     viewportRect: {
       left: targetWord.left - 1.5,
@@ -4083,11 +4624,7 @@ export function refineForwardSyncTarget(
       width: targetWord.width + 3,
       height: targetWord.height + 2,
     },
-    caret: {
-      x: caretX,
-      top: targetWord.top - 1,
-      height: targetWord.height + 2,
-    },
+    caret: buildWordCaret(targetWord, caretIdx),
     matchedWord: true,
     matchedText: targetWord.text,
   });
@@ -4180,6 +4717,83 @@ function findNormIndex(
     }
   }
   return -1;
+}
+
+function computeDisplayBandOrdinalMap(
+  bands: ReadonlyArray<MathRowBand>,
+  targetBand: MathRowBand,
+  bodyLines: ReadonlyArray<number>,
+  tokByLine: Map<number, SourceToken[]>,
+  allPdfWords: ReadonlyArray<PdfWord>,
+): Map<number, number> | null {
+  if (bodyLines.length < 2 || bands.length < 2) return null;
+  const targetIdx = bands.indexOf(targetBand);
+  if (targetIdx === -1) return null;
+
+  const bandScore = (b: MathRowBand): number => {
+    let best = 0;
+    for (const ln of bodyLines) {
+      const s = scoreMathRowAgainstLine(b.tokens, tokByLine.get(ln) ?? []);
+      if (s > best) best = s;
+    }
+    return best;
+  };
+
+  const bandBelongsToBlock = (b: MathRowBand): boolean => {
+    if (b === targetBand) return true;
+    if (bandScore(b) > 0.2) return true;
+    return (allPdfWords as PdfMathToken[]).some(
+      (t) => t.isEquationTag && Math.abs(t.baselineY - b.baselineY) <= 26,
+    );
+  };
+
+  let lo = targetIdx;
+  let hi = targetIdx;
+  while (lo > 0) {
+    const prev = bands[lo - 1];
+    const curr = bands[lo];
+    if (Math.abs(curr.baselineY - prev.baselineY) > 58) break;
+    if (!bandBelongsToBlock(prev)) break;
+    lo--;
+  }
+  while (hi < bands.length - 1) {
+    const next = bands[hi + 1];
+    const curr = bands[hi];
+    if (Math.abs(next.baselineY - curr.baselineY) > 58) break;
+    if (!bandBelongsToBlock(next)) break;
+    hi++;
+  }
+
+  while (hi - lo + 1 > bodyLines.length) {
+    if (lo === targetIdx) {
+      hi--;
+    } else if (hi === targetIdx) {
+      lo++;
+    } else {
+      const loScore = bandScore(bands[lo]);
+      const hiScore = bandScore(bands[hi]);
+      if (loScore < hiScore) {
+        lo++;
+      } else if (hiScore < loScore) {
+        hi--;
+      } else {
+        const loDist = Math.abs(bands[targetIdx].baselineY - bands[lo].baselineY);
+        const hiDist = Math.abs(bands[hi].baselineY - bands[targetIdx].baselineY);
+        if (loDist >= hiDist) lo++;
+        else hi--;
+      }
+    }
+  }
+
+  const blockLen = hi - lo + 1;
+  if (blockLen < 2) return null;
+  const bandFrac = (targetIdx - lo) / (blockLen - 1);
+  const out = new Map<number, number>();
+  for (let i = 0; i < bodyLines.length; i++) {
+    const lineFrac = i / (bodyLines.length - 1);
+    out.set(bodyLines[i], Math.max(0, 1 - Math.abs(bandFrac - lineFrac)));
+  }
+  return out;
 }
 
 /**
@@ -4304,6 +4918,25 @@ export function refineInverseSyncTarget(
   }
 
   const closestCharIdxFor = (w: PdfWord): number => {
+    if (
+      w.charOffsets &&
+      w.dirX !== undefined &&
+      w.dirY !== undefined &&
+      w.advanceOriginX !== undefined &&
+      w.advanceOriginY !== undefined
+    ) {
+      const proj = (uVpX - w.advanceOriginX) * w.dirX + (uVpY - w.advanceOriginY) * w.dirY;
+      let bestIdx = 0;
+      let minD = Number.POSITIVE_INFINITY;
+      for (let c = 0; c < w.charOffsets.length; c++) {
+        const d = Math.abs(proj - w.charOffsets[c]);
+        if (d < minD) {
+          minD = d;
+          bestIdx = c;
+        }
+      }
+      return bestIdx;
+    }
     let bestIdx = 0;
     let minDx = Number.POSITIVE_INFINITY;
     for (let c = 0; c < w.charXs.length; c++) {
@@ -4326,11 +4959,7 @@ export function refineInverseSyncTarget(
       width: w.width + 3,
       height: w.height + 2,
     };
-    const rawCaret: PdfSyncCaret = {
-      x: w.charXs[charIdx] ?? w.left,
-      top: w.top - 1,
-      height: w.height + 2,
-    };
+    const rawCaret = buildWordCaret(w, charIdx);
     if (!hasRotation) {
       return { clickedWordRect: rawRect, clickedCaret: rawCaret };
     }
@@ -4352,13 +4981,35 @@ export function refineInverseSyncTarget(
     const lineTokens = tokenizeLatexLine(
       lines[ln - 1] ?? '',
       ln,
-      hasMathInWindow ? { includeMathSymbols: true, mathMode: lineInDisplayMath } : undefined,
+      hasMathInWindow
+        ? {
+            includeMathSymbols: true,
+            mathMode: lineInDisplayMath,
+            initialInMath: displayBlock ? ln > displayBlock.startLine : false,
+          }
+        : undefined,
     );
     tokensByLine.set(ln, lineTokens);
     windowTokens.push(...lineTokens);
   }
 
-  const rowBands = hasMathInWindow ? clusterMathRowBands(words as PdfMathToken[]) : null;
+  const displayBodyLines: number[] = [];
+  if (displayBlock) {
+    for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+      const txt = lines[ln - 1] ?? '';
+      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+      if ((tokensByLine.get(ln) ?? []).length === 0) continue;
+      displayBodyLines.push(ln);
+    }
+  }
+
+  const rowBands = hasMathInWindow
+    ? clusterMathRowBands(
+        expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
+          keepWordIdx: clickedWord.wordIndex,
+        }),
+      )
+    : null;
   const clickedMathTok = clickedWord as PdfMathToken;
 
   // Clicking a right/left margin equation number (e.g. (1), (2), (3)) jumps to that equation row
@@ -4381,6 +5032,17 @@ export function refineInverseSyncTarget(
           Math.abs(t.top + t.height * 0.5 - clickedCy) <= 18,
       );
 
+    const ordinalMap =
+      tagBand && rowBands
+        ? computeDisplayBandOrdinalMap(
+            rowBands,
+            tagBand,
+            displayBodyLines,
+            tokensByLine,
+            words,
+          )
+        : null;
+
     const candStart = displayBlock ? displayBlock.startLine : minLine;
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
     let bestLn = -1;
@@ -4390,7 +5052,9 @@ export function refineInverseSyncTarget(
       const txt = lines[ln - 1] ?? '';
       if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
       const lineToks = tokensByLine.get(ln) ?? [];
-      const rowScore = scoreMathRowAgainstLine(rowTokens, lineToks);
+      const rowScore =
+        scoreMathRowAgainstLine(rowTokens, lineToks) +
+        (ordinalMap?.get(ln) ?? 0) * 0.25;
       const dist = Math.abs(ln - baseLine);
       if (
         bestLn === -1 ||
@@ -4446,6 +5110,7 @@ export function refineInverseSyncTarget(
     rowScoreByLine: Map<number, number>;
     bestTok: SourceToken | null;
     bestScore: number;
+    bestBaseScore: number;
     bestContextScore: number;
     bestTokLine: number;
     bestPair: {
@@ -4478,17 +5143,28 @@ export function refineInverseSyncTarget(
 
     const rowScoreByLine = new Map<number, number>();
     if (displayBlock && clickedBand) {
+      const ordinalMap = candRowBands
+        ? computeDisplayBandOrdinalMap(
+            candRowBands,
+            clickedBand,
+            displayBodyLines,
+            tokensByLine,
+            words,
+          )
+        : null;
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
         if (isPureMathDelimiterLine(lines[ln - 1] ?? '')) continue;
         rowScoreByLine.set(
           ln,
-          scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75,
+          scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75 +
+            (ordinalMap?.get(ln) ?? 0) * 32,
         );
       }
     }
 
     let bestTok: SourceToken | null = null;
     let bestScore = -1;
+    let bestBaseScore = 0;
     let bestContextScore = 0;
     let bestTokLine = baseLine;
     const looksShortOrNumeric =
@@ -4519,6 +5195,7 @@ export function refineInverseSyncTarget(
         const score = contextScore + lineBonus + rowScore;
         if (score > bestScore) {
           bestScore = score;
+          bestBaseScore = 0;
           bestTok = tok;
           bestContextScore = contextScore;
           bestTokLine = tokLine;
@@ -4545,6 +5222,7 @@ export function refineInverseSyncTarget(
       const score = base + contextScore + lineBonus + rowScore;
       if (score > bestScore) {
         bestScore = score;
+        bestBaseScore = base;
         bestTok = tok;
         bestContextScore = contextScore;
         bestTokLine = tokLine;
@@ -4586,6 +5264,7 @@ export function refineInverseSyncTarget(
       rowScoreByLine,
       bestTok,
       bestScore,
+      bestBaseScore,
       bestContextScore,
       bestTokLine,
       bestPair,
@@ -4618,7 +5297,9 @@ export function refineInverseSyncTarget(
       }
     }
     const atomRowBands = clusterMathRowBands(
-      expandMathTokensForAtoms(words as PdfMathToken[]),
+      expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
+        forceExpandWordIdx: clickedMathTok.wordIndex,
+      }),
     );
     const atomEval = evaluateCandidate(clickedSubAtom, atomRowBands, null);
 
@@ -4634,7 +5315,17 @@ export function refineInverseSyncTarget(
       if (wholeIsOffLineZeroContext && atomHasAnchor) {
         chosenEval = atomEval;
       } else if (wholeEval.bestTok!.norm === wholeEval.word.norm) {
-        if (atomEval.bestScore > wholeEval.bestScore + 15) {
+        const sumInternalWeights = (count: number): number => {
+          const weights = [35, 20, 10];
+          let sum = 0;
+          for (let wi = 0; wi < count && wi < weights.length; wi++) sum += weights[wi];
+          return sum;
+        };
+        const subIdx = Math.max(0, clickedMathTok.subAtoms.indexOf(clickedSubAtom));
+        const internalAtomBonus =
+          sumInternalWeights(subIdx) +
+          sumInternalWeights(Math.max(0, clickedMathTok.subAtoms.length - 1 - subIdx));
+        if (atomEval.bestScore - internalAtomBonus > wholeEval.bestScore + 10) {
           chosenEval = atomEval;
         }
       } else if (atomEval.bestScore > wholeEval.bestScore) {
@@ -4718,6 +5409,7 @@ export function refineInverseSyncTarget(
     const activeWord = chosenEval.word;
     const activeCharIdx = chosenEval.charIdx;
     const activeHyphen = activeWord === clickedWord ? hyphenProseWord : null;
+    const wordGraphemeLen = (w: PdfWord): number => Math.max(1, w.charXs.length - 1);
 
     let cursorCol: number;
     if (bestTok.kind === 'macro') {
@@ -4731,16 +5423,18 @@ export function refineInverseSyncTarget(
     ) {
       const partnerSource = proseWordsCache ?? words;
       const partner = partnerSource[activeHyphen.splitPartnerIndex];
+      const activeLen = wordGraphemeLen(activeHyphen);
+      const partnerLen = partner ? wordGraphemeLen(partner) : 0;
       const totalJoinedLen = partner
         ? activeHyphen.endsWithHyphen
-          ? activeHyphen.text.length + partner.text.length
-          : partner.text.length + activeHyphen.text.length
-        : Math.max(1, activeHyphen.splitPrefixLen + activeHyphen.text.length);
+          ? activeLen + partnerLen
+          : partnerLen + activeLen
+        : Math.max(1, activeHyphen.splitPrefixLen + activeLen);
       const joinedRenderedIdx = activeHyphen.endsWithHyphen
         ? activeCharIdx
         : activeHyphen.splitPrefixLen + activeCharIdx;
       const snapEnd = Boolean(
-        activeHyphen.endsWithHyphen && activeCharIdx >= activeHyphen.text.length,
+        activeHyphen.endsWithHyphen && activeCharIdx >= activeLen,
       );
       cursorCol = renderedCharIdxToSourceCol(
         bestTok,
@@ -4752,18 +5446,19 @@ export function refineInverseSyncTarget(
       cursorCol = renderedCharIdxToSourceCol(
         bestTok,
         activeCharIdx,
-        Math.max(1, activeWord.text.length),
+        wordGraphemeLen(activeWord),
       );
     }
     cursorCol = Math.max(bestTok.startCol, Math.min(bestTok.endCol, cursorCol));
 
+    const isExactLexical = bestTok.kind !== 'macro' && chosenEval.bestBaseScore >= 70;
     return {
       line: bestTok.line ?? baseLine,
       fromCol: bestTok.startCol,
       toCol: bestTok.endCol,
       cursorCol,
       matchedWord: true,
-      matchQuality: 'exact',
+      matchQuality: isExactLexical ? 'exact' : 'context',
       ...chosenGeom,
     };
   }

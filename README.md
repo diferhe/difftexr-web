@@ -132,8 +132,7 @@ code:
   `SyncTeX Version:5` form blocks when present). From `New .tex` or `Diff
   Source`, click **Sync → PDF**, press `Ctrl/Cmd+Click`, or press
   `Alt+Shift+J` to jump to the matching spot in the PDF. From the PDF,
-  double-click, press `Ctrl/Cmd+Click`, or use **Sync → Source** (`Enter` or
-  `Space` on a focused page) to jump back to the source line.
+  press `Ctrl/Cmd+Click`, `Enter` or `Space` on a focused page, or use **Sync → Source** to jump back to the source line.
 - **Live Preview & Compilation Acceleration**: turn on **Live** in the toolbar
   for fast updates as you type. Across both regular builds and Live Preview
   (for `pdflatex` and `xelatex`), the worker reuses its initial WebAssembly

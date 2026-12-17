@@ -73,6 +73,7 @@ import {
   tokenizeLatexLine,
 } from '../src/lib/synctex-text.ts';
 import { DEMO_PRESETS } from '../src/lib/examples.ts';
+import { Util } from '../node_modules/pdfjs-dist/legacy/build/pdf.mjs';
 
 const encoder = new TextEncoder();
 
@@ -5882,19 +5883,30 @@ test('synctex-text: filterDecorativePdfSpans & buildPdfMathTokens clean C0/uwave
   const pageData = { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans: rawSpans };
   const mathTokens = buildPdfMathTokens(pageData, true);
   const norms = mathTokens.map((t) => t.norm);
+  const expandedAtoms = mathTokens.flatMap((t) => t.subAtoms ?? [t]);
+  const atomNorms = expandedAtoms.map((t) => t.norm);
 
-  // Subscript/superscript and adjacent diff glyphs must not fuse into "h10", "ee", "dee", "νμ", or "γeλ"
-  for (const expected of ['h', '1', '0', 'e', 'd', 'λ', 'z', '|', '∇', 'ν', 'μ', 'δ', 'u', 'γ', 'dirichlet', 'yields']) {
-    assert.ok(norms.includes(expected), `expected atom ${expected} in ${JSON.stringify(norms)}`);
+  // Subscript/superscript and mixed-Greek glyphs must not fuse; multi-letter ASCII runs preserve whole + subAtoms
+  for (const expected of ['h', '1', '0', 'd', 'λ', 'z', '|', '∇', 'ν', 'μ', 'δ', 'u', 'γ', 'dirichlet', 'yields']) {
+    assert.ok(norms.includes(expected), `expected token ${expected} in ${JSON.stringify(norms)}`);
   }
+  assert.ok(atomNorms.includes('e'));
   assert.ok(!norms.includes('h10'));
-  assert.ok(!norms.includes('ee'));
-  assert.ok(!norms.includes('dee'));
+  assert.ok(norms.includes('ee'));
+  assert.ok(norms.includes('dee'));
+  assert.deepEqual(
+    mathTokens.find((t) => t.top === 520 && t.norm === 'ee')?.subAtoms?.map((a) => a.norm),
+    ['e', 'e'],
+  );
+  assert.deepEqual(
+    mathTokens.find((t) => t.top === 520 && t.norm === 'dee')?.subAtoms?.map((a) => a.norm),
+    ['d', 'e', 'e'],
+  );
   assert.ok(!norms.includes('νμ'));
   assert.ok(!norms.includes('γeλ'));
 
-  const dTokensAt520 = mathTokens.filter((t) => t.top === 520 && t.norm === 'd');
-  const eTokensAt520 = mathTokens.filter((t) => t.top === 520 && t.norm === 'e');
+  const dTokensAt520 = expandedAtoms.filter((t) => t.top === 520 && t.norm === 'd');
+  const eTokensAt520 = expandedAtoms.filter((t) => t.top === 520 && t.norm === 'e');
   assert.equal(dTokensAt520.length, 2);
   assert.equal(eTokensAt520.length, 4);
 
@@ -6389,4 +6401,248 @@ test('synctex-text: handles rotated pages (90, 180, 270), \\verb/single-line $$,
   assert.ok(filteredColons.some((s) => s.str === '::'));
   assert.ok(!filteredColons.some((s) => s.fontName === 'lasy_10'));
   assert.ok(!filteredColons.some((s) => s.str === '::::'));
+});
+
+test('synctex-text: Round-2 review fixes (#2, #6, #7, #8, #9, #10, #11)', () => {
+  // #2: Deleted "cat" with "keep catalog next" in New must NOT report matchQuality: 'exact'
+  const catNewSrc = 'keep catalog next';
+  const catDiffSrc = 'keep \\DIFdel{cat}\\DIFadd{catalog} next';
+  const catPage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [
+      { str: 'keep cat next', left: 50, top: 50, width: 85, height: 10, baselineY: 58, hasEOL: true },
+    ],
+  };
+  const invCatNew = refineInverseSyncTarget(catPage, 92, 55, catNewSrc, 1);
+  assert.equal(invCatNew.matchQuality, 'context');
+  const invCatDiff = refineInverseSyncTarget(catPage, 92, 55, catDiffSrc, 1);
+  assert.equal(invCatDiff.matchQuality, 'exact');
+  assert.equal(catDiffSrc.slice(invCatDiff.fromCol, invCatDiff.toCol), 'cat');
+
+  // #6: Display env delimiter args, split-page opening row, and opening/closing $$ modes
+  assert.equal(isPureMathDelimiterLine('\\begin{equation}{x+y=z}'), false);
+  assert.equal(isPureMathDelimiterLine('\\begin{alignat}{2}'), true);
+
+  const splitEqSyncTex = [
+    'SyncTeX Version:1',
+    'Input:1:main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!10',
+    '{1',
+    '[1,11:72,700:220,14:1,1',
+    '(1,11:72,700:220,14:1,1',
+    'x1,11:72,700',
+    ']',
+    '}',
+    '!10',
+    '{2',
+    'x1,12:72,120',
+    '}',
+    'Postamble:',
+  ].join('\n');
+  const splitEqIdx = parseSyncTex(splitEqSyncTex);
+  const splitRange = forwardSyncLineRange(splitEqIdx, 'main.tex', 11, 11, 12, {
+    skipStartLine: false,
+  });
+  assert.ok(splitRange);
+  assert.equal(splitRange.page, 1);
+
+  const openTextBefore = tokenizeLatexLine('Text before $$ x+y=z', 1, {
+    includeMathSymbols: true,
+    mathMode: true,
+    initialInMath: false,
+  });
+  assert.equal(openTextBefore.find((t) => t.norm === 'text')?.inMath, false);
+  assert.equal(openTextBefore.find((t) => t.norm === 'before')?.inMath, false);
+  assert.equal(openTextBefore.find((t) => t.norm === 'x')?.inMath, true);
+  assert.equal(openTextBefore.find((t) => t.norm === 'z')?.inMath, true);
+
+  const difOpen = tokenizeLatexLine('\\DIFaddbegin $$ x+y=z', 1, {
+    includeMathSymbols: true,
+    mathMode: true,
+  });
+  assert.deepEqual(difOpen.map((t) => t.norm), ['x', '+', 'y', '=', 'z']);
+  assert.ok(difOpen.every((t) => t.inMath === true));
+
+  const closingLine = tokenizeLatexLine('x + y $$', 2, {
+    includeMathSymbols: true,
+    mathMode: true,
+    initialInMath: true,
+  });
+  assert.deepEqual(closingLine.map((t) => t.norm), ['x', '+', 'y']);
+  assert.ok(closingLine.every((t) => t.inMath === true));
+
+  // #7: x = \text{NO} whole word vs $abcdefg$ and $sin$ variable products vs $\sin(x)$ operator
+  const textNoSrc = '\\begin{equation}\n  x = \\text{NO}\n\\end{equation}';
+  const textNoPage = {
+    pageNum: 1,
+    viewportWidth: 500,
+    viewportHeight: 400,
+    spans: [
+      { str: 'x = ', left: 180, top: 100, width: 20, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'NO', left: 202, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const fwdNo = refineForwardSyncTarget(
+    [{ left: 175, top: 96, width: 50, height: 18 }],
+    textNoPage,
+    '  x = \\text{NO}',
+    13,
+    { mathMode: true, initialInMath: true },
+  );
+  assert.ok(fwdNo?.matchedWord);
+  assert.equal(fwdNo.matchedText, 'NO');
+  const invNo = refineInverseSyncTarget(textNoPage, 206, 105, textNoSrc, 2);
+  assert.equal(invNo.matchedWord, true);
+  assert.equal('  x = \\text{NO}'.slice(invNo.fromCol, invNo.toCol), 'NO');
+
+  const longVarSrc = 'Consider $abcdefg$ and $sin$ versus $\\sin(t)$.';
+  const longVarPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 400,
+    spans: [
+      { str: 'Consider ', left: 50, top: 100, width: 45, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'abcdefg', left: 96, top: 100, width: 42, height: 10, baselineY: 108, hasEOL: false },
+      { str: ' and ', left: 138, top: 100, width: 22, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'sin', left: 161, top: 100, width: 18, height: 10, baselineY: 108, hasEOL: false },
+      { str: ' versus ', left: 179, top: 100, width: 34, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'sin(t).', left: 214, top: 100, width: 35, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const longRect = [{ left: 48, top: 96, width: 210, height: 18 }];
+  const fwdF = refineForwardSyncTarget(longRect, longVarPage, longVarSrc, longVarSrc.indexOf('f'));
+  assert.ok(fwdF?.matchedWord);
+  assert.equal(fwdF.matchedText, 'f');
+  const invF = refineInverseSyncTarget(longVarPage, 96 + 42 * (5.5 / 7), 105, longVarSrc, 1);
+  assert.equal(invF.matchedWord, true);
+  assert.equal(longVarSrc.slice(invF.fromCol, invF.toCol), 'f');
+
+  const fwdSinAtomI = refineForwardSyncTarget(
+    longRect,
+    longVarPage,
+    longVarSrc,
+    longVarSrc.indexOf('sin$'),
+  );
+  // Cursor on 's' in $sin$ jumps inside the first 'sin' span, not \sin(t)
+  assert.ok(fwdSinAtomI?.matchedWord && fwdSinAtomI.viewportRect.left < 185);
+  const invSinAtomI = refineInverseSyncTarget(longVarPage, 161 + 9, 105, longVarSrc, 1);
+  assert.equal(longVarSrc.slice(invSinAtomI.fromCol, invSinAtomI.toCol), 'i');
+
+  const invSinOp = refineInverseSyncTarget(longVarPage, 214 + 9, 105, longVarSrc, 1);
+  assert.equal(longVarSrc.slice(invSinOp.fromCol, invSinOp.toCol), '\\sin');
+
+  // #8: Identical align rows & equation tags disambiguate by band ordinal within display block
+  const dupAlignSrc = ['\\begin{align}', '  x &= a \\\\', '  x &= a', '\\end{align}'].join('\n');
+  const dupAlignPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 600,
+    spans: [
+      { str: 'x', left: 260, top: 200, width: 8, height: 10, baselineY: 208, hasEOL: false },
+      { str: '= a', left: 270, top: 200, width: 18, height: 10, baselineY: 208, hasEOL: false },
+      { str: '(1)', left: 520, top: 200, width: 16, height: 10, baselineY: 208, hasEOL: true },
+      { str: 'x', left: 260, top: 224, width: 8, height: 10, baselineY: 232, hasEOL: false },
+      { str: '= a', left: 270, top: 224, width: 18, height: 10, baselineY: 232, hasEOL: false },
+      { str: '(2)', left: 520, top: 224, width: 16, height: 10, baselineY: 232, hasEOL: true },
+    ],
+  };
+  assert.equal(refineInverseSyncTarget(dupAlignPage, 264, 205, dupAlignSrc, 4).line, 2);
+  assert.equal(refineInverseSyncTarget(dupAlignPage, 264, 229, dupAlignSrc, 4).line, 3);
+  assert.equal(refineInverseSyncTarget(dupAlignPage, 528, 205, dupAlignSrc, 4).line, 2);
+  assert.equal(refineInverseSyncTarget(dupAlignPage, 528, 229, dupAlignSrc, 4).line, 3);
+
+  // #9: Individually rotated text run (\rotatebox{90}{rotate}) computed with PDF.js Util.transform
+  const vpTransform = [1, 0, 0, -1, 0, 800];
+  const itemTransform = [0, 10, -10, 0, 120, 400];
+  const t = Util.transform(vpTransform, itemTransform);
+  const normX = Math.hypot(t[0], t[1]);
+  const ux = t[0] / normX;
+  const uy = t[1] / normX;
+  const normY = Math.hypot(t[2], t[3]);
+  const vx = t[2] / normY;
+  const vy = t[3] / normY;
+  const adv = 36;
+  const asc = 0.85 * normY;
+  const desc = 0.2 * normY;
+  const bx = t[4];
+  const by = t[5];
+  const xs = [bx + vx * asc, bx + ux * adv + vx * asc, bx - vx * desc, bx + ux * adv - vx * desc];
+  const ys = [by + uy * 0 + vy * asc, by + uy * adv + vy * asc, by - vy * desc, by + uy * adv - vy * desc];
+  const rotBoxPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    rotation: 0,
+    spans: [
+      {
+        str: 'rotate',
+        left: Math.min(...xs),
+        top: Math.min(...ys),
+        width: Math.max(...xs) - Math.min(...xs),
+        height: Math.max(...ys) - Math.min(...ys),
+        baselineX: bx,
+        baselineY: by,
+        dirX: ux,
+        dirY: uy,
+        advance: adv,
+        hasEOL: true,
+      },
+    ],
+  };
+  const rotBoxSrc = 'rotate';
+  const span0 = rotBoxPage.spans[0];
+  const invBot = refineInverseSyncTarget(rotBoxPage, bx + 4, span0.top + span0.height - 2, rotBoxSrc, 1);
+  const invTop = refineInverseSyncTarget(rotBoxPage, bx + 4, span0.top + 2, rotBoxSrc, 1);
+  assert.ok(invBot.cursorCol <= 1, `expected bottom start col <= 1, got ${invBot.cursorCol}`);
+  assert.ok(invTop.cursorCol >= 5, `expected top end col >= 5, got ${invTop.cursorCol}`);
+  const fwdRot = refineForwardSyncTarget(
+    [{ left: span0.left - 2, top: span0.top - 2, width: span0.width + 4, height: span0.height + 4 }],
+    rotBoxPage,
+    rotBoxSrc,
+    4,
+  );
+  assert.ok(fwdRot?.matchedWord && fwdRot.caret.width !== undefined && fwdRot.caret.width >= 6);
+
+  // #10: Combining accent Cafe\u0301 never splits e from its combining mark
+  const nfdLine = 'Cafe\u0301 next';
+  const nfdPage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [{ str: 'Cafe\u0301 next', left: 50, top: 50, width: 56, height: 10, baselineY: 58, hasEOL: true }],
+  };
+  const nfdWord = buildPdfTextWords(nfdPage)[0];
+  assert.equal(nfdWord.charXs.length, 5);
+  const invRightNfd = refineInverseSyncTarget(nfdPage, nfdWord.left + nfdWord.width, 55, nfdLine, 1);
+  assert.equal(invRightNfd.cursorCol, 5);
+  const invBeforeAccent = refineInverseSyncTarget(nfdPage, nfdWord.charXs[3], 55, nfdLine, 1);
+  assert.equal(invBeforeAccent.cursorCol, 3);
+  const fwdAccent = refineForwardSyncTarget(
+    [{ left: 48, top: 48, width: 62, height: 16 }],
+    nfdPage,
+    nfdLine,
+    4,
+  );
+  assert.ok(fwdAccent?.matchedWord);
+  assert.ok(Math.abs(fwdAccent.caret.x - nfdWord.charXs[3]) < 2 || Math.abs(fwdAccent.caret.x - nfdWord.charXs[4]) < 2);
+
+  // #11: Colon filter preserves genuine colon under text in generated PDF.js font IDs while dropping \uwave font
+  const genFontSpans = [
+    { str: 'E', left: 100, top: 100, width: 8, height: 12, baselineY: 110, fontName: 'g_d0_f1', hasEOL: false },
+    { str: ':', left: 101, top: 110, width: 3, height: 6, baselineY: 115, fontName: 'g_d0_f2', hasEOL: false },
+    { str: 'Added', left: 200, top: 100, width: 35, height: 12, baselineY: 110, fontName: 'g_d0_f1', hasEOL: false },
+    { str: '::::', left: 200, top: 111, width: 22, height: 6, baselineY: 116, fontName: 'g_d0_f7', hasEOL: false },
+    { str: ':', left: 223, top: 111, width: 5, height: 6, baselineY: 116, fontName: 'g_d0_f7', hasEOL: true },
+  ];
+  const genFiltered = filterDecorativePdfSpans(genFontSpans);
+  assert.ok(genFiltered.some((s) => s.fontName === 'g_d0_f2' && s.str === ':'));
+  assert.ok(!genFiltered.some((s) => s.fontName === 'g_d0_f7'));
 });
