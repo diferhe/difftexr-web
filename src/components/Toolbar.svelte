@@ -212,13 +212,14 @@
         >
       </span>
       <span
-        class="pill"
+        class="pill wasm-badge"
         class:ok={!diffError}
         class:err={Boolean(diffError)}
+        class:busy={isDiffing}
         title={wasmVersion ? `difftexr ${wasmVersion} running in WebAssembly` : 'difftexr WebAssembly worker'}
         data-testid="wasm-badge"
       >
-        {isDiffing ? 'WASM …' : wasmVersion ? `WASM ${wasmVersion}` : 'WASM'}
+        {wasmVersion ? `WASM ${wasmVersion}` : 'WASM'}
       </span>
 
       <label class="field-inline">
@@ -247,13 +248,13 @@
     <div class="actions-group">
       <div class="timings-group" data-testid="timing-pills">
         {#if diffMs !== null}
-          <span class="pill" title="Time for difftexr WASM comparison">
+          <span class="pill timing-pill timing-diff" title="Time for difftexr WASM comparison">
             diff {formatTiming(diffMs)}
           </span>
         {/if}
         {#if compileMs !== null}
           <span
-            class="pill"
+            class="pill timing-pill timing-pdf"
             title={isDraftPdf
               ? usedPrecompiledPreamble
                 ? 'Time for BusyTeX single-pass draft update using a precompiled preamble .fmt (full build runs when typing pauses)'
@@ -328,31 +329,39 @@
       <div class="compile-group">
         <button
           type="button"
-          class="ctrl-btn primary"
-          data-testid="compile-btn"
-          disabled={isCompiling || busyTexStage === 'loading'}
-          onclick={oncompile}
+          class="ctrl-btn compile-action-btn"
+          class:primary={!isCompiling}
+          class:compiling-cancel-btn={isCompiling}
+          data-testid={isCompiling ? 'cancel-compile-btn' : 'compile-btn'}
+          disabled={!isCompiling && busyTexStage === 'loading'}
+          aria-label={isCompiling
+            ? 'Cancel active TeX compilation'
+            : busyTexStage === 'loading'
+              ? 'Loading TeX engine'
+              : 'Compile PDF'}
+          title={isCompiling
+            ? 'Compiling PDF — click to cancel active TeX compilation and reset worker'
+            : busyTexStage === 'loading'
+              ? 'Loading BusyTeX WebAssembly engine…'
+              : 'Compile diff.tex to PDF'}
+          onclick={isCompiling ? oncancelCompile : oncompile}
         >
-          {#if busyTexStage === 'loading'}
-            Loading TeX…
-          {:else if isCompiling}
-            Compiling…
-          {:else}
-            Compile
-          {/if}
+          <span class="btn-sizer" aria-hidden="true">
+            <span class="btn-spinner"></span>
+            <span>Loading…</span>
+          </span>
+          <span class="btn-label">
+            {#if isCompiling}
+              <span class="btn-spinner" aria-hidden="true"></span>
+              <span>Cancel</span>
+            {:else if busyTexStage === 'loading'}
+              <span class="btn-spinner" aria-hidden="true"></span>
+              <span>Loading…</span>
+            {:else}
+              <span>Compile</span>
+            {/if}
+          </span>
         </button>
-
-        {#if isCompiling}
-          <button
-            type="button"
-            class="ctrl-btn cancel-btn"
-            data-testid="cancel-compile-btn"
-            title="Cancel active TeX compilation and reset worker"
-            onclick={oncancelCompile}
-          >
-            Cancel
-          </button>
-        {/if}
       </div>
 
       <div class="download-group">
@@ -378,11 +387,16 @@
         </button>
         <button
           type="button"
-          class="ctrl-btn"
+          class="ctrl-btn download-pdf-btn"
           class:stale-pdf-btn={isPdfStale && canDownloadPdf}
           class:draft-pdf-btn={!isPdfStale && isDraftPdf && canDownloadPdf}
           data-testid="download-pdf-btn"
           disabled={!canDownloadPdf}
+          aria-label={isPdfStale && canDownloadPdf
+            ? 'Download diff.pdf (stale)'
+            : !isPdfStale && isDraftPdf && canDownloadPdf
+              ? 'Download diff.pdf (draft)'
+              : 'Download diff.pdf'}
           title={isPdfStale && canDownloadPdf
             ? 'Download last compiled diff.pdf (out of date — click Compile to refresh)'
             : !isPdfStale && isDraftPdf && canDownloadPdf
@@ -392,9 +406,17 @@
         >
           <span>↓ diff.pdf</span>
           {#if isPdfStale && canDownloadPdf}
-            <span class="stale-tag" data-testid="download-pdf-stale-badge">stale</span>
+            <span
+              class="pdf-status-dot stale-dot"
+              data-testid="download-pdf-stale-badge"
+              aria-hidden="true"
+            ></span>
           {:else if isDraftPdf && canDownloadPdf}
-            <span class="stale-tag draft-download-tag" data-testid="download-pdf-draft-badge">draft</span>
+            <span
+              class="pdf-status-dot draft-dot"
+              data-testid="download-pdf-draft-badge"
+              aria-hidden="true"
+            ></span>
           {/if}
         </button>
       </div>
@@ -741,16 +763,84 @@
     border-color: var(--bar-base);
   }
 
-  .cancel-btn {
-    border-color: var(--slower);
-    color: var(--slower);
-    background: var(--slower-soft);
+  .wasm-badge {
+    transition: opacity 0.12s ease;
   }
 
-  .cancel-btn:hover:not(:disabled) {
+  .wasm-badge.busy {
+    opacity: 0.72;
+  }
+
+  .timing-pill {
+    justify-content: center;
+  }
+
+  .timing-diff {
+    min-width: 11.5ch;
+  }
+
+  .timing-pdf {
+    min-width: 11ch;
+  }
+
+  .compile-action-btn {
+    display: inline-grid;
+    place-items: center;
+  }
+
+  .compile-action-btn > .btn-sizer,
+  .compile-action-btn > .btn-label {
+    grid-area: 1 / 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .compile-action-btn > .btn-sizer {
+    visibility: hidden;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .btn-spinner {
+    width: 10px;
+    height: 10px;
+    flex-shrink: 0;
+    border: 1.5px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: toolbar-spin 0.75s linear infinite;
+  }
+
+  @keyframes toolbar-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .btn-spinner {
+      animation: none;
+    }
+  }
+
+  .compiling-cancel-btn {
+    border-color: var(--bar);
+    background: var(--bar-soft);
+    color: var(--bar);
+  }
+
+  .compiling-cancel-btn:hover:not(:disabled),
+  .compiling-cancel-btn:focus-visible {
     border-color: var(--slower);
     background: var(--slower-soft);
-    filter: brightness(0.96);
+    color: var(--slower);
+  }
+
+  .download-pdf-btn {
+    position: relative;
   }
 
   .stale-pdf-btn,
@@ -758,18 +848,24 @@
     border-color: var(--warn);
   }
 
-  .stale-tag {
-    display: inline-flex;
-    align-items: center;
-    height: 16px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--warn-soft);
-    color: var(--warn);
-    font-family: var(--font-data);
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1;
+  .pdf-status-dot {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1.5px var(--surface);
+    pointer-events: none;
+  }
+
+  .pdf-status-dot.stale-dot {
+    background: var(--warn);
+  }
+
+  .pdf-status-dot.draft-dot {
+    background: var(--surface);
+    border: 1.5px solid var(--warn);
   }
 
   .color-input-wrap {
