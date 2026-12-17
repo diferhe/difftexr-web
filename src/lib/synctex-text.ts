@@ -1457,8 +1457,75 @@ function dirnameTexPath(normPath: string): string {
   return idx >= 0 ? normPath.slice(0, idx) : '';
 }
 
-function isTexConditionalCmd(cmd: string): boolean {
-  return cmd !== 'iff' && cmd !== 'ifthenelse' && /^if[a-zA-Z]*$/.test(cmd);
+const TEX_PRIMITIVE_CONDITIONALS = new Set([
+  // TeX82 primitives
+  'if',
+  'ifcat',
+  'ifnum',
+  'ifdim',
+  'ifodd',
+  'ifvmode',
+  'ifhmode',
+  'ifmmode',
+  'ifinner',
+  'ifvoid',
+  'ifhbox',
+  'ifvbox',
+  'ifx',
+  'ifeof',
+  'ifcase',
+  // e-TeX / pdfTeX / XeTeX / LuaTeX primitives
+  'ifdefined',
+  'ifcsname',
+  'iffontchar',
+  'ifincsname',
+  'ifprimitive',
+  'ifpdfprimitive',
+  'ifabsnum',
+  'ifabsdim',
+  'ifcondition',
+  // LaTeX2e kernel built-in @-conditionals
+  'if@twocolumn',
+  'if@twoside',
+  'if@titlepage',
+  'if@openright',
+  'if@mainmatter',
+  'if@filesw',
+  'if@tempswa',
+  'if@restonecol',
+  'if@nobreak',
+  'if@noskipsec',
+  'if@inlabel',
+  'if@newlist',
+  'if@noparitem',
+  'if@noparlist',
+  'if@minipage',
+  'if@fleqn',
+  'if@leqno',
+]);
+
+const PACKAGE_CONDITIONALS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  ifpdf: ['ifpdf'],
+  ifluatex: ['ifluatex'],
+  ifxetex: ['ifxetex'],
+  ifetex: ['ifetex'],
+  ifvtex: ['ifvtex'],
+  iftex: [
+    'ifpdftex',
+    'ifpdf',
+    'ifluatex',
+    'ifxetex',
+    'ifetex',
+    'ifptex',
+    'ifuptex',
+    'iftutex',
+    'ifvtex',
+    'ifaleph',
+  ],
+};
+
+function isKnownTexConditional(cmd: string, knownConditionals: ReadonlySet<string>): boolean {
+  return TEX_PRIMITIVE_CONDITIONALS.has(cmd) || knownConditionals.has(cmd);
 }
 
 interface PendingIncludeState {
@@ -1529,6 +1596,7 @@ function scanLengthDeclarationsCore(
   maxLine: number | undefined,
   out: Set<string>,
   onIncludeResolved?: (cmd: string, args: string[]) => boolean,
+  knownConditionals: Set<string> = new Set(),
 ): void {
   const lines = typeof linesOrText === 'string' ? linesOrText.split(/\r\n|\r|\n/) : linesOrText;
   const limit =
@@ -1536,7 +1604,15 @@ function scanLengthDeclarationsCore(
       ? Math.min(lines.length, Math.max(0, Math.floor(maxLine)))
       : lines.length;
 
-  let state: 'idle' | 'expectArg' | 'inBrace' = 'idle';
+  let state:
+    | 'idle'
+    | 'expectArg'
+    | 'inBrace'
+    | 'expectNewif'
+    | 'expectLetTarget'
+    | 'expectLetRhs' = 'idle';
+  let letTarget: string | null = null;
+  let letSawEq = false;
   let pendingInclude: PendingIncludeState | null = null;
   let activeVerbatimEnv: string | null = null;
   const condStack: Array<'true' | 'false' | 'unknown'> = [];
@@ -1564,7 +1640,9 @@ function scanLengthDeclarationsCore(
         !rawLine.includes('dimen') &&
         !rawLine.includes('setto') &&
         !rawLine.includes('\\begin') &&
-        !rawLine.includes('\\if')
+        !rawLine.includes('\\if') &&
+        !rawLine.includes('\\newif') &&
+        !rawLine.includes('\\let')
       ) {
         continue;
       }
@@ -1575,6 +1653,8 @@ function scanLengthDeclarationsCore(
       const verbEnd = skipInlineVerbatim(rawLine, pos, end);
       if (verbEnd !== null) {
         state = 'idle';
+        letTarget = null;
+        letSawEq = false;
         pendingInclude = null;
         pos = verbEnd;
         continue;
@@ -1686,6 +1766,112 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
+      if (state === 'expectNewif') {
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          pos += 1;
+          continue;
+        }
+        if (
+          ch === '\\' &&
+          pos + 1 < end &&
+          (isAsciiLetter(rawLine[pos + 1]) || rawLine[pos + 1] === '@')
+        ) {
+          let csEnd = pos + 1;
+          while (csEnd < end && (isAsciiLetter(rawLine[csEnd]) || rawLine[csEnd] === '@')) {
+            csEnd++;
+          }
+          const csName = rawLine.slice(pos + 1, csEnd);
+          if (!isSkipping() && /^if[a-zA-Z@]+$/.test(csName)) {
+            knownConditionals.add(csName);
+          }
+          state = 'idle';
+          pos = csEnd;
+          continue;
+        }
+        state = 'idle';
+        if (ch !== '\\') {
+          pos += 1;
+        }
+        continue;
+      }
+
+      if (state === 'expectLetTarget') {
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          pos += 1;
+          continue;
+        }
+        if (
+          ch === '\\' &&
+          pos + 1 < end &&
+          (isAsciiLetter(rawLine[pos + 1]) || rawLine[pos + 1] === '@')
+        ) {
+          let csEnd = pos + 1;
+          while (csEnd < end && (isAsciiLetter(rawLine[csEnd]) || rawLine[csEnd] === '@')) {
+            csEnd++;
+          }
+          letTarget = rawLine.slice(pos + 1, csEnd);
+          letSawEq = false;
+          state = 'expectLetRhs';
+          pos = csEnd;
+          continue;
+        }
+        state = 'idle';
+        letTarget = null;
+        if (ch !== '\\') {
+          pos += 1;
+        }
+        continue;
+      }
+
+      if (state === 'expectLetRhs') {
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          pos += 1;
+          continue;
+        }
+        if (!letSawEq && ch === '=') {
+          letSawEq = true;
+          pos += 1;
+          continue;
+        }
+        if (
+          ch === '\\' &&
+          pos + 1 < end &&
+          (isAsciiLetter(rawLine[pos + 1]) || rawLine[pos + 1] === '@')
+        ) {
+          let rhsEnd = pos + 1;
+          while (rhsEnd < end && (isAsciiLetter(rawLine[rhsEnd]) || rawLine[rhsEnd] === '@')) {
+            rhsEnd++;
+          }
+          const rhsName = rawLine.slice(pos + 1, rhsEnd);
+          if (!isSkipping() && letTarget) {
+            if (
+              rhsName === 'iftrue' ||
+              rhsName === 'iffalse' ||
+              isKnownTexConditional(rhsName, knownConditionals)
+            ) {
+              knownConditionals.add(letTarget);
+            } else {
+              knownConditionals.delete(letTarget);
+            }
+          }
+          state = 'idle';
+          letTarget = null;
+          letSawEq = false;
+          pos = rhsEnd;
+          continue;
+        }
+        if (!isSkipping() && letTarget) {
+          knownConditionals.delete(letTarget);
+        }
+        state = 'idle';
+        letTarget = null;
+        letSawEq = false;
+        if (ch !== '\\') {
+          pos += 1;
+        }
+        continue;
+      }
+
       if (state === 'expectArg' || state === 'inBrace') {
         if (ch === ' ' || ch === '\t' || ch === '\r') {
           pos += 1;
@@ -1728,17 +1914,19 @@ function scanLengthDeclarationsCore(
         pos += 1;
         continue;
       }
-      if (!isAsciiLetter(rawLine[pos + 1])) {
+      if (!isAsciiLetter(rawLine[pos + 1]) && rawLine[pos + 1] !== '@') {
         pos += 2;
         continue;
       }
       let cmdEnd = pos + 1;
-      while (cmdEnd < end && isAsciiLetter(rawLine[cmdEnd])) {
+      while (cmdEnd < end && (isAsciiLetter(rawLine[cmdEnd]) || rawLine[cmdEnd] === '@')) {
         cmdEnd++;
       }
       const cmd = rawLine.slice(pos + 1, cmdEnd);
       if (cmd === 'iffalse') {
         state = 'idle';
+        letTarget = null;
+        letSawEq = false;
         pendingInclude = null;
         condStack.push('false');
         pos = cmdEnd;
@@ -1746,18 +1934,22 @@ function scanLengthDeclarationsCore(
       }
       if (cmd === 'iftrue') {
         state = 'idle';
+        letTarget = null;
+        letSawEq = false;
         pendingInclude = null;
         condStack.push('true');
         pos = cmdEnd;
         continue;
       }
-      if (isTexConditionalCmd(cmd)) {
+      if (isKnownTexConditional(cmd, knownConditionals)) {
         condStack.push('unknown');
         pos = cmdEnd;
         continue;
       }
       if (cmd === 'else') {
         state = 'idle';
+        letTarget = null;
+        letSawEq = false;
         pendingInclude = null;
         if (condStack.length > 0) {
           const top = condStack[condStack.length - 1];
@@ -1769,6 +1961,8 @@ function scanLengthDeclarationsCore(
       }
       if (cmd === 'fi') {
         state = 'idle';
+        letTarget = null;
+        letSawEq = false;
         pendingInclude = null;
         if (condStack.length > 0) {
           condStack.pop();
@@ -1783,15 +1977,16 @@ function scanLengthDeclarationsCore(
       }
 
       if (cmd === 'newif') {
-        const nextCs = skipSpaces(rawLine, cmdEnd, end);
-        if (nextCs + 1 < end && rawLine[nextCs] === '\\') {
-          let csEnd = nextCs + 1;
-          while (csEnd < end && (isAsciiLetter(rawLine[csEnd]) || rawLine[csEnd] === '@')) {
-            csEnd++;
-          }
-          pos = csEnd;
-          continue;
-        }
+        state = 'expectNewif';
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'let') {
+        state = 'expectLetTarget';
+        letTarget = null;
+        letSawEq = false;
+        pos = cmdEnd;
+        continue;
       }
 
       if (cmd === 'begin') {
@@ -1852,6 +2047,7 @@ export function extractProjectDeclaredLengthMacros(
   const normTarget = normalizeTexProjectPath(targetFile);
   const mainDir = dirnameTexPath(normMain);
   const visited = new Set<string>();
+  const knownConditionals = new Set<string>();
   let reachedTarget = false;
 
   const resolveProjectTarget = (
@@ -1890,30 +2086,48 @@ export function extractProjectDeclaredLengthMacros(
     const curDir = dirnameTexPath(normPath);
     const limit = isTarget ? targetMaxLine : undefined;
 
-    scanLengthDeclarationsCore(text, limit, out, (cmd, args) => {
-      if (cmd === 'input' || cmd === 'include' || cmd === 'subfile') {
-        const spec = args[0] ?? '';
-        const child = resolveProjectTarget(spec, curDir, TEX_INCLUDE_EXTS);
-        if (child) scanFile(child);
-      } else if (cmd === 'import' || cmd === 'subimport') {
-        const dirPart = (args[0] ?? '').replace(/\/+$/, '');
-        const filePart = (args[1] ?? '').replace(/^\/+/, '');
-        const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
-        const child = resolveProjectTarget(joined, curDir, TEX_INCLUDE_EXTS);
-        if (child) scanFile(child);
-      } else if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
-        const rawPkgs = args[0] ?? '';
-        const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
-        for (const entry of rawPkgs.split(',')) {
-          const child = resolveProjectTarget(entry, curDir, exts);
-          if (child) {
-            scanFile(child);
-            if (reachedTarget) break;
+    scanLengthDeclarationsCore(
+      text,
+      limit,
+      out,
+      (cmd, args) => {
+        if (cmd === 'input' || cmd === 'include' || cmd === 'subfile') {
+          const spec = args[0] ?? '';
+          const child = resolveProjectTarget(spec, curDir, TEX_INCLUDE_EXTS);
+          if (child) scanFile(child);
+        } else if (cmd === 'import' || cmd === 'subimport') {
+          const dirPart = (args[0] ?? '').replace(/\/+$/, '');
+          const filePart = (args[1] ?? '').replace(/^\/+/, '');
+          const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
+          const child = resolveProjectTarget(joined, curDir, TEX_INCLUDE_EXTS);
+          if (child) scanFile(child);
+        } else if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
+          const rawPkgs = args[0] ?? '';
+          const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
+          const isPkgCmd = cmd === 'usepackage' || cmd === 'RequirePackage';
+          for (const entry of rawPkgs.split(',')) {
+            if (isPkgCmd) {
+              const pkgName = entry.trim().replace(/^"+|"+$/g, '').replace(/\.sty$/i, '');
+              const pkgConds = Object.prototype.hasOwnProperty.call(PACKAGE_CONDITIONALS, pkgName)
+                ? PACKAGE_CONDITIONALS[pkgName]
+                : undefined;
+              if (pkgConds) {
+                for (const condName of pkgConds) {
+                  knownConditionals.add(condName);
+                }
+              }
+            }
+            const child = resolveProjectTarget(entry, curDir, exts);
+            if (child) {
+              scanFile(child);
+              if (reachedTarget) break;
+            }
           }
         }
-      }
-      return reachedTarget;
-    });
+        return reachedTarget;
+      },
+      knownConditionals,
+    );
 
     if (isTarget) {
       reachedTarget = true;
@@ -1924,7 +2138,13 @@ export function extractProjectDeclaredLengthMacros(
     scanFile(normMain);
   }
   if (!reachedTarget && normTarget && fileMap.has(normTarget)) {
-    scanLengthDeclarationsCore(fileMap.get(normTarget)!, targetMaxLine, out);
+    scanLengthDeclarationsCore(
+      fileMap.get(normTarget)!,
+      targetMaxLine,
+      out,
+      undefined,
+      knownConditionals,
+    );
   }
   return out;
 }
@@ -5343,8 +5563,8 @@ function detectPageColumnSplitX(
 
   const isNearInnerSplit = (b: HorizBar): boolean =>
     b.isPureTag &&
-    b.prevGap >= 20 &&
-    b.nextGap >= 20 &&
+    Math.min(b.prevGap, b.nextGap) >= 12 &&
+    Math.max(b.prevGap, b.nextGap) >= 20 &&
     b.left >= viewportWidth * 0.32 &&
     b.right <= viewportWidth * 0.68;
 
@@ -5452,7 +5672,7 @@ function detectPageColumnSplitX(
       }
       for (let i = 0; i < bars.length; i++) {
         const b = bars[i];
-        if (!b.isPureTag || b.prevGap < 20 || b.nextGap < 20) continue;
+        if (!b.isPureTag || Math.min(b.prevGap, b.nextGap) < 12 || Math.max(b.prevGap, b.nextGap) < 20) continue;
         const bodyBefore = bars.slice(0, i).some((o) => !o.isPureTag);
         const bodyAfter = bars.slice(i + 1).some((o) => !o.isPureTag);
         const oppositeHasBody = b.center < candX ? rightHasBody || hasRightBody : leftHasBody || hasLeftBody;
@@ -5581,11 +5801,21 @@ export function buildPdfMathTokens(
     const leftGap = cIdx > 0 ? chunkLeft - chunks[cIdx - 1].right : Number.POSITIVE_INFINITY;
     const rightGap =
       cIdx + 1 < chunks.length ? chunks[cIdx + 1].charXs[0] - chunkRight : Number.POSITIVE_INFINITY;
+    const isInnerMarginTagPos =
+      Number.isFinite(unrot.viewportWidth) &&
+      unrot.viewportWidth >= 200 &&
+      chunkLeft >= unrot.viewportWidth * 0.32 &&
+      chunkRight <= unrot.viewportWidth * 0.68;
     const multiChunkSeparated =
       chunks.length >= 2 &&
       ((cIdx === chunks.length - 1 && leftGap >= 32) ||
         (cIdx === 0 && rightGap >= 32) ||
-        (leftGap >= 32 && rightGap >= 32));
+        (leftGap >= 32 && rightGap >= 32) ||
+        (cIdx > 0 &&
+          cIdx < chunks.length - 1 &&
+          isInnerMarginTagPos &&
+          Math.max(leftGap, rightGap) >= 32 &&
+          Math.min(leftGap, rightGap) >= 12));
     return {
       trimStart,
       trimEnd,
@@ -8043,14 +8273,19 @@ export function refineInverseSyncTarget(
     unrotPageData.viewportWidth,
     displayBlockAnalysis?.explicitTagLabels,
   );
+  const filterItemsBySplitX = <T extends { left: number; width: number }>(
+    items: ReadonlyArray<T>,
+    targetX: number,
+    splitX: number | null,
+  ): T[] => {
+    if (splitX === null) return [...items];
+    const targetLeft = targetX < splitX;
+    return items.filter((it) => (it.left + it.width * 0.5 < splitX) === targetLeft);
+  };
   const filterItemsToCol = <T extends { left: number; width: number }>(
     items: ReadonlyArray<T>,
     targetX: number,
-  ): T[] => {
-    if (pageColSplitX === null) return [...items];
-    const targetLeft = targetX < pageColSplitX;
-    return items.filter((it) => (it.left + it.width * 0.5 < pageColSplitX) === targetLeft);
-  };
+  ): T[] => filterItemsBySplitX(items, targetX, pageColSplitX);
 
   let hasMathInWindow = displayBlock !== null;
   if (!hasMathInWindow) {
@@ -8293,6 +8528,7 @@ export function refineInverseSyncTarget(
     const filterTagBandToFormulaSide = (
       bandTokens: ReadonlyArray<PdfMathToken>,
       tagTok: PdfMathToken,
+      activeSplitX: number | null,
     ): PdfMathToken[] => {
       const tagCenter = tagTok.left + tagTok.width * 0.5;
       const leftSide = bandTokens.filter((t) => t.left + t.width * 0.5 < tagCenter);
@@ -8301,6 +8537,7 @@ export function refineInverseSyncTarget(
         return [...bandTokens];
       }
       const splitRef =
+        activeSplitX ??
         pageColSplitX ??
         (Number.isFinite(unrotPageData.viewportWidth) && unrotPageData.viewportWidth > 0
           ? unrotPageData.viewportWidth * 0.5
@@ -8333,6 +8570,7 @@ export function refineInverseSyncTarget(
     const solveForTagBands = (
       activeBands: ReadonlyArray<MathRowBand>,
       activeOtherTags: ReadonlyArray<PdfMathToken>,
+      activeSplitX: number | null,
     ) => {
       let tagBand: MathRowBand | null = null;
       let bestTagDist = Number.POSITIVE_INFINITY;
@@ -8352,7 +8590,7 @@ export function refineInverseSyncTarget(
       }
 
       const rowTokens: PdfMathToken[] = tagBand
-        ? filterTagBandToFormulaSide(tagBand.tokens, clickedMathTok)
+        ? filterTagBandToFormulaSide(tagBand.tokens, clickedMathTok, activeSplitX)
         : [];
 
       const ordinalResult = tagBand
@@ -8484,43 +8722,293 @@ export function refineInverseSyncTarget(
     const allOtherTags = (words as PdfMathToken[]).filter(
       (t) => t.isEquationTag && !isSameMathToken(t, clickedMathTok),
     );
-    let chosenTagSolution =
-      pageColSplitX !== null
-        ? solveForTagBands(
-            clusterMathRowBands(filterItemsToCol(expandedAllTokens, clickedTokCenter)),
-            filterItemsToCol(allOtherTags, clickedTokCenter),
-          )
-        : solveForTagBands(rowBands, allOtherTags);
 
-    if (
-      pageColSplitX !== null &&
-      blockHasMultiAlignmentColumns &&
-      unrotPageData.viewportWidth > 0 &&
-      Math.abs(clickedTokCenter - pageColSplitX) >= unrotPageData.viewportWidth * 0.22
-    ) {
-      const fullSolution = solveForTagBands(rowBands, allOtherTags);
-      if (fullSolution.tagBand && fullSolution.tagScan.row !== null) {
-        const oppSideTokens = fullSolution.tagBand.tokens.filter(
-          (t) =>
-            (t.left + t.width * 0.5 < pageColSplitX) !==
-            (clickedTokCenter < pageColSplitX),
-        );
-        const oppRowScore =
-          oppSideTokens.length > 0
-            ? scoreMathRowAgainstLine(
-                oppSideTokens,
-                collectDisplayRowTokens(fullSolution.tagScan.row, tokensByLine),
-              )
-            : 0;
-        if (
-          oppRowScore > 0.25 &&
-          fullSolution.tagScan.rawRowScore > chosenTagSolution.tagScan.rawRowScore + 0.05 &&
-          (chosenTagSolution.tagScan.row === null ||
-            fullSolution.tagScan.row === chosenTagSolution.tagScan.row ||
-            (chosenTagSolution.tagRowAmbiguous && !fullSolution.tagRowAmbiguous))
-        ) {
-          chosenTagSolution = fullSolution;
+    const inferTagLocalColumnSplit = (): {
+      localSplitX: number | null;
+      definiteTwoCol: boolean;
+    } => {
+      const vw = unrotPageData.viewportWidth;
+      if (pageColSplitX !== null || !Number.isFinite(vw) || vw < 200) {
+        return { localSplitX: null, definiteTwoCol: false };
+      }
+      let rawTagBand: MathRowBand | null = null;
+      let bestRawTagDist = Number.POSITIVE_INFINITY;
+      for (const b of rowBands) {
+        if (!isTagGeometricallyLinkedToBand(clickedMathTok, b)) continue;
+        const dist = tagBandDist(clickedMathTok, b);
+        if (dist < bestRawTagDist) {
+          bestRawTagDist = dist;
+          rawTagBand = b;
         }
+      }
+      const sameLineOtherTags = allOtherTags.filter(
+        (ot) =>
+          Math.abs(ot.baselineY - clickedMathTok.baselineY) <= 6 ||
+          (rawTagBand !== null && isTagGeometricallyLinkedToBand(ot, rawTagBand)),
+      );
+      const bandTokens = rawTagBand
+        ? [...rawTagBand.tokens].sort((a, b) => a.left - b.left)
+        : [];
+      const mid = vw * 0.5;
+      const bandLo = vw * 0.32;
+      const bandHi = vw * 0.68;
+
+      const allTagsOnLine = [clickedMathTok, ...sameLineOtherTags];
+      const clusters: Array<{ left: number; right: number }> = [];
+      for (const tok of bandTokens) {
+        const tLeft = tok.left;
+        const tRight = tok.left + Math.max(0, tok.width);
+        const cur = clusters[clusters.length - 1];
+        const tagBetween =
+          cur !== undefined &&
+          allTagsOnLine.some((tg) => {
+            const tc = tg.left + tg.width * 0.5;
+            return tc >= cur.right - 1 && tc <= tLeft + 1;
+          });
+        if (cur && !tagBetween && tLeft - cur.right < 16) {
+          cur.right = Math.max(cur.right, tRight);
+        } else {
+          clusters.push({ left: tLeft, right: tRight });
+        }
+      }
+
+      const tagLeft = clickedMathTok.left;
+      const tagRight = clickedMathTok.left + clickedMathTok.width;
+      const tagCenter = clickedTokCenter;
+
+      // Case A: Inner-margin clicked tag between columns or next to opposite-half body
+      if (tagLeft >= bandLo && tagRight <= bandHi && bandTokens.length > 0) {
+        const tokensBefore = bandTokens.filter((t) => t.left + t.width * 0.5 < tagLeft);
+        const tokensAfter = bandTokens.filter((t) => t.left + t.width * 0.5 > tagRight);
+        const maxBeforeRight =
+          tokensBefore.length > 0
+            ? Math.max(...tokensBefore.map((t) => t.left + t.width))
+            : null;
+        const minAfterLeft =
+          tokensAfter.length > 0 ? Math.min(...tokensAfter.map((t) => t.left)) : null;
+        const leftGap =
+          maxBeforeRight !== null ? tagLeft - maxBeforeRight : Number.POSITIVE_INFINITY;
+        const rightGap =
+          minAfterLeft !== null ? minAfterLeft - tagRight : Number.POSITIVE_INFINITY;
+
+        if (
+          tokensBefore.length > 0 &&
+          tokensAfter.length > 0 &&
+          Math.min(leftGap, rightGap) >= 12 &&
+          Math.max(leftGap, rightGap) >= 20
+        ) {
+          const splitOnRight =
+            rightGap <= leftGap ||
+            (maxBeforeRight! < mid && minAfterLeft! >= mid && tagCenter < mid);
+          const localSplitX = splitOnRight
+            ? Math.min(minAfterLeft! - 0.5, Math.max(tagRight + 0.5, mid))
+            : Math.max(maxBeforeRight! + 0.5, Math.min(tagLeft - 0.5, mid));
+          return { localSplitX, definiteTwoCol: true };
+        }
+        if (tokensBefore.length > 0 && tokensAfter.length === 0 && leftGap >= 12 && tagCenter >= mid) {
+          const localSplitX = Math.max(maxBeforeRight! + 0.5, Math.min(tagLeft - 0.5, mid));
+          return { localSplitX, definiteTwoCol: true };
+        }
+        if (tokensAfter.length > 0 && tokensBefore.length === 0 && rightGap >= 12 && tagCenter < mid) {
+          const localSplitX = Math.min(minAfterLeft! - 0.5, Math.max(tagRight + 0.5, mid));
+          return { localSplitX, definiteTwoCol: true };
+        }
+      }
+
+      // Case B: Another inner-margin tag on the same baseline separates clickedMathTok from the opposite half
+      for (const ot of sameLineOtherTags) {
+        const otLeft = ot.left;
+        const otRight = ot.left + ot.width;
+        const otCenter = otLeft + ot.width * 0.5;
+        if (otLeft < bandLo || otRight > bandHi) continue;
+        if (otCenter < mid && tagCenter > otRight) {
+          const afterOt = bandTokens.filter((t) => t.left + t.width * 0.5 > otRight);
+          const minAfterOt =
+            afterOt.length > 0 ? Math.min(...afterOt.map((t) => t.left)) : tagLeft;
+          return {
+            localSplitX: Math.min(minAfterOt - 0.5, Math.max(otRight + 0.5, mid)),
+            definiteTwoCol: true,
+          };
+        }
+        if (otCenter >= mid && tagCenter < otLeft) {
+          const beforeOt = bandTokens.filter((t) => t.left + t.width * 0.5 < otLeft);
+          const maxBeforeOt =
+            beforeOt.length > 0
+              ? Math.max(...beforeOt.map((t) => t.left + t.width))
+              : tagRight;
+          return {
+            localSplitX: Math.max(maxBeforeOt + 0.5, Math.min(otLeft - 0.5, mid)),
+            definiteTwoCol: true,
+          };
+        }
+      }
+
+      // Case C: Two or more horizontal body clusters on this baseline separated by a central gap
+      if (clusters.length >= 2) {
+        let bestGapChoice: {
+          splitX: number;
+          hasOppTag: boolean;
+          midDist: number;
+          gapW: number;
+        } | null = null;
+        for (let i = 1; i < clusters.length; i++) {
+          const gStart = clusters[i - 1].right;
+          const gEnd = clusters[i].left;
+          const gapW = gEnd - gStart;
+          if (gEnd < bandLo || gStart > bandHi) continue;
+          const candSplit = Math.max(gStart + 0.5, Math.min(gEnd - 0.5, mid));
+          const hasOppTag = sameLineOtherTags.some(
+            (ot) => (ot.left + ot.width * 0.5 < candSplit) !== (tagCenter < candSplit),
+          );
+          const qualifies =
+            (hasOppTag && gapW >= 14) ||
+            (!hasOppTag && gapW >= 32 && gStart <= vw * 0.55 && gEnd >= vw * 0.45);
+          if (!qualifies) continue;
+          const midDist = Math.abs(candSplit - mid);
+          if (
+            !bestGapChoice ||
+            Number(hasOppTag) > Number(bestGapChoice.hasOppTag) ||
+            (hasOppTag === bestGapChoice.hasOppTag &&
+              (midDist < bestGapChoice.midDist - 1e-6 ||
+                (Math.abs(midDist - bestGapChoice.midDist) <= 1e-6 &&
+                  gapW > bestGapChoice.gapW)))
+          ) {
+            bestGapChoice = { splitX: candSplit, hasOppTag, midDist, gapW };
+          }
+        }
+        if (bestGapChoice) {
+          return {
+            localSplitX: bestGapChoice.splitX,
+            definiteTwoCol: bestGapChoice.hasOppTag,
+          };
+        }
+      }
+
+      // Case D: Two outer tags on opposite halves of mid with no cluster straddling mid
+      if (
+        sameLineOtherTags.some(
+          (ot) => (ot.left + ot.width * 0.5 < mid) !== (tagCenter < mid),
+        ) &&
+        clusters.every((c) => c.right <= mid + 2 || c.left >= mid - 2)
+      ) {
+        return { localSplitX: mid, definiteTwoCol: true };
+      }
+
+      return { localSplitX: null, definiteTwoCol: false };
+    };
+
+    let dependedOnOppositeColumn = false;
+    let chosenTagSolution: ReturnType<typeof solveForTagBands>;
+
+    if (pageColSplitX !== null) {
+      chosenTagSolution = solveForTagBands(
+        clusterMathRowBands(filterItemsBySplitX(expandedAllTokens, clickedTokCenter, pageColSplitX)),
+        filterItemsBySplitX(allOtherTags, clickedTokCenter, pageColSplitX),
+        pageColSplitX,
+      );
+      if (
+        blockHasMultiAlignmentColumns &&
+        unrotPageData.viewportWidth > 0 &&
+        Math.abs(clickedTokCenter - pageColSplitX) >= unrotPageData.viewportWidth * 0.22 &&
+        !allOtherTags.some(
+          (ot) =>
+            Math.abs(ot.baselineY - clickedMathTok.baselineY) <= 6 &&
+            (ot.left + ot.width * 0.5 < pageColSplitX) !== (clickedTokCenter < pageColSplitX),
+        )
+      ) {
+        const fullSolution = solveForTagBands(rowBands, allOtherTags, pageColSplitX);
+        if (fullSolution.tagBand && fullSolution.tagScan.row !== null) {
+          const oppSideTokens = fullSolution.tagBand.tokens.filter(
+            (t) =>
+              (t.left + t.width * 0.5 < pageColSplitX) !==
+              (clickedTokCenter < pageColSplitX),
+          );
+          const oppRowScore =
+            oppSideTokens.length > 0
+              ? scoreMathRowAgainstLine(
+                  oppSideTokens,
+                  collectDisplayRowTokens(fullSolution.tagScan.row, tokensByLine),
+                )
+              : 0;
+          if (
+            oppRowScore > 0.25 &&
+            fullSolution.tagScan.rawRowScore > chosenTagSolution.tagScan.rawRowScore + 0.05 &&
+            (chosenTagSolution.tagScan.row === null ||
+              fullSolution.tagScan.row === chosenTagSolution.tagScan.row ||
+              (chosenTagSolution.tagRowAmbiguous && !fullSolution.tagRowAmbiguous))
+          ) {
+            chosenTagSolution = fullSolution;
+          }
+        }
+      }
+    } else {
+      const { localSplitX, definiteTwoCol } = inferTagLocalColumnSplit();
+      if (localSplitX !== null && definiteTwoCol) {
+        chosenTagSolution = solveForTagBands(
+          clusterMathRowBands(filterItemsBySplitX(expandedAllTokens, clickedTokCenter, localSplitX)),
+          filterItemsBySplitX(allOtherTags, clickedTokCenter, localSplitX),
+          localSplitX,
+        );
+      } else if (localSplitX !== null) {
+        const localSolution = solveForTagBands(
+          clusterMathRowBands(filterItemsBySplitX(expandedAllTokens, clickedTokCenter, localSplitX)),
+          filterItemsBySplitX(allOtherTags, clickedTokCenter, localSplitX),
+          localSplitX,
+        );
+        const fullSolution = solveForTagBands(rowBands, allOtherTags, null);
+        const fullRow = fullSolution.tagScan.row;
+        const sameSideRowTokens = filterItemsBySplitX(
+          fullSolution.rowTokens,
+          clickedTokCenter,
+          localSplitX,
+        );
+        const fullRowToks = fullRow ? collectDisplayRowTokens(fullRow, tokensByLine) : [];
+        const sameSideScore =
+          fullRow && sameSideRowTokens.length > 0
+            ? scoreMathRowAgainstLine(sameSideRowTokens, fullRowToks)
+            : 0;
+        const sameSideEvidence =
+          fullRow && sameSideRowTokens.length > 0
+            ? countTagRowTokenEvidence(sameSideRowTokens, fullRowToks)
+            : { score: 0, matchedCount: 0, matchedNonGenericCount: 0, rowActiveLen: 0, lineActiveLen: 0 };
+        const sameSideF1 =
+          sameSideEvidence.rowActiveLen + sameSideEvidence.lineActiveLen > 0
+            ? (2 * sameSideEvidence.matchedCount) /
+              (sameSideEvidence.rowActiveLen + sameSideEvidence.lineActiveLen)
+            : 0;
+        const sameSideHasAnyLexical =
+          sameSideRowTokens.length > 0 &&
+          sameSideEvidence.matchedNonGenericCount >= 1 &&
+          sameSideScore >= 0.2;
+        const sameSideMeetsExact =
+          sameSideRowTokens.length > 0 &&
+          sameSideScore >= 0.45 &&
+          sameSideF1 >= 0.45 &&
+          sameSideEvidence.matchedNonGenericCount >= 1 &&
+          (Math.max(sameSideEvidence.rowActiveLen, sameSideEvidence.lineActiveLen) < 2 ||
+            sameSideEvidence.matchedCount >= 2);
+
+        if (
+          localSolution.tagScan.row !== null &&
+          (blockHasMultiAlignmentColumns
+            ? fullRow === null
+            : !sameSideHasAnyLexical ||
+              (localSolution.tagScan.pickedHasExplicitTagMatch &&
+                !fullSolution.tagScan.pickedHasExplicitTagMatch) ||
+              (localSolution.tagScan.rawRowScore >= 0.45 &&
+                (localSolution.tagScan.row !== fullRow ||
+                  (!localSolution.tagRowAmbiguous && fullSolution.tagRowAmbiguous) ||
+                  localSolution.tagScan.rawRowScore > fullSolution.tagScan.rawRowScore + 0.05)))
+        ) {
+          chosenTagSolution = localSolution;
+        } else {
+          chosenTagSolution = fullSolution;
+          dependedOnOppositeColumn =
+            !blockHasMultiAlignmentColumns &&
+            (!sameSideMeetsExact || fullSolution.tagScan.rawRowScore > sameSideScore + 0.15);
+        }
+      } else {
+        chosenTagSolution = solveForTagBands(rowBands, allOtherTags, null);
       }
     }
 
@@ -8554,7 +9042,11 @@ export function refineInverseSyncTarget(
         (Math.max(evidence.rowActiveLen, evidence.lineActiveLen) < 2 ||
           evidence.matchedCount >= 2);
       const hasRowEvidence = lexicalRowEvidence;
-      const tagExact = hasRowEvidence && !tagRowAmbiguous && !usedOutsideConstraint;
+      const tagExact =
+        hasRowEvidence &&
+        !tagRowAmbiguous &&
+        !usedOutsideConstraint &&
+        !dependedOnOppositeColumn;
       return {
         line: bestLn,
         fromCol: firstTok ? firstTok.startCol : fallbackCol,
@@ -9083,59 +9575,59 @@ export function refineInverseSyncTarget(
     }
     const clickedProseWord = findClickedPdfWord(proseWordsCache, uVpX, uVpY);
     if (clickedProseWord) {
-      const proseCenter = clickedProseWord.left + clickedProseWord.width * 0.5;
-      const sameLineProseWords = proseWordsCache
-        .filter(
-          (w) =>
-            w.lineIndex === clickedProseWord.lineIndex &&
-            (pageColSplitX === null ||
-              (w.left + w.width * 0.5 < pageColSplitX) === (proseCenter < pageColSplitX)),
-        )
-        .sort((a, b) => a.left - b.left);
-      const pIdx = sameLineProseWords.indexOf(clickedProseWord);
-      let runStart = pIdx;
-      let runEnd = pIdx;
-      if (pIdx >= 0) {
-        while (
-          runStart > 0 &&
-          !sameLineProseWords[runStart].gutterBefore &&
-          sameLineProseWords[runStart].left -
-            (sameLineProseWords[runStart - 1].left + sameLineProseWords[runStart - 1].width) <=
-            28
-        ) {
-          runStart--;
+      const buildProseRunAndNeighbors = (targetWord: PdfWord) => {
+        const tCenter = targetWord.left + targetWord.width * 0.5;
+        const sameLine = proseWordsCache!
+          .filter(
+            (w) =>
+              w.lineIndex === targetWord.lineIndex &&
+              (pageColSplitX === null ||
+                (w.left + w.width * 0.5 < pageColSplitX) === (tCenter < pageColSplitX)),
+          )
+          .sort((a, b) => a.left - b.left);
+        const wIdx = sameLine.indexOf(targetWord);
+        let rStart = wIdx;
+        let rEnd = wIdx;
+        if (wIdx >= 0) {
+          while (
+            rStart > 0 &&
+            !sameLine[rStart].gutterBefore &&
+            sameLine[rStart].left - (sameLine[rStart - 1].left + sameLine[rStart - 1].width) <= 28
+          ) {
+            rStart--;
+          }
+          while (
+            rEnd + 1 < sameLine.length &&
+            !sameLine[rEnd + 1].gutterBefore &&
+            sameLine[rEnd + 1].left - (sameLine[rEnd].left + sameLine[rEnd].width) <= 28
+          ) {
+            rEnd++;
+          }
         }
-        while (
-          runEnd + 1 < sameLineProseWords.length &&
-          !sameLineProseWords[runEnd + 1].gutterBefore &&
-          sameLineProseWords[runEnd + 1].left -
-            (sameLineProseWords[runEnd].left + sameLineProseWords[runEnd].width) <=
-            28
-        ) {
-          runEnd++;
+        const run = wIdx >= 0 ? sameLine.slice(rStart, rEnd + 1) : [targetWord];
+        const leftNorms: string[] = [];
+        if (wIdx > 0 && !targetWord.gutterBefore) {
+          for (let i = wIdx - 1; i >= 0 && leftNorms.length < 3; i--) {
+            leftNorms.push(sameLine[i].norm);
+            if (sameLine[i].gutterBefore) break;
+          }
         }
-      }
-      const clickedProseRun =
-        pIdx >= 0 ? sameLineProseWords.slice(runStart, runEnd + 1) : [clickedProseWord];
+        const rightNorms: string[] = [];
+        if (wIdx >= 0) {
+          for (let i = wIdx + 1; i < sameLine.length && rightNorms.length < 3; i++) {
+            if (sameLine[i].gutterBefore) break;
+            rightNorms.push(sameLine[i].norm);
+          }
+        }
+        return { center: tCenter, run, leftNorms, rightNorms };
+      };
 
-      const proseLeftNorms: string[] = [];
-      if (pIdx > 0 && !clickedProseWord.gutterBefore) {
-        for (let i = pIdx - 1; i >= 0 && proseLeftNorms.length < 3; i--) {
-          proseLeftNorms.push(sameLineProseWords[i].norm);
-          if (sameLineProseWords[i].gutterBefore) break;
-        }
-      }
-      const proseRightNorms: string[] = [];
-      if (pIdx >= 0) {
-        for (
-          let i = pIdx + 1;
-          i < sameLineProseWords.length && proseRightNorms.length < 3;
-          i++
-        ) {
-          if (sameLineProseWords[i].gutterBefore) break;
-          proseRightNorms.push(sameLineProseWords[i].norm);
-        }
-      }
+      const {
+        center: proseCenter,
+        run: clickedProseRun,
+        leftNorms: proseLeftNorms,
+        rightNorms: proseRightNorms,
+      } = buildProseRunAndNeighbors(clickedProseWord);
 
       const proseEvalTokens = [...adjacentProseTokens, ...nonDisplayProseTokens].sort(
         (a, b) => (a.line ?? 0) - (b.line ?? 0) || a.startCol - b.startCol,
@@ -9189,6 +9681,7 @@ export function refineInverseSyncTarget(
         ? { norm: clickedProseWord.norm, splitJoinedNorm: clickedProseWord.splitJoinedNorm }
         : { norm: clickedProseWord.norm };
       let bestProseTok: SourceToken | null = null;
+      let bestProseIdx = -1;
       let bestProseScore = -1;
       let bestProseBaseScore = 0;
       let bestProseContextScore = 0;
@@ -9209,6 +9702,7 @@ export function refineInverseSyncTarget(
         const total = base + contextScore + lineBonus;
         if (total > bestProseScore + 1e-6) {
           bestProseTok = tok;
+          bestProseIdx = idx;
           bestProseScore = total;
           bestProseBaseScore = base;
           bestProseContextScore = contextScore;
@@ -9234,16 +9728,40 @@ export function refineInverseSyncTarget(
       let regionPassesMathGuard = false;
       if (bestProseTok !== null) {
         const matchedLine = bestProseTok.line ?? baseLine;
-        const matchedRanges = displayBlockAnalysis?.byLine.get(matchedLine)?.proseRanges;
+        const matchedLineInfo = displayBlockAnalysis?.byLine.get(matchedLine);
+        const matchedRanges = matchedLineInfo?.proseRanges;
         const matchedSplitRange =
           matchedRanges && matchedRanges.length >= 2
             ? matchedRanges.find(
                 (r) => bestProseTok!.startCol >= r.startCol && bestProseTok!.startCol < r.endCol,
               )
             : undefined;
+        const matchedBodySeg = matchedLineInfo?.segments.find((s) => s.hasBody);
+        let prosePosition: 'before' | 'after' | 'unknown' = 'unknown';
+        if (matchedLine < displayBlock.startLine) {
+          prosePosition = 'before';
+        } else if (matchedLine > displayBlock.endLine) {
+          prosePosition = 'after';
+        } else if (matchedBodySeg) {
+          if (bestProseTok.endCol <= matchedBodySeg.startCol) {
+            prosePosition = 'before';
+          } else if (bestProseTok.startCol >= matchedBodySeg.endCol) {
+            prosePosition = 'after';
+          }
+        } else if (matchedRanges && matchedRanges.length > 0) {
+          const lineLen = (lines[matchedLine - 1] ?? '').length;
+          const r = matchedSplitRange ?? matchedRanges[0];
+          if (r.startCol === 0 && r.endCol < lineLen) {
+            prosePosition = 'before';
+          } else if (r.startCol > 0 && r.endCol >= lineLen) {
+            prosePosition = 'after';
+          }
+        }
+
         const matchedLineEndsSentence = (lines[matchedLine - 1] ?? '').trim().endsWith('.');
         const proseSourceWordNorms = new Set<string>();
         const includedRawLines = new Set<number>([matchedLine]);
+        let hasOtherSourceProseWord = false;
         for (const t of proseEvalTokens) {
           if (!isSameProseRegion(bestProseTok, t)) continue;
           const tLine = t.line ?? matchedLine;
@@ -9255,6 +9773,9 @@ export function refineInverseSyncTarget(
           }
           if (t.kind !== 'macro' && isUnambiguousProseNorm(t.norm)) {
             proseSourceWordNorms.add(t.norm);
+            if (t !== bestProseTok) {
+              hasOtherSourceProseWord = true;
+            }
           }
         }
         const rawSlices: string[] = [];
@@ -9275,15 +9796,138 @@ export function refineInverseSyncTarget(
         const proseRegionHasMathSym =
           hasInlineMathSyntax(proseRegionRawText) ||
           Array.from(proseRegionRawText).some((ch) => STRONG_MATH_LINE_SYMBOLS.has(ch));
-        const clickedRegionHasMatchedProseWord = clickedProseRun.some(
-          (w) => isUnambiguousProseNorm(w.norm) && proseSourceWordNorms.has(w.norm),
-        );
-        if (clickedRegionHasMathSym) {
-          regionPassesMathGuard = clickedRegionHasMatchedProseWord && proseRegionHasMathSym;
-        } else if (proseSourceWordNorms.size > 0) {
-          regionPassesMathGuard = clickedRegionHasMatchedProseWord;
+
+        const clickedIndependentProseWordCount = clickedProseRun.filter(
+          (w) =>
+            w !== clickedProseWord &&
+            isUnambiguousProseNorm(w.norm) &&
+            proseSourceWordNorms.has(w.norm),
+        ).length;
+        const clickedHasIndependentProseWord = clickedIndependentProseWordCount > 0;
+
+        const vw = Number.isFinite(unrotPageData.viewportWidth) ? unrotPageData.viewportWidth : 0;
+        const colStart =
+          pageColSplitX !== null && proseCenter >= pageColSplitX ? pageColSplitX : 0;
+        const colEnd =
+          pageColSplitX !== null
+            ? proseCenter < pageColSplitX
+              ? pageColSplitX
+              : vw > pageColSplitX
+                ? vw
+                : pageColSplitX
+            : vw;
+        const colSpan = Math.max(0, colEnd - colStart);
+        const colMid = colStart + colSpan * 0.5;
+        const isCenteredIsolatedRun =
+          clickedProseRun.length === 1 &&
+          colSpan >= 200 &&
+          runMinLeft - colStart > colSpan * 0.22 &&
+          Math.abs((runMinLeft + runMaxRight) * 0.5 - colMid) <= colSpan * 0.18;
+        const clickedIsMathFont =
+          /cmmi|cmsy|cmex|msam|msbm|eufr|eufm|eusb|eusm|lasy|stixmath|xitsmath|cambriamath|latinmodern-math/i.test(
+            clickedMathTok.fontName ?? '',
+          );
+
+        let hasAdjacentWrappedProseMatch = false;
+        if (
+          clickedProseRun.length === 1 &&
+          !isCenteredIsolatedRun &&
+          !clickedRegionHasMathSym &&
+          !clickedIsMathFont
+        ) {
+          const sameColLineMinLeft = new Map<number, number>();
+          for (const w of proseWordsCache) {
+            if (w.lineIndex === clickedProseWord.lineIndex) continue;
+            if (
+              pageColSplitX !== null &&
+              (w.left + w.width * 0.5 < pageColSplitX) !== (proseCenter < pageColSplitX)
+            ) {
+              continue;
+            }
+            const prevMin = sameColLineMinLeft.get(w.lineIndex);
+            if (prevMin === undefined || w.left < prevMin) {
+              sameColLineMinLeft.set(w.lineIndex, w.left);
+            }
+          }
+          hasAdjacentWrappedProseMatch = proseWordsCache.some((w) => {
+            if (w.lineIndex === clickedProseWord.lineIndex) return false;
+            if (
+              pageColSplitX !== null &&
+              (w.left + w.width * 0.5 < pageColSplitX) !== (proseCenter < pageColSplitX)
+            ) {
+              return false;
+            }
+            const lineMinLeft = sameColLineMinLeft.get(w.lineIndex);
+            return (
+              lineMinLeft !== undefined &&
+              Math.abs(lineMinLeft - runMinLeft) <= 12 &&
+              Math.abs(w.baselineY - clickedProseWord.baselineY) <= 18 &&
+              isUnambiguousProseNorm(w.norm) &&
+              proseSourceWordNorms.has(w.norm)
+            );
+          });
+        }
+
+        let hasBetterProseOccurrenceOnPage = false;
+        if (bestProseIdx >= 0) {
+          const bestSrcLeft = collectSameRegionProseNeighbors(bestProseIdx, -1);
+          const bestSrcRight = collectSameRegionProseNeighbors(bestProseIdx, 1);
+          for (const other of proseWordsCache) {
+            if (other.lineIndex === clickedProseWord.lineIndex) continue;
+            if (
+              pageColSplitX !== null &&
+              (other.left + other.width * 0.5 < pageColSplitX) !== (proseCenter < pageColSplitX)
+            ) {
+              continue;
+            }
+            const otherActive = other.splitJoinedNorm
+              ? { norm: other.norm, splitJoinedNorm: other.splitJoinedNorm }
+              : { norm: other.norm };
+            if (scoreBaseTokenPair(bestProseTok, otherActive, false) < 70) continue;
+
+            const {
+              run: otherRun,
+              leftNorms: otherLeftNorms,
+              rightNorms: otherRightNorms,
+            } = buildProseRunAndNeighbors(other);
+            const otherContextScore =
+              scoreContextAlignment(otherLeftNorms, bestSrcLeft, [35, 20, 10], false) +
+              scoreContextAlignment(otherRightNorms, bestSrcRight, [35, 20, 10], false);
+            const otherIndependentCount = otherRun.filter(
+              (w) =>
+                w !== other &&
+                isUnambiguousProseNorm(w.norm) &&
+                proseSourceWordNorms.has(w.norm),
+            ).length;
+            const otherIsExpectedSide =
+              (prosePosition === 'after' && other.baselineY > clickedProseWord.baselineY + 6) ||
+              (prosePosition === 'before' && other.baselineY < clickedProseWord.baselineY - 6);
+
+            if (
+              (otherIndependentCount > clickedIndependentProseWordCount &&
+                otherContextScore >= bestProseContextScore) ||
+              (otherContextScore >= bestProseContextScore + 20 &&
+                otherIndependentCount >= clickedIndependentProseWordCount) ||
+              (!clickedHasIndependentProseWord &&
+                bestProseContextScore < 20 &&
+                otherIsExpectedSide &&
+                otherIndependentCount >= clickedIndependentProseWordCount &&
+                otherContextScore >= bestProseContextScore)
+            ) {
+              hasBetterProseOccurrenceOnPage = true;
+              break;
+            }
+          }
+        }
+
+        if (hasBetterProseOccurrenceOnPage) {
+          regionPassesMathGuard = false;
+        } else if (clickedRegionHasMathSym) {
+          regionPassesMathGuard = clickedHasIndependentProseWord && proseRegionHasMathSym;
+        } else if (hasOtherSourceProseWord) {
+          regionPassesMathGuard = clickedHasIndependentProseWord || hasAdjacentWrappedProseMatch;
         } else {
-          regionPassesMathGuard = true;
+          regionPassesMathGuard = !isCenteredIsolatedRun && !clickedIsMathFont;
         }
       }
 
