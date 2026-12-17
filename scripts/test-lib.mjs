@@ -55,6 +55,7 @@ import {
 import {
   forwardSync,
   forwardSyncLineRange,
+  getFileLinesOnPage,
   inverseSync,
   normalizeSyncTexInputPath,
   parseSyncTex,
@@ -6393,6 +6394,7 @@ test('synctex-text: handles rotated pages (90, 180, 270), \\verb/single-line $$,
   const mixedColonSpans = [
     { str: 'f : X → Y', left: 100, top: 200, width: 50, height: 10, baselineY: 208, fontName: 'g_d0_f1', hasEOL: false },
     { str: '::', left: 180, top: 200, width: 10, height: 10, baselineY: 208, fontName: 'g_d0_f1', hasEOL: false },
+    { str: 'added', left: 208, top: 200, width: 26, height: 10, baselineY: 208, fontName: 'g_d0_f1', hasEOL: false },
     { str: ':', left: 120, top: 210, width: 4, height: 6, baselineY: 215, fontName: 'lasy_10', hasEOL: false },
     { str: '::::', left: 210, top: 210, width: 20, height: 6, baselineY: 215, fontName: 'cmr10', hasEOL: false },
   ];
@@ -6645,4 +6647,252 @@ test('synctex-text: Round-2 review fixes (#2, #6, #7, #8, #9, #10, #11)', () => 
   const genFiltered = filterDecorativePdfSpans(genFontSpans);
   assert.ok(genFiltered.some((s) => s.fontName === 'g_d0_f2' && s.str === ':'));
   assert.ok(!genFiltered.some((s) => s.fontName === 'g_d0_f7'));
+});
+
+test('synctex-text: Round-3 review fixes (#1, #2, #3, #4, #9)', () => {
+  // #1: Case-only math identifier change (x -> X, \delta -> \Delta) and literal Z vs \int cmex alias
+  const caseNewSrc = 'Value $X + \\Delta$.';
+  const caseDiffSrc = 'Value $\\DIFdel{x}\\DIFadd{X} + \\DIFdel{\\delta}\\DIFadd{\\Delta}$.';
+  const casePage = {
+    pageNum: 1,
+    viewportWidth: 500,
+    viewportHeight: 400,
+    spans: [
+      { str: 'Value ', left: 50, top: 100, width: 32, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'x + δ.', left: 84, top: 100, width: 38, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invCaseXNew = refineInverseSyncTarget(casePage, 87, 105, caseNewSrc, 1);
+  assert.equal(invCaseXNew.matchQuality, 'context');
+  const invCaseXDiff = refineInverseSyncTarget(casePage, 87, 105, caseDiffSrc, 1);
+  assert.equal(invCaseXDiff.matchQuality, 'exact');
+  assert.equal(caseDiffSrc.slice(invCaseXDiff.fromCol, invCaseXDiff.toCol), 'x');
+
+  const invDeltaNew = refineInverseSyncTarget(casePage, 108, 105, caseNewSrc, 1);
+  assert.equal(invDeltaNew.matchQuality, 'context');
+  const invDeltaDiff = refineInverseSyncTarget(casePage, 108, 105, caseDiffSrc, 1);
+  assert.equal(invDeltaDiff.matchQuality, 'exact');
+  assert.equal(caseDiffSrc.slice(invDeltaDiff.fromCol, invDeltaDiff.toCol), '\\delta');
+
+  // Prose word with different capitalization on the same inline-math line stays 'exact'
+  const proseOnMathNew = 'value $X$.';
+  const invProseCap = refineInverseSyncTarget(casePage, 62, 105, proseOnMathNew, 1);
+  assert.equal(invProseCap.matchQuality, 'exact');
+  assert.equal(proseOnMathNew.slice(invProseCap.fromCol, invProseCap.toCol), 'value');
+
+  // Literal deleted Z vs new \int: non-cmex PDF glyph is 'context' against \int, 'exact' against Z
+  const zNewSrc = '$\\int_\\Omega f$';
+  const zDiffSrc = '$\\DIFdel{Z}\\DIFadd{\\int}_\\Omega f$';
+  const literalZPage = {
+    pageNum: 1,
+    viewportWidth: 500,
+    viewportHeight: 400,
+    spans: [
+      { str: 'Z', left: 100, top: 100, width: 10, height: 12, baselineY: 110, fontName: 'cmmi10', hasEOL: false },
+      { str: 'Ω', left: 111, top: 106, width: 6, height: 7, baselineY: 112, fontName: 'cmr7', hasEOL: false },
+      { str: 'f', left: 120, top: 100, width: 6, height: 10, baselineY: 108, fontName: 'cmmi10', hasEOL: true },
+    ],
+  };
+  const invZNew = refineInverseSyncTarget(literalZPage, 105, 105, zNewSrc, 1);
+  assert.equal(invZNew.matchQuality, 'context');
+  const invZDiff = refineInverseSyncTarget(literalZPage, 105, 105, zDiffSrc, 1);
+  assert.equal(invZDiff.matchQuality, 'exact');
+  assert.equal(zDiffSrc.slice(invZDiff.fromCol, invZDiff.toCol), 'Z');
+
+  // Confirmed cmex10 integral glyph matches \int directly as 'exact'
+  const cmexIntPage = {
+    pageNum: 1,
+    viewportWidth: 500,
+    viewportHeight: 400,
+    spans: [
+      { str: 'Z', left: 100, top: 100, width: 11, height: 18, baselineY: 114, fontName: 'cmex10', hasEOL: false },
+      { str: 'Ω', left: 112, top: 106, width: 6, height: 7, baselineY: 112, fontName: 'cmr7', hasEOL: false },
+      { str: 'f', left: 120, top: 100, width: 6, height: 10, baselineY: 108, fontName: 'cmmi10', hasEOL: true },
+    ],
+  };
+  const invCmexInt = refineInverseSyncTarget(cmexIntPage, 105, 108, zNewSrc, 1);
+  assert.equal(invCmexInt.matchQuality, 'exact');
+  assert.equal(zNewSrc.slice(invCmexInt.fromCol, invCmexInt.toCol), '\\int');
+
+  // #2: Prose lines after \end{equation} within the display-window must NOT inherit math mode
+  const afterEqSrc = [
+    '\\begin{equation}',
+    '  y = x',
+    '\\end{equation}',
+    'The actual heading.',
+  ].join('\n');
+  const afterEqPage = {
+    pageNum: 1,
+    viewportWidth: 500,
+    viewportHeight: 400,
+    spans: [
+      { str: 'y = x', left: 200, top: 120, width: 32, height: 10, baselineY: 128, hasEOL: true },
+      { str: 'The actual heading.', left: 72, top: 155, width: 96, height: 10, baselineY: 163, hasEOL: true },
+    ],
+  };
+  const invHeading = refineInverseSyncTarget(afterEqPage, 145, 160, afterEqSrc, 3);
+  assert.equal(invHeading.line, 4);
+  assert.equal(invHeading.matchQuality, 'exact');
+  assert.equal('The actual heading.'.slice(invHeading.fromCol, invHeading.toCol), 'heading');
+
+  // #3: Split 4-row align across pages: ambiguous identical rows downgrade without pageDisplayLines,
+  // and map accurately with SyncTeX pageDisplayLines; distinct rows still map 'exact' without pageDisplayLines
+  const split4DupSrc = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  x &= a \\\\',
+    '  x &= a \\\\',
+    '  x &= a',
+    '\\end{align}',
+  ].join('\n');
+  const split4Page2 = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x', left: 260, top: 120, width: 8, height: 10, baselineY: 128, hasEOL: false },
+      { str: '= a', left: 270, top: 120, width: 18, height: 10, baselineY: 128, hasEOL: false },
+      { str: '(3)', left: 520, top: 120, width: 16, height: 10, baselineY: 128, hasEOL: true },
+      { str: 'x', left: 260, top: 144, width: 8, height: 10, baselineY: 152, hasEOL: false },
+      { str: '= a', left: 270, top: 144, width: 18, height: 10, baselineY: 152, hasEOL: false },
+      { str: '(4)', left: 520, top: 144, width: 16, height: 10, baselineY: 152, hasEOL: true },
+    ],
+  };
+  const noHintRow3 = refineInverseSyncTarget(split4Page2, 264, 125, split4DupSrc, 6);
+  assert.equal(noHintRow3.matchQuality, 'context');
+  const noHintTag3 = refineInverseSyncTarget(split4Page2, 528, 125, split4DupSrc, 6);
+  assert.equal(noHintTag3.matchQuality, 'context');
+
+  const split4SyncTex = [
+    'SyncTeX Version:1',
+    'Input:1:main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!10',
+    '{1',
+    '[1,2:72,400:220,40:1,1',
+    '(1,2:72,400:220,14:1,1',
+    'x1,2:72,400',
+    ')',
+    '(1,3:72,424:220,14:1,1',
+    'x1,3:72,424',
+    ')',
+    ']',
+    '}',
+    '!10',
+    '{2',
+    '[1,4:72,120:220,40:1,1',
+    '(1,4:72,120:220,14:1,1',
+    'x1,4:72,120',
+    ')',
+    '(1,5:72,144:220,14:1,1',
+    'x1,5:72,144',
+    ')',
+    ']',
+    '}',
+    'Postamble:',
+  ].join('\n');
+  const split4Idx = parseSyncTex(split4SyncTex);
+  const page2Lines = getFileLinesOnPage(split4Idx, 'main.tex', 2);
+  assert.deepEqual(page2Lines, [4, 5]);
+  const withHintRow3 = refineInverseSyncTarget(split4Page2, 264, 125, split4DupSrc, 6, {
+    pageDisplayLines: page2Lines,
+  });
+  assert.equal(withHintRow3.line, 4);
+  assert.equal(withHintRow3.matchQuality, 'exact');
+  const withHintRow4 = refineInverseSyncTarget(split4Page2, 264, 149, split4DupSrc, 6, {
+    pageDisplayLines: page2Lines,
+  });
+  assert.equal(withHintRow4.line, 5);
+  assert.equal(withHintRow4.matchQuality, 'exact');
+
+  const split4DistinctSrc = [
+    '\\begin{align}',
+    '  p &= q \\\\',
+    '  r &= s \\\\',
+    '  \\alpha &= \\beta \\\\',
+    '  \\gamma &= \\delta',
+    '\\end{align}',
+  ].join('\n');
+  const split4DistinctPage2 = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'α = β', left: 260, top: 120, width: 28, height: 10, baselineY: 128, hasEOL: false },
+      { str: '(3)', left: 520, top: 120, width: 16, height: 10, baselineY: 128, hasEOL: true },
+      { str: 'γ = δ', left: 260, top: 144, width: 28, height: 10, baselineY: 152, hasEOL: false },
+      { str: '(4)', left: 520, top: 144, width: 16, height: 10, baselineY: 152, hasEOL: true },
+    ],
+  };
+  const distinctRow3 = refineInverseSyncTarget(split4DistinctPage2, 264, 125, split4DistinctSrc, 6);
+  assert.equal(distinctRow3.line, 4);
+  assert.equal(distinctRow3.matchQuality, 'exact');
+  const distinctRow4 = refineInverseSyncTarget(split4DistinctPage2, 284, 149, split4DistinctSrc, 6);
+  assert.equal(distinctRow4.line, 5);
+  assert.equal(distinctRow4.matchQuality, 'exact');
+
+  // #4: Rotated vertical math subAtoms pick individual letters by advance-axis Y coordinate
+  const rotMathSrc = 'Label $xyz$ end';
+  const rVp = [1, 0, 0, -1, 0, 800];
+  const rItem = [0, 10, -10, 0, 140, 400];
+  const rm = Util.transform(rVp, rItem);
+  const rmNx = Math.hypot(rm[0], rm[1]);
+  const rux = rm[0] / rmNx;
+  const ruy = rm[1] / rmNx;
+  const rmNy = Math.hypot(rm[2], rm[3]);
+  const rvx = rm[2] / rmNy;
+  const rvy = rm[3] / rmNy;
+  const rAdv = 24;
+  const rAsc = 0.85 * rmNy;
+  const rDesc = 0.2 * rmNy;
+  const rbx = rm[4];
+  const rby = rm[5];
+  const rXs = [rbx + rvx * rAsc, rbx + rux * rAdv + rvx * rAsc, rbx - rvx * rDesc, rbx + rux * rAdv - rvx * rDesc];
+  const rYs = [rby + rvy * rAsc, rby + ruy * rAdv + rvy * rAsc, rby - rvy * rDesc, rby + ruy * rAdv - rvy * rDesc];
+  const rotMathPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'xyz',
+        left: Math.min(...rXs),
+        top: Math.min(...rYs),
+        width: Math.max(...rXs) - Math.min(...rXs),
+        height: Math.max(...rYs) - Math.min(...rYs),
+        baselineX: rbx,
+        baselineY: rby,
+        dirX: rux,
+        dirY: ruy,
+        advance: rAdv,
+        hasEOL: true,
+      },
+    ],
+  };
+  const rmSpan = rotMathPage.spans[0];
+  const invRotX = refineInverseSyncTarget(rotMathPage, rbx + 2, rmSpan.top + rmSpan.height - 2, rotMathSrc, 1);
+  const invRotY = refineInverseSyncTarget(rotMathPage, rbx + 2, rmSpan.top + rmSpan.height * 0.5, rotMathSrc, 1);
+  const invRotZ = refineInverseSyncTarget(rotMathPage, rbx + 2, rmSpan.top + 2, rotMathSrc, 1);
+  assert.equal(rotMathSrc.slice(invRotX.fromCol, invRotX.toCol), 'x');
+  assert.equal(rotMathSrc.slice(invRotY.fromCol, invRotY.toCol), 'y');
+  assert.equal(rotMathSrc.slice(invRotZ.fromCol, invRotZ.toCol), 'z');
+
+  // #9: Small inline and standalone 7pt ':::' colon runs are preserved while covered uwave '::::' is filtered
+  const smallColonSpans = [
+    { str: 'a', left: 50, top: 100, width: 6, height: 10, baselineY: 108, fontName: 'g_d0_f1', hasEOL: false },
+    { str: ':::', left: 58, top: 101, width: 12, height: 7, baselineY: 108, fontName: 'g_d0_f3', hasEOL: false },
+    { str: 'b', left: 72, top: 100, width: 6, height: 10, baselineY: 108, fontName: 'g_d0_f1', hasEOL: true },
+    { str: ':::', left: 140, top: 140, width: 12, height: 7, baselineY: 147, fontName: 'g_d0_f4', hasEOL: true },
+    { str: 'underlined', left: 200, top: 200, width: 48, height: 10, baselineY: 208, fontName: 'g_d0_f1', hasEOL: false },
+    { str: '::::', left: 202, top: 211, width: 44, height: 6, baselineY: 216, fontName: 'g_d0_f7', hasEOL: true },
+  ];
+  const smallColonFiltered = filterDecorativePdfSpans(smallColonSpans);
+  assert.ok(smallColonFiltered.some((s) => s.fontName === 'g_d0_f3' && s.str === ':::'));
+  assert.ok(smallColonFiltered.some((s) => s.fontName === 'g_d0_f4' && s.str === ':::'));
+  assert.ok(!smallColonFiltered.some((s) => s.fontName === 'g_d0_f7'));
 });

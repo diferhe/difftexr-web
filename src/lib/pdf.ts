@@ -65,6 +65,31 @@ export interface PdfRenderHandle {
   cancel: () => void;
 }
 
+export interface RenderedPageRasterResult {
+  width: number;
+  height: number;
+  cancelled: boolean;
+  baseViewport: PageViewport | null;
+}
+
+export interface PdfRasterHandle {
+  promise: Promise<RenderedPageRasterResult>;
+  cancel: () => void;
+}
+
+export interface RenderedPageTextResult {
+  cancelled: boolean;
+  payload: PendingTextLayerPayload | null;
+  textData: PdfPageTextData | null;
+  textLayerFailed: boolean;
+  baseViewport: PageViewport | null;
+}
+
+export interface PdfTextHandle {
+  promise: Promise<RenderedPageTextResult>;
+  cancel: () => void;
+}
+
 /**
  * Load a PDF document from raw bytes with an explicit cancellable handle.
  * Copies the input buffer so PDF.js worker transfer never detaches the caller's Uint8Array.
@@ -221,6 +246,328 @@ export async function getPdfPageTextData(
   }
 }
 
+function stagingToTextLayerPayload(staging: HTMLDivElement | null): PendingTextLayerPayload | null {
+  if (!staging) return null;
+  return {
+    mainRotation: staging.getAttribute('data-main-rotation'),
+    width: staging.style.width,
+    height: staging.style.height,
+    minFontSize: staging.style.getPropertyValue('--min-font-size'),
+    nodes: Array.from(staging.childNodes),
+  };
+}
+
+interface RasterPhaseOutput {
+  baseViewport: PageViewport;
+  viewport: PageViewport;
+  pixelWidth: number;
+  pixelHeight: number;
+}
+
+async function renderPageRasterPhase(
+  page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
+  scale: number,
+  scratch: HTMLCanvasElement,
+  isCancelled: () => boolean,
+  setActiveTask: (task: RenderTask | null) => void,
+): Promise<RasterPhaseOutput | null> {
+  if (isCancelled()) return null;
+
+  const baseViewport = page.getViewport({ scale: 1 });
+  const rawDpr = Math.min(window.devicePixelRatio || 1, 3);
+  const viewport = page.getViewport({ scale });
+  const cssArea = Math.max(1, viewport.width * viewport.height);
+  const maxDprForBudget = Math.sqrt(MAX_CANVAS_PIXELS / cssArea);
+  const dpr = Math.min(rawDpr, maxDprForBudget);
+
+  const pixelWidth = Math.max(1, Math.floor(viewport.width * dpr));
+  const pixelHeight = Math.max(1, Math.floor(viewport.height * dpr));
+
+  // Double-buffer offscreen so the visible page canvas never clears or flashes mid-compile.
+  scratch.width = pixelWidth;
+  scratch.height = pixelHeight;
+
+  // Check getContext('2d') before calling page.render(). pdfjs-dist v5 registers `canvas`
+  // in InternalRenderTask.#canvasInUse before requesting a context, so a null context would
+  // leave the canvas stuck as busy on later retries.
+  if (!scratch.getContext('2d', { alpha: false })) {
+    throw new Error('Unable to acquire 2D canvas context for PDF rendering');
+  }
+
+  const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
+  const task = page.render({
+    canvas: scratch,
+    viewport,
+    transform,
+  });
+  setActiveTask(task);
+  await task.promise;
+  setActiveTask(null);
+
+  if (isCancelled()) return null;
+
+  return { baseViewport, viewport, pixelWidth, pixelHeight };
+}
+
+interface TextPhaseOutput {
+  cancelled: boolean;
+  payload: PendingTextLayerPayload | null;
+  textData: PdfPageTextData | null;
+  textLayerFailed: boolean;
+}
+
+async function renderPageTextPhase(
+  page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
+  pageNum: number,
+  baseViewport: PageViewport,
+  viewport: PageViewport,
+  buildTextLayer: boolean,
+  isCancelled: () => boolean,
+  setActiveTextLayer: (layer: TextLayer | null) => void,
+): Promise<TextPhaseOutput> {
+  let textData: PdfPageTextData | null = null;
+  let staging: HTMLDivElement | null = null;
+  let textLayerFailed = false;
+  let localLayer: TextLayer | null = null;
+
+  try {
+    const textContent = await page.getTextContent();
+    if (isCancelled()) {
+      return { cancelled: true, payload: null, textData: null, textLayerFailed: false };
+    }
+    textData = extractPageTextData(pageNum, textContent, baseViewport);
+
+    if (buildTextLayer) {
+      staging = document.createElement('div');
+      localLayer = new TextLayer({
+        textContentSource: textContent,
+        container: staging,
+        viewport,
+      });
+      setActiveTextLayer(localLayer);
+      await localLayer.render();
+      localLayer = null;
+      setActiveTextLayer(null);
+
+      if (isCancelled()) {
+        return { cancelled: true, payload: null, textData: null, textLayerFailed: false };
+      }
+    }
+  } catch (textErr) {
+    if (localLayer) {
+      try {
+        localLayer.cancel();
+      } catch {
+        // Ignore text layer cancellation errors on mid-render failures
+      }
+      localLayer = null;
+    }
+    setActiveTextLayer(null);
+    if (
+      isCancelled() ||
+      textErr instanceof RenderingCancelledException ||
+      textErr instanceof AbortException
+    ) {
+      return { cancelled: true, payload: null, textData: null, textLayerFailed: false };
+    }
+    textData = null;
+    staging = null;
+    textLayerFailed = true;
+  }
+
+  return {
+    cancelled: isCancelled(),
+    payload: stagingToTextLayerPayload(staging),
+    textData,
+    textLayerFailed,
+  };
+}
+
+/**
+ * Render only the bitmap raster for a PDF page onto an offscreen canvas and invoke `onRasterReady`
+ * synchronously before cleanup, without waiting for text extraction or TextLayer construction.
+ */
+export function renderPdfPageRaster(
+  doc: PDFDocumentProxy,
+  pageNum: number,
+  scale: number,
+  onRasterReady: (raster: PendingRasterPayload) => void,
+): PdfRasterHandle {
+  let cancelled = false;
+  const activeState: { task: RenderTask | null } = { task: null };
+
+  const cancelledResult = (): RenderedPageRasterResult => ({
+    width: 0,
+    height: 0,
+    cancelled: true,
+    baseViewport: null,
+  });
+
+  const cancel = () => {
+    cancelled = true;
+    if (activeState.task) {
+      try {
+        activeState.task.cancel();
+      } catch {
+        // Ignore cancellation errors if render already finished
+      }
+      activeState.task = null;
+    }
+  };
+
+  const promise = (async (): Promise<RenderedPageRasterResult> => {
+    const page = await doc.getPage(pageNum);
+    const scratch = document.createElement('canvas');
+    let ownsScratch = true;
+    const takeOwnership = () => {
+      ownsScratch = false;
+    };
+    try {
+      const raster = await renderPageRasterPhase(
+        page,
+        scale,
+        scratch,
+        () => cancelled,
+        (t) => {
+          activeState.task = t;
+        },
+      );
+      if (!raster) {
+        return cancelledResult();
+      }
+
+      onRasterReady({
+        scratch,
+        width: raster.viewport.width,
+        height: raster.viewport.height,
+        pixelWidth: raster.pixelWidth,
+        pixelHeight: raster.pixelHeight,
+        baseViewport: raster.baseViewport,
+        takeOwnership,
+      });
+
+      if (cancelled) {
+        return cancelledResult();
+      }
+
+      return {
+        width: raster.viewport.width,
+        height: raster.viewport.height,
+        cancelled: false,
+        baseViewport: raster.baseViewport,
+      };
+    } catch (err) {
+      if (
+        cancelled ||
+        err instanceof RenderingCancelledException ||
+        err instanceof AbortException
+      ) {
+        return cancelledResult();
+      }
+      if (activeState.task) {
+        try {
+          activeState.task.cancel();
+        } catch {
+          // Ensure PDF.js releases canvas from #canvasInUse on mid-render failures
+        }
+        activeState.task = null;
+      }
+      throw err;
+    } finally {
+      activeState.task = null;
+      if (ownsScratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+      }
+      page.cleanup();
+    }
+  })();
+
+  return { promise, cancel };
+}
+
+/**
+ * Extract page text geometry and build an off-DOM PDF.js `TextLayer` payload for a single page,
+ * decoupled from canvas rasterization so slow text pages cannot block rasterizing other pages.
+ */
+export function renderPdfPageText(
+  doc: PDFDocumentProxy,
+  pageNum: number,
+  scale: number,
+  buildTextLayer = true,
+): PdfTextHandle {
+  let cancelled = false;
+  let activeTextLayer: TextLayer | null = null;
+
+  const cancelledResult = (): RenderedPageTextResult => ({
+    cancelled: true,
+    payload: null,
+    textData: null,
+    textLayerFailed: false,
+    baseViewport: null,
+  });
+
+  const cancel = () => {
+    cancelled = true;
+    if (activeTextLayer) {
+      try {
+        activeTextLayer.cancel();
+      } catch {
+        // Ignore cancellation errors if text layer render already finished
+      }
+      activeTextLayer = null;
+    }
+  };
+
+  const promise = (async (): Promise<RenderedPageTextResult> => {
+    const page = await doc.getPage(pageNum);
+    try {
+      if (cancelled) {
+        return cancelledResult();
+      }
+
+      const baseViewport = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale });
+      const textPhase = await renderPageTextPhase(
+        page,
+        pageNum,
+        baseViewport,
+        viewport,
+        buildTextLayer,
+        () => cancelled,
+        (layer) => {
+          activeTextLayer = layer;
+        },
+      );
+      if (textPhase.cancelled) {
+        return cancelledResult();
+      }
+
+      return {
+        cancelled: false,
+        payload: textPhase.payload,
+        textData: textPhase.textData,
+        textLayerFailed: textPhase.textLayerFailed,
+        baseViewport,
+      };
+    } catch (err) {
+      if (
+        cancelled ||
+        err instanceof RenderingCancelledException ||
+        err instanceof AbortException
+      ) {
+        return cancelledResult();
+      }
+      throw err;
+    } finally {
+      activeTextLayer = null;
+      page.cleanup();
+    }
+  })();
+
+  return { promise, cancel };
+}
+
 /**
  * Render a single PDF page onto a canvas with HiDPI scaling (clamped to <= 4M pixels),
  * optionally build and populate a selectable PDF.js `TextLayer`, and support cooperative cancellation.
@@ -238,8 +585,10 @@ export function renderPdfPage(
   },
 ): PdfRenderHandle {
   let cancelled = false;
-  let activeTask: RenderTask | null = null;
-  let activeTextLayer: TextLayer | null = null;
+  const activeState: { task: RenderTask | null; textLayer: TextLayer | null } = {
+    task: null,
+    textLayer: null,
+  };
 
   const cancelledResult = (): RenderedPageResult => ({
     width: 0,
@@ -252,21 +601,21 @@ export function renderPdfPage(
 
   const cancel = () => {
     cancelled = true;
-    if (activeTask) {
+    if (activeState.task) {
       try {
-        activeTask.cancel();
+        activeState.task.cancel();
       } catch {
         // Ignore cancellation errors if render already finished
       }
-      activeTask = null;
+      activeState.task = null;
     }
-    if (activeTextLayer) {
+    if (activeState.textLayer) {
       try {
-        activeTextLayer.cancel();
+        activeState.textLayer.cancel();
       } catch {
         // Ignore cancellation errors if text layer render already finished
       }
-      activeTextLayer = null;
+      activeState.textLayer = null;
     }
   };
 
@@ -278,44 +627,20 @@ export function renderPdfPage(
       ownsScratch = false;
     };
     try {
-      if (cancelled) {
+      const raster = await renderPageRasterPhase(
+        page,
+        scale,
+        scratch,
+        () => cancelled,
+        (t) => {
+          activeState.task = t;
+        },
+      );
+      if (!raster) {
         return cancelledResult();
       }
 
-      const baseViewport = page.getViewport({ scale: 1 });
-      const rawDpr = Math.min(window.devicePixelRatio || 1, 3);
-      const viewport = page.getViewport({ scale });
-      const cssArea = Math.max(1, viewport.width * viewport.height);
-      const maxDprForBudget = Math.sqrt(MAX_CANVAS_PIXELS / cssArea);
-      const dpr = Math.min(rawDpr, maxDprForBudget);
-
-      const pixelWidth = Math.max(1, Math.floor(viewport.width * dpr));
-      const pixelHeight = Math.max(1, Math.floor(viewport.height * dpr));
-
-      // Double-buffer offscreen so the visible page canvas never clears or flashes mid-compile.
-      scratch.width = pixelWidth;
-      scratch.height = pixelHeight;
-
-      // Check getContext('2d') before calling page.render(). pdfjs-dist v5 registers `canvas`
-      // in InternalRenderTask.#canvasInUse before requesting a context, so a null context would
-      // leave the canvas stuck as busy on later retries.
-      if (!scratch.getContext('2d', { alpha: false })) {
-        throw new Error('Unable to acquire 2D canvas context for PDF rendering');
-      }
-
-      const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
-      activeTask = page.render({
-        canvas: scratch,
-        viewport,
-        transform,
-      });
-
-      await activeTask.promise;
-      activeTask = null;
-
-      if (cancelled) {
-        return cancelledResult();
-      }
+      const { baseViewport, viewport, pixelWidth, pixelHeight } = raster;
 
       // Phase 1: publish raster bitmap immediately before potentially slow text extraction / TextLayer build.
       if (opts?.onRasterReady) {
@@ -347,65 +672,23 @@ export function renderPdfPage(
       }
 
       // Phase 2: extract selectable text geometry and build TextLayer nodes independently.
-      let textData: PdfPageTextData | null = null;
-      let staging: HTMLDivElement | null = null;
-      let textLayerFailed = false;
-
-      try {
-        const textContent = await page.getTextContent();
-        if (cancelled) {
-          return cancelledResult();
-        }
-        textData = extractPageTextData(pageNum, textContent, baseViewport);
-
-        if (textLayerEl || opts?.onTextReady || opts?.onCommitTextLayer) {
-          staging = document.createElement('div');
-          activeTextLayer = new TextLayer({
-            textContentSource: textContent,
-            container: staging,
-            viewport,
-          });
-          await activeTextLayer.render();
-          activeTextLayer = null;
-
-          if (cancelled) {
-            return cancelledResult();
-          }
-        }
-      } catch (textErr) {
-        if (activeTextLayer) {
-          try {
-            activeTextLayer.cancel();
-          } catch {
-            // Ignore text layer cancellation errors on mid-render failures
-          }
-          activeTextLayer = null;
-        }
-        if (
-          cancelled ||
-          textErr instanceof RenderingCancelledException ||
-          textErr instanceof AbortException
-        ) {
-          return cancelledResult();
-        }
-        textData = null;
-        staging = null;
-        textLayerFailed = true;
-      }
-
-      if (cancelled) {
+      const buildTextLayer = Boolean(textLayerEl || opts?.onTextReady || opts?.onCommitTextLayer);
+      const textPhase = await renderPageTextPhase(
+        page,
+        pageNum,
+        baseViewport,
+        viewport,
+        buildTextLayer,
+        () => cancelled,
+        (layer) => {
+          activeState.textLayer = layer;
+        },
+      );
+      if (textPhase.cancelled) {
         return cancelledResult();
       }
 
-      const payload: PendingTextLayerPayload | null = staging
-        ? {
-            mainRotation: staging.getAttribute('data-main-rotation'),
-            width: staging.style.width,
-            height: staging.style.height,
-            minFontSize: staging.style.getPropertyValue('--min-font-size'),
-            nodes: Array.from(staging.childNodes),
-          }
-        : null;
+      const { payload, textData, textLayerFailed } = textPhase;
 
       if (opts?.onTextReady) {
         opts.onTextReady({
@@ -456,18 +739,18 @@ export function renderPdfPage(
       ) {
         return cancelledResult();
       }
-      if (activeTask) {
+      if (activeState.task) {
         try {
-          activeTask.cancel();
+          activeState.task.cancel();
         } catch {
           // Ensure PDF.js releases canvas from #canvasInUse on mid-render failures
         }
-        activeTask = null;
+        activeState.task = null;
       }
       throw err;
     } finally {
-      activeTask = null;
-      activeTextLayer = null;
+      activeState.task = null;
+      activeState.textLayer = null;
       if (ownsScratch) {
         scratch.width = 0;
         scratch.height = 0;

@@ -32,6 +32,7 @@
   import {
     forwardSync,
     forwardSyncLineRange,
+    getFileLinesOnPage,
     inverseSync,
     syncTexRectToViewportRect,
     type SyncTexIndex,
@@ -2609,24 +2610,30 @@
     if (srcMatch) {
       const targetText =
         newProject.files.find((f) => f.path === srcMatch.file && f.kind === 'text')?.text ?? '';
+      const srcPageLines = sourceSyncTexIndex
+        ? getFileLinesOnPage(sourceSyncTexIndex, srcMatch.file, page)
+        : undefined;
       const refined = refineInverseSyncTarget(
         ctx?.textData ?? null,
         vpX,
         vpY,
         targetText,
         srcMatch.line,
-        { fromKeyboard },
+        { fromKeyboard, pageDisplayLines: srcPageLines },
       );
 
       if (refined.matchQuality !== 'exact' && diffMatch) {
         const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
+        const diffPageLines = diffSyncTexIndex
+          ? getFileLinesOnPage(diffSyncTexIndex, diffMatch.file, page)
+          : undefined;
         const diffRefined = refineInverseSyncTarget(
           ctx?.textData ?? null,
           vpX,
           vpY,
           targetDiffText,
           diffMatch.line,
-          { fromKeyboard },
+          { fromKeyboard, pageDisplayLines: diffPageLines },
         );
         const diffLexicallyBetter =
           diffRefined.matchQuality === 'exact' ||
@@ -2662,13 +2669,16 @@
 
     if (diffMatch) {
       const targetDiffText = diffProjectSnapshot?.result.compilableText ?? '';
+      const diffPageLines = diffSyncTexIndex
+        ? getFileLinesOnPage(diffSyncTexIndex, diffMatch.file, page)
+        : undefined;
       const diffRefined = refineInverseSyncTarget(
         ctx?.textData ?? null,
         vpX,
         vpY,
         targetDiffText,
         diffMatch.line,
-        { fromKeyboard },
+        { fromKeyboard, pageDisplayLines: diffPageLines },
       );
       await commitDiffInverseJump(diffMatch, diffRefined, page, mySyncSeq);
     }

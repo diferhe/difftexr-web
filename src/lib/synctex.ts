@@ -1581,6 +1581,30 @@ export function inverseSync(
 }
 
 /**
+ * Return sorted unique 1-based source line numbers belonging to `filePath` that appear
+ * on `page` in `index`, optionally constrained to `[minLine, maxLine]`.
+ */
+export function getFileLinesOnPage(
+  index: SyncTexIndex | null | undefined,
+  filePath: string,
+  page: number,
+  minLine?: number,
+  maxLine?: number,
+): number[] {
+  if (!index || !filePath) return [];
+  const pageNodes = index.pages.get(page);
+  if (!pageNodes || pageNodes.length === 0) return [];
+  const lineSet = new Set<number>();
+  for (const node of pageNodes) {
+    if (node.file !== filePath) continue;
+    if (minLine !== undefined && node.line < minLine) continue;
+    if (maxLine !== undefined && node.line > maxLine) continue;
+    lineSet.add(node.line);
+  }
+  return Array.from(lineSet).sort((a, b) => a - b);
+}
+
+/**
  * Transform an unrotated SyncTeX highlight rectangle (`left`/`top` measured from uncropped
  * `MediaBox` top-left when `mediaBox` is provided) into CSS pixels relative to `viewport`.
  */
