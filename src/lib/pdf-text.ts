@@ -12,6 +12,7 @@ export interface CancellableTextReadController {
   isCancelled: () => boolean;
   setCancelReader: (cancelFn: (() => Promise<void>) | null) => void;
   createAbortReason?: () => Error;
+  destroySignal?: AbortSignal;
 }
 
 export type TextStreamPage = Pick<PDFPageProxy, 'getTextContent'> & {
@@ -52,6 +53,7 @@ export interface PageTextExtractor {
     opts?: { priority?: 'high' | 'normal' },
   ) => PageTextLease;
   disposeDocument: (doc: object) => void;
+  releaseDestroyedDocument: (doc: object) => void;
   disposeAll: () => void;
 }
 
@@ -65,6 +67,53 @@ function isAbortLikeError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: unknown }).name;
   return name === 'AbortException' || name === 'RenderingCancelledException';
+}
+
+function raceWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onLateResolve?: (value: T) => void,
+): Promise<T | null> {
+  if (signal?.aborted) {
+    promise.then(
+      (val) => {
+        onLateResolve?.(val);
+      },
+      () => {},
+    );
+    return Promise.resolve(null);
+  }
+  if (!signal) {
+    return promise;
+  }
+  return new Promise<T | null>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) {
+          onLateResolve?.(val);
+          return;
+        }
+        settled = true;
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -99,7 +148,7 @@ export async function readCancellableTextContent(
         rawCancel = Promise.reject(err);
       }
       let safetyTimer: ReturnType<typeof setTimeout> | null = null;
-      cancelAckPromise = Promise.race([
+      const raceParticipants: Array<Promise<void>> = [
         rawCancel.then(
           () => undefined,
           () => undefined,
@@ -107,10 +156,29 @@ export async function readCancellableTextContent(
         new Promise<void>((resolve) => {
           safetyTimer = setTimeout(resolve, 2500);
         }),
-      ]).finally(() => {
+      ];
+      const destroySignalRef = controller.destroySignal;
+      let onDestroyAbort: (() => void) | null = null;
+      if (destroySignalRef) {
+        if (destroySignalRef.aborted) {
+          raceParticipants.push(Promise.resolve());
+        } else {
+          raceParticipants.push(
+            new Promise<void>((resolve) => {
+              onDestroyAbort = () => resolve();
+              destroySignalRef.addEventListener('abort', onDestroyAbort, { once: true });
+            }),
+          );
+        }
+      }
+      cancelAckPromise = Promise.race(raceParticipants).finally(() => {
         if (safetyTimer !== null) {
           clearTimeout(safetyTimer);
           safetyTimer = null;
+        }
+        if (destroySignalRef && onDestroyAbort) {
+          destroySignalRef.removeEventListener('abort', onDestroyAbort);
+          onDestroyAbort = null;
         }
       });
     }
@@ -192,6 +260,8 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
 
   interface Consumer {
     cancelled: boolean;
+    priority: 'high' | 'normal';
+    seq: number;
     resolve: (val: CachedPageTextContent | null) => void;
     reject: (err: unknown) => void;
   }
@@ -202,7 +272,6 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
     doc: TextExtractableDocument & object;
     docId: number;
     pageNum: number;
-    priority: 'high' | 'normal';
     status: 'queued' | 'active' | 'settling' | 'done';
     cancelled: boolean;
     cancelReader: (() => Promise<void>) | null;
@@ -213,6 +282,8 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
   const activeJobs = new Map<string, TextJob>();
   const queuedJobs = new Map<string, TextJob>();
   const settlingJobs = new Map<string, Set<TextJob>>();
+  const retireControllers = new Map<number, AbortController>();
+  const destroyControllers = new Map<number, AbortController>();
   let totalSettlingCount = 0;
 
   const lookupDocId = (doc: object): number | null => docIds.get(doc) ?? null;
@@ -223,6 +294,60 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
     const assigned = nextDocId++;
     docIds.set(doc, assigned);
     return assigned;
+  };
+
+  const getOrCreateController = (
+    map: Map<number, AbortController>,
+    docId: number,
+  ): AbortController => {
+    let ctrl = map.get(docId);
+    if (!ctrl) {
+      ctrl = new AbortController();
+      map.set(docId, ctrl);
+    }
+    return ctrl;
+  };
+
+  const hasRemainingJobsForDoc = (docId: number): boolean => {
+    for (const job of queuedJobs.values()) {
+      if (job.docId === docId) return true;
+    }
+    for (const job of activeJobs.values()) {
+      if (job.docId === docId) return true;
+    }
+    for (const bucket of settlingJobs.values()) {
+      for (const job of bucket) {
+        if (job.docId === docId) return true;
+      }
+    }
+    return false;
+  };
+
+  const cleanupControllersIfIdle = (docId: number): void => {
+    if (!hasRemainingJobsForDoc(docId)) {
+      retireControllers.delete(docId);
+      destroyControllers.delete(docId);
+    }
+  };
+
+  const getJobPriority = (job: TextJob): 'high' | 'normal' => {
+    for (const consumer of job.consumers) {
+      if (!consumer.cancelled && consumer.priority === 'high') {
+        return 'high';
+      }
+    }
+    return 'normal';
+  };
+
+  const getJobOrderSeq = (job: TextJob, prio: 'high' | 'normal'): number => {
+    if (prio !== 'high') return job.seq;
+    let minHighSeq = Number.POSITIVE_INFINITY;
+    for (const consumer of job.consumers) {
+      if (!consumer.cancelled && consumer.priority === 'high' && consumer.seq < minHighSeq) {
+        minHighSeq = consumer.seq;
+      }
+    }
+    return Number.isFinite(minHighSeq) ? minHighSeq : job.seq;
   };
 
   const getCached = (doc: object, pageNum: number): CachedPageTextContent | null => {
@@ -284,17 +409,34 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
       let result: CachedPageTextContent | null = null;
       let caughtError: unknown = null;
 
+      const retireCtrl = getOrCreateController(retireControllers, job.docId);
+      const destroyCtrl = getOrCreateController(destroyControllers, job.docId);
+      const isJobAborted = (): boolean =>
+        job.cancelled || disposedAll || disposedDocs.has(job.doc) || retireCtrl.signal.aborted;
+
       try {
-        if (job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+        if (isJobAborted()) {
           return;
         }
-        page = await job.doc.getPage(job.pageNum);
-        if (job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+        page = await raceWithSignal(
+          job.doc.getPage(job.pageNum),
+          retireCtrl.signal,
+          (latePage) => {
+            if (latePage && typeof latePage.cleanup === 'function') {
+              try {
+                latePage.cleanup();
+              } catch {
+                // Ignore late cleanup errors on retired document
+              }
+            }
+          },
+        );
+        if (!page || isJobAborted()) {
           return;
         }
         const baseViewport = page.getViewport({ scale: 1 });
         const textContent = await readCancellableTextContent(page, {
-          isCancelled: () => job.cancelled || disposedAll || disposedDocs.has(job.doc),
+          isCancelled: isJobAborted,
           setCancelReader: (fn) => {
             job.cancelReader = fn;
             if (fn && job.cancelled) {
@@ -302,16 +444,18 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
             }
           },
           createAbortReason: opts?.createAbortReason,
+          destroySignal: destroyCtrl.signal,
         });
-        if (!textContent || job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+        if (!textContent || isJobAborted()) {
           return;
         }
         const fontNames = await resolvePdfPageFontNames(
           page,
           textContent,
-          () => job.cancelled || disposedAll || disposedDocs.has(job.doc),
+          isJobAborted,
+          retireCtrl.signal,
         );
-        if (job.cancelled || disposedAll || disposedDocs.has(job.doc)) {
+        if (isJobAborted()) {
           return;
         }
         const textData = extractPageTextData(job.pageNum, textContent, baseViewport, fontNames);
@@ -332,6 +476,9 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
         }
         removeSettling(job);
         job.status = 'done';
+        if (disposedDocs.has(job.doc)) {
+          cleanupControllersIfIdle(job.docId);
+        }
 
         const wasCancelled =
           job.cancelled ||
@@ -373,15 +520,21 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
     if (disposedAll) return;
     while (getOccupiedSlots() < maxConcurrent && queuedJobs.size > 0) {
       let bestJob: TextJob | null = null;
+      let bestPrio: 'high' | 'normal' = 'normal';
+      let bestSeq = Number.POSITIVE_INFINITY;
       for (const job of queuedJobs.values()) {
         if (disposedDocs.has(job.doc)) continue;
         if (activeJobs.has(job.key) || settlingJobs.has(job.key)) continue;
+        const jobPrio = getJobPriority(job);
+        const jobSeq = getJobOrderSeq(job, jobPrio);
         if (
           !bestJob ||
-          (job.priority === 'high' && bestJob.priority !== 'high') ||
-          (job.priority === bestJob.priority && job.seq < bestJob.seq)
+          (jobPrio === 'high' && bestPrio !== 'high') ||
+          (jobPrio === bestPrio && jobSeq < bestSeq)
         ) {
           bestJob = job;
+          bestPrio = jobPrio;
+          bestSeq = jobSeq;
         }
       }
       if (!bestJob) {
@@ -392,10 +545,11 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
     }
   };
 
-  const attachLease = (job: TextJob): PageTextLease => {
+  const attachLease = (job: TextJob, priority: 'high' | 'normal'): PageTextLease => {
     let consumerRef: Consumer | null = null;
+    const consumerSeq = nextSeq++;
     const promise = new Promise<CachedPageTextContent | null>((resolve, reject) => {
-      consumerRef = { cancelled: false, resolve, reject };
+      consumerRef = { cancelled: false, priority, seq: consumerSeq, resolve, reject };
       job.consumers.add(consumerRef);
     });
 
@@ -441,15 +595,12 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
 
     const existingActive = activeJobs.get(key);
     if (existingActive) {
-      return attachLease(existingActive);
+      return attachLease(existingActive, priority);
     }
 
     const existingQueued = queuedJobs.get(key);
     if (existingQueued) {
-      if (priority === 'high') {
-        existingQueued.priority = 'high';
-      }
-      const lease = attachLease(existingQueued);
+      const lease = attachLease(existingQueued, priority);
       pump();
       return lease;
     }
@@ -460,7 +611,6 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
       doc,
       docId,
       pageNum,
-      priority,
       status: 'queued',
       cancelled: false,
       cancelReader: null,
@@ -473,7 +623,7 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
       },
     };
     queuedJobs.set(key, job);
-    const lease = attachLease(job);
+    const lease = attachLease(job, priority);
     pump();
     return lease;
   };
@@ -505,6 +655,19 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
       job.consumers.clear();
       job.abort();
     }
+    if (docId !== null) {
+      retireControllers.get(docId)?.abort();
+      cleanupControllersIfIdle(docId);
+    }
+  };
+
+  const releaseDestroyedDocument = (doc: object): void => {
+    disposeDocument(doc);
+    const docId = lookupDocId(doc);
+    if (docId !== null) {
+      destroyControllers.get(docId)?.abort();
+      cleanupControllersIfIdle(docId);
+    }
   };
 
   const disposeAll = (): void => {
@@ -531,6 +694,14 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
       job.consumers.clear();
       job.abort();
     }
+    for (const ctrl of retireControllers.values()) {
+      ctrl.abort();
+    }
+    for (const ctrl of destroyControllers.values()) {
+      ctrl.abort();
+    }
+    retireControllers.clear();
+    destroyControllers.clear();
   };
 
   return {
@@ -541,6 +712,7 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
     getOccupiedSlots,
     acquire,
     disposeDocument,
+    releaseDestroyedDocument,
     disposeAll,
   };
 }
@@ -567,6 +739,7 @@ export async function resolvePdfPageFontNames(
   },
   textContent: TextContent,
   isCancelled?: () => boolean,
+  abortSignal?: AbortSignal,
 ): Promise<Record<string, string>> {
   const fontNames: Record<string, string> = Object.create(null);
   const fontIds = new Set<string>();
@@ -575,7 +748,7 @@ export async function resolvePdfPageFontNames(
       fontIds.add(item.fontName);
     }
   }
-  if (fontIds.size === 0 || isCancelled?.()) {
+  if (fontIds.size === 0 || isCancelled?.() || abortSignal?.aborted) {
     return fontNames;
   }
 
@@ -593,12 +766,15 @@ export async function resolvePdfPageFontNames(
   }
 
   if (missingAny && typeof page.getOperatorList === 'function') {
+    if (abortSignal?.aborted) {
+      return fontNames;
+    }
     try {
-      await page.getOperatorList();
+      await raceWithSignal(page.getOperatorList(), abortSignal);
     } catch {
       // Ignore operator list errors (e.g. page cleaned/destroyed); return whatever is available
     }
-    if (isCancelled?.()) {
+    if (isCancelled?.() || abortSignal?.aborted) {
       return fontNames;
     }
   }

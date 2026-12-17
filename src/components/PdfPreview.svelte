@@ -494,6 +494,8 @@
       await doc.destroy();
     } catch {
       // Ignore cleanup errors on already destroyed PDF proxies
+    } finally {
+      textExtractor.releaseDestroyedDocument(doc);
     }
   }
 

@@ -7486,3 +7486,292 @@ test('synctex-text + pdf-text: Round-5 review fixes (#1, #2, #3, #4)', async () 
   const multiLine65Filtered = filterDecorativePdfSpans(multiLine65PtSpans);
   assert.ok(!multiLine65Filtered.some((s) => s.fontName === 'g_d0_f7'));
 });
+
+test('synctex-text + pdf-text: Round-6 review fixes (#1, #2, #3)', async () => {
+  // #1a: Retiring/destroying a real PDF.js document during getOperatorList() unblocks all queued slots immediately
+  const buildTwoPageFontPdf = (baseFont, t1, t2) => {
+    const s1 = `BT /F1 12 Tf 50 100 Td (${t1}) Tj ET`;
+    const s2 = `BT /F1 12 Tf 50 100 Td (${t2}) Tj ET`;
+    const objs = [
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj',
+      `4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /${baseFont} >> endobj`,
+      `5 0 obj << /Length ${s1.length} >> stream\n${s1}\nendstream endobj`,
+      '6 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >> endobj',
+      `7 0 obj << /Length ${s2.length} >> stream\n${s2}\nendstream endobj`,
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offs = [0];
+    for (const o of objs) {
+      offs.push(pdf.length);
+      pdf += `${o}\n`;
+    }
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i++) {
+      pdf += `${String(offs[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    pdf += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    return encoder.encode(pdf);
+  };
+
+  const docOld = await getDocument({
+    data: buildTwoPageFontPdf('ABCDEF+CMEX10', 'OldPageOne', 'OldPageTwo'),
+    useWorkerFetch: false,
+    isEvalSupported: false,
+    verbosity: 0,
+  }).promise;
+  const docNext = await getDocument({
+    data: buildTwoPageFontPdf('Helvetica', 'NextPageOne', 'NextPageTwo'),
+    useWorkerFetch: false,
+    isEvalSupported: false,
+    verbosity: 0,
+  }).promise;
+
+  let opListsEntered = 0;
+  let resolveBothOpLists;
+  const bothEnteredPromise = new Promise((r) => {
+    resolveBothOpLists = r;
+  });
+  const origOldGetPage = docOld.getPage.bind(docOld);
+  const oldDocProxy = {
+    getPage: async (pageNum) => {
+      const realPage = await origOldGetPage(pageNum);
+      const origOpList = realPage.getOperatorList.bind(realPage);
+      return {
+        commonObjs: realPage.commonObjs,
+        getViewport: realPage.getViewport.bind(realPage),
+        getTextContent: realPage.getTextContent.bind(realPage),
+        streamTextContent: realPage.streamTextContent.bind(realPage),
+        cleanup: realPage.cleanup.bind(realPage),
+        getOperatorList: () => {
+          const p = origOpList();
+          opListsEntered += 1;
+          if (opListsEntered === 2) {
+            resolveBothOpLists();
+          }
+          // Keep unresolved on oldDocProxy to simulate an orphaned PDF.js opList on doc.destroy()
+          return new Promise(() => {
+            void p.catch(() => {});
+          });
+        },
+      };
+    },
+  };
+
+  const r6Extractor = createPageTextExtractor({ maxConcurrent: 2 });
+  try {
+    const oldLease1 = r6Extractor.acquire(oldDocProxy, 1, { priority: 'normal' });
+    const oldLease2 = r6Extractor.acquire(oldDocProxy, 2, { priority: 'normal' });
+    await bothEnteredPromise;
+
+    r6Extractor.disposeDocument(oldDocProxy);
+    await docOld.destroy();
+
+    const [rOld1, rOld2] = await Promise.all([oldLease1.promise, oldLease2.promise]);
+    assert.equal(rOld1, null);
+    assert.equal(rOld2, null);
+
+    const nextLease = r6Extractor.acquire(docNext, 1, { priority: 'high' });
+    const nextRes = await Promise.race([
+      nextLease.promise,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('replacement doc extraction stalled')), 1500),
+      ),
+    ]);
+    assert.ok(nextRes && nextRes.textData.spans.some((s) => s.str === 'NextPageOne'));
+    assert.equal(r6Extractor.getOccupiedSlots(), 0);
+  } finally {
+    await docOld.destroy().catch(() => {});
+    await docNext.destroy().catch(() => {});
+    r6Extractor.disposeAll();
+  }
+
+  // #1b: releaseDestroyedDocument unblocks a settling streamTextContent cancel immediately when worker dies
+  const r6DestroyExtractor = createPageTextExtractor({ maxConcurrent: 1 });
+  const neverAckDoc = {
+    getPage: async () => ({
+      getViewport: ({ scale }) => ({
+        width: 600 * scale,
+        height: 800 * scale,
+        scale,
+        rotation: 0,
+        viewBox: [0, 0, 600, 800],
+        transform: [scale, 0, 0, -scale, 0, 800 * scale],
+        userUnit: 1,
+      }),
+      getTextContent: async () => ({ items: [], styles: {}, lang: null }),
+      streamTextContent: () => ({
+        getReader: () => {
+          let readResolve = null;
+          return {
+            read: () =>
+              new Promise((r) => {
+                readResolve = r;
+              }),
+            cancel: () => {
+              if (readResolve) readResolve({ done: true, value: undefined });
+              return new Promise(() => {}); // Never settles if worker was terminated
+            },
+            releaseLock: () => {},
+          };
+        },
+      }),
+      cleanup: () => {},
+    }),
+  };
+  const liveFollowupDoc = {
+    getPage: async () => ({
+      getViewport: ({ scale }) => ({
+        width: 600 * scale,
+        height: 800 * scale,
+        scale,
+        rotation: 0,
+        viewBox: [0, 0, 600, 800],
+        transform: [scale, 0, 0, -scale, 0, 800 * scale],
+        userUnit: 1,
+      }),
+      getTextContent: async () => ({
+        items: [{ str: 'FreshDoc', dir: 'ltr', width: 40, height: 10, transform: [10, 0, 0, 10, 50, 700], fontName: 'g_d0_f1', hasEOL: true }],
+        styles: {},
+        lang: null,
+      }),
+      cleanup: () => {},
+    }),
+  };
+  const stuckLease = r6DestroyExtractor.acquire(neverAckDoc, 1, { priority: 'normal' });
+  await new Promise((r) => setTimeout(r, 15));
+  r6DestroyExtractor.disposeDocument(neverAckDoc);
+  r6DestroyExtractor.releaseDestroyedDocument(neverAckDoc);
+  assert.equal(await stuckLease.promise, null);
+  const fastFollowup = await Promise.race([
+    r6DestroyExtractor.acquire(liveFollowupDoc, 1, { priority: 'high' }).promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('destroyed worker slot not freed rapidly')), 300),
+    ),
+  ]);
+  assert.equal(fastFollowup?.textData.spans[0].str, 'FreshDoc');
+  r6DestroyExtractor.disposeAll();
+
+  // #2: Weak page hint retains page membership for exact hinted-page matches and marks off-page fallback as 'context'
+  const macroDisplaySrc = [
+    '\\begin{align}',
+    '  x &= a+b+c+d+e+f+g \\\\',
+    '  x &= \\longexpr',
+    '\\end{align}',
+  ].join('\n');
+  const macroDisplayPage2 = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = a + b + c + d + e + f + g', left: 100, top: 100, width: 155, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invMacroX = refineInverseSyncTarget(macroDisplayPage2, 102, 105, macroDisplaySrc, 2, {
+    pageDisplayLines: [3],
+  });
+  assert.equal(invMacroX.line, 3);
+  assert.equal(invMacroX.matchQuality, 'exact');
+  assert.equal(macroDisplaySrc.split('\n')[2].slice(invMacroX.fromCol, invMacroX.toCol), 'x');
+
+  const invMacroEq = refineInverseSyncTarget(macroDisplayPage2, 114, 105, macroDisplaySrc, 2, {
+    pageDisplayLines: [3],
+  });
+  assert.equal(invMacroEq.line, 3);
+  assert.equal(invMacroEq.matchQuality, 'exact');
+  assert.equal(macroDisplaySrc.split('\n')[2].slice(invMacroEq.fromCol, invMacroEq.toCol), '=');
+
+  const invMacroA = refineInverseSyncTarget(macroDisplayPage2, 122, 105, macroDisplaySrc, 2, {
+    pageDisplayLines: [3],
+  });
+  assert.equal(invMacroA.line, 2);
+  assert.equal(invMacroA.matchQuality, 'context');
+
+  const invMacroD = refineInverseSyncTarget(macroDisplayPage2, 174, 105, macroDisplaySrc, 2, {
+    pageDisplayLines: [3],
+  });
+  assert.equal(invMacroD.line, 2);
+  assert.equal(invMacroD.matchQuality, 'context');
+
+  const macroAmbigSrc = [
+    '\\begin{align}',
+    '  x &= a+b+c+d+e+f+g \\\\',
+    '  x &= \\longexpr \\\\',
+    '  x &= \\otherexpr',
+    '\\end{align}',
+  ].join('\n');
+  const invMacroAmbigX = refineInverseSyncTarget(macroDisplayPage2, 102, 105, macroAmbigSrc, 2, {
+    pageDisplayLines: [3, 4],
+  });
+  assert.ok(invMacroAmbigX.line === 3 || invMacroAmbigX.line === 4);
+  assert.equal(invMacroAmbigX.matchQuality, 'context');
+
+  // #3: Cancelling high-priority SyncTeX lease reverts queued render job back to normal priority
+  const prioStartOrder = [];
+  const prioFinishMap = new Map();
+  const prioDoc = {
+    getPage: async (pageNum) => {
+      prioStartOrder.push(pageNum);
+      return {
+        getViewport: ({ scale }) => ({
+          width: 600 * scale,
+          height: 800 * scale,
+          scale,
+          rotation: 0,
+          viewBox: [0, 0, 600, 800],
+          transform: [scale, 0, 0, -scale, 0, 800 * scale],
+          userUnit: 1,
+        }),
+        getTextContent: () =>
+          new Promise((resolve) => {
+            prioFinishMap.set(pageNum, () =>
+              resolve({
+                items: [
+                  {
+                    str: `p${pageNum}`,
+                    dir: 'ltr',
+                    width: 20,
+                    height: 10,
+                    transform: [10, 0, 0, 10, 50, 700],
+                    fontName: 'g_d0_f1',
+                    hasEOL: true,
+                  },
+                ],
+                styles: {},
+                lang: null,
+              }),
+            );
+          }),
+        cleanup: () => {},
+      };
+    },
+  };
+  const prioExtractor = createPageTextExtractor({ maxConcurrent: 2 });
+  const pLease1 = prioExtractor.acquire(prioDoc, 1, { priority: 'normal' });
+  const pLease9 = prioExtractor.acquire(prioDoc, 9, { priority: 'normal' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(prioStartOrder, [1, 9]);
+
+  const pLease2Render = prioExtractor.acquire(prioDoc, 2, { priority: 'normal' });
+  const pLease2Sync = prioExtractor.acquire(prioDoc, 2, { priority: 'high' });
+  pLease2Sync.cancel();
+  assert.equal(await pLease2Sync.promise, null);
+
+  const pLease3Sync = prioExtractor.acquire(prioDoc, 3, { priority: 'high' });
+  prioFinishMap.get(1)();
+  await pLease1.promise;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(prioStartOrder, [1, 9, 3], 'cancelled SyncTeX promotion must not beat newer page-3 SyncTeX');
+
+  prioFinishMap.get(9)();
+  await pLease9.promise;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(prioStartOrder, [1, 9, 3, 2]);
+  prioFinishMap.get(3)();
+  prioFinishMap.get(2)();
+  assert.equal((await pLease3Sync.promise)?.textData.spans[0].str, 'p3');
+  assert.equal((await pLease2Render.promise)?.textData.spans[0].str, 'p2');
+  prioExtractor.disposeAll();
+});

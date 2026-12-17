@@ -4845,10 +4845,15 @@ function computeDisplayBandOrdinalMap(
   ordinalMap: Map<number, number> | null;
   ambiguousRow: boolean;
   constrainedLines: ReadonlySet<number> | null;
+  pageLines: ReadonlySet<number> | null;
 } {
   const pageLineSet =
     pageDisplayLines && pageDisplayLines.length > 0 ? new Set(pageDisplayLines) : null;
   const pageFiltered = pageLineSet ? bodyLines.filter((ln) => pageLineSet.has(ln)) : [];
+  const pageLines =
+    pageFiltered.length > 0 && pageFiltered.length < bodyLines.length
+      ? new Set(pageFiltered)
+      : null;
   const maxAllScore = Math.max(
     ...bodyLines.map((ln) => scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? [])),
     0,
@@ -4871,11 +4876,11 @@ function computeDisplayBandOrdinalMap(
       : null;
 
   if (bodyLines.length < 2) {
-    return { ordinalMap: null, ambiguousRow: false, constrainedLines };
+    return { ordinalMap: null, ambiguousRow: false, constrainedLines, pageLines };
   }
   const targetIdx = bands.indexOf(targetBand);
   if (targetIdx === -1) {
-    return { ordinalMap: null, ambiguousRow: false, constrainedLines };
+    return { ordinalMap: null, ambiguousRow: false, constrainedLines, pageLines };
   }
 
   const bandScore = (b: MathRowBand): number => {
@@ -4919,7 +4924,7 @@ function computeDisplayBandOrdinalMap(
         out.set(candidateBodyLines[i], Math.max(0, 1 - Math.abs(bandFrac - lineFrac)));
       }
     }
-    return { ordinalMap: out, ambiguousRow: false, constrainedLines };
+    return { ordinalMap: out, ambiguousRow: false, constrainedLines, pageLines };
   }
 
   const lineScores = candidateBodyLines.map((ln) =>
@@ -4930,7 +4935,7 @@ function computeDisplayBandOrdinalMap(
     maxScore > 0
       ? lineScores.filter((s) => Math.abs(s - maxScore) <= 1e-6).length
       : lineScores.length;
-  return { ordinalMap: null, ambiguousRow: tiedCount >= 2, constrainedLines };
+  return { ordinalMap: null, ambiguousRow: tiedCount >= 2, constrainedLines, pageLines };
 }
 
 /**
@@ -5227,11 +5232,12 @@ export function refineInverseSyncTarget(
       return picked;
     };
 
-    let bestLn = constrainedLines && constrainedLines.size > 0 ? scanTagRange(constrainedLines) : -1;
+    const effectiveTagLines = constrainedLines ?? ordinalResult?.pageLines ?? null;
+    let bestLn = effectiveTagLines && effectiveTagLines.size > 0 ? scanTagRange(effectiveTagLines) : -1;
     let usedOutsideConstraint = false;
     if (bestLn === -1) {
       bestLn = scanTagRange(null);
-      if (bestLn !== -1 && constrainedLines && constrainedLines.size > 0 && !constrainedLines.has(bestLn)) {
+      if (bestLn !== -1 && effectiveTagLines && effectiveTagLines.size > 0 && !effectiveTagLines.has(bestLn)) {
         usedOutsideConstraint = true;
       }
     }
@@ -5254,7 +5260,7 @@ export function refineInverseSyncTarget(
     }
 
     return collapsedFallbackFor(
-      baseIsPureDelimiter ? pickBestBodyLine(undefined, constrainedLines) : baseLine,
+      baseIsPureDelimiter ? pickBestBodyLine(undefined, effectiveTagLines) : baseLine,
       baseGeom,
     );
   }
@@ -5281,6 +5287,7 @@ export function refineInverseSyncTarget(
     charIdx: number;
     rowScoreByLine: Map<number, number>;
     constrainedLines: ReadonlySet<number> | null;
+    pageLines: ReadonlySet<number> | null;
     ambiguousDisplayRow: boolean;
     matchedOutsideConstraint: boolean;
     bestTok: SourceToken | null;
@@ -5318,6 +5325,8 @@ export function refineInverseSyncTarget(
 
     const rowScoreByLine = new Map<number, number>();
     let constrainedLines: ReadonlySet<number> | null = null;
+    let pageLines: ReadonlySet<number> | null = null;
+    let ordinalMap: Map<number, number> | null = null;
     let ambiguousDisplayRow = false;
     if (displayBlock && clickedBand) {
       const ordinalResult = candRowBands
@@ -5329,8 +5338,9 @@ export function refineInverseSyncTarget(
             opts?.pageDisplayLines,
           )
         : null;
-      const ordinalMap = ordinalResult?.ordinalMap ?? null;
+      ordinalMap = ordinalResult?.ordinalMap ?? null;
       constrainedLines = ordinalResult?.constrainedLines ?? null;
+      pageLines = ordinalResult?.pageLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
         if (isPureMathDelimiterLine(lines[ln - 1] ?? '')) continue;
@@ -5343,17 +5353,24 @@ export function refineInverseSyncTarget(
       }
     }
 
-    let allowedCandidateLines: Set<number> | null = null;
-    if (constrainedLines && constrainedLines.size > 0) {
-      allowedCandidateLines = new Set(constrainedLines);
+    const expandDisplayHintLines = (lineSet: ReadonlySet<number> | null): Set<number> | null => {
+      if (!lineSet || lineSet.size === 0) return null;
+      const expanded = new Set(lineSet);
       if (pageLineSet && displayBlock) {
         for (const ln of pageLineSet) {
           if (ln < displayBlock.startLine || ln > displayBlock.endLine) {
-            allowedCandidateLines.add(ln);
+            expanded.add(ln);
           }
         }
       }
-    }
+      return expanded;
+    };
+
+    const allowedCandidateLines = expandDisplayHintLines(constrainedLines);
+    const hintedCandidateLines = expandDisplayHintLines(pageLines);
+    const activePageLines = constrainedLines ?? pageLines;
+    const disableLineProximityBonus =
+      baseIsPureDelimiter || Boolean(activePageLines && !activePageLines.has(baseLine));
 
     const looksShortOrNumeric =
       /^\d+$/.test(candWord.text) || candWord.text.length <= 4;
@@ -5364,13 +5381,41 @@ export function refineInverseSyncTarget(
       let bestBaseScore = 0;
       let bestContextScore = 0;
       let bestTokLine = baseLine;
+      const bestLineTieSet = new Set<number>();
+
+      const recordScore = (
+        score: number,
+        base: number,
+        tok: SourceToken,
+        contextScore: number,
+        tokLine: number,
+      ): void => {
+        if (score > bestScore + 1e-6) {
+          bestScore = score;
+          bestBaseScore = base;
+          bestTok = tok;
+          bestContextScore = contextScore;
+          bestTokLine = tokLine;
+          bestLineTieSet.clear();
+          bestLineTieSet.add(tokLine);
+        } else if (score > bestScore) {
+          bestScore = score;
+          bestBaseScore = base;
+          bestTok = tok;
+          bestContextScore = contextScore;
+          bestTokLine = tokLine;
+          bestLineTieSet.add(tokLine);
+        } else if (bestTok !== null && Math.abs(score - bestScore) <= 1e-6) {
+          bestLineTieSet.add(tokLine);
+        }
+      };
 
       for (let idx = 0; idx < windowTokens.length; idx++) {
         const tok = windowTokens[idx];
         const tokLine = tok.line ?? baseLine;
         if (allowedLines && !allowedLines.has(tokLine)) continue;
         const delta = Math.abs(tokLine - baseLine);
-        const lineBonus = baseIsPureDelimiter ? 0 : delta === 0 ? 25 : delta === 1 ? 10 : 0;
+        const lineBonus = disableLineProximityBonus ? 0 : delta === 0 ? 25 : delta === 1 ? 10 : 0;
         const rowScore = rowScoreByLine.get(tokLine) ?? 0;
 
         if (tok.kind === 'macro') {
@@ -5405,13 +5450,7 @@ export function refineInverseSyncTarget(
           if (!leftMatch && !rightMatch) continue;
           const contextScore = leftMatch && rightMatch ? 110 : 70;
           const score = contextScore + lineBonus + rowScore;
-          if (score > bestScore) {
-            bestScore = score;
-            bestBaseScore = 0;
-            bestTok = tok;
-            bestContextScore = contextScore;
-            bestTokLine = tokLine;
-          }
+          recordScore(score, 0, tok, contextScore, tokLine);
           continue;
         }
 
@@ -5450,13 +5489,7 @@ export function refineInverseSyncTarget(
           scoreContextAlignment(rightPdfNorms, srcRight, [35, 20, 10], hasMathInWindow);
 
         const score = base + contextScore + lineBonus + rowScore;
-        if (score > bestScore) {
-          bestScore = score;
-          bestBaseScore = base;
-          bestTok = tok;
-          bestContextScore = contextScore;
-          bestTokLine = tokLine;
-        }
+        recordScore(score, base, tok, contextScore, tokLine);
       }
 
       let bestPair: InverseCandidateEval['bestPair'] = null;
@@ -5480,7 +5513,7 @@ export function refineInverseSyncTarget(
 
             const gap = iR - iL;
             const lineDist = Math.abs(tokLLine - baseLine);
-            const linePenalty = baseIsPureDelimiter ? 0 : lineDist * 5;
+            const linePenalty = disableLineProximityBonus ? 0 : lineDist * 5;
             const rowScore = rowScoreByLine.get(tokLLine) ?? 0;
             const pairScore =
               100 - leftIdx * 20 - rightIdx * 20 - gap * 4 - linePenalty + rowScore;
@@ -5491,20 +5524,56 @@ export function refineInverseSyncTarget(
         }
       }
 
-      return { bestTok, bestScore, bestBaseScore, bestContextScore, bestTokLine, bestPair };
+      return {
+        bestTok,
+        bestScore,
+        bestBaseScore,
+        bestContextScore,
+        bestTokLine,
+        bestPair,
+        tiedBestLineCount: bestLineTieSet.size,
+      };
     };
 
-    let searchRes = runCandidateSearch(allowedCandidateLines);
+    let searchRes: ReturnType<typeof runCandidateSearch>;
     let matchedOutsideConstraint = false;
-    if (
-      allowedCandidateLines &&
-      !(searchRes.bestTok !== null && searchRes.bestScore >= 65) &&
-      searchRes.bestPair === null
-    ) {
-      searchRes = runCandidateSearch(null);
-      if (searchRes.bestTok !== null && !allowedCandidateLines.has(searchRes.bestTokLine)) {
-        matchedOutsideConstraint = true;
+    if (allowedCandidateLines) {
+      searchRes = runCandidateSearch(allowedCandidateLines);
+      if (
+        !(searchRes.bestTok !== null && searchRes.bestScore >= 65) &&
+        searchRes.bestPair === null
+      ) {
+        searchRes = runCandidateSearch(null);
+        if (searchRes.bestTok !== null && !allowedCandidateLines.has(searchRes.bestTokLine)) {
+          matchedOutsideConstraint = true;
+        }
       }
+    } else if (hintedCandidateLines) {
+      const hintedRes = runCandidateSearch(hintedCandidateLines);
+      if (hintedRes.bestTok !== null && hintedRes.bestScore >= 65) {
+        searchRes = hintedRes;
+        if (!ordinalMap && hintedRes.tiedBestLineCount >= 2) {
+          ambiguousDisplayRow = true;
+        }
+      } else {
+        const fallbackRes = runCandidateSearch(null);
+        if (
+          hintedRes.bestPair &&
+          !(fallbackRes.bestTok !== null && fallbackRes.bestScore >= 65)
+        ) {
+          searchRes = hintedRes;
+        } else {
+          searchRes = fallbackRes;
+          if (
+            fallbackRes.bestTok !== null &&
+            !hintedCandidateLines.has(fallbackRes.bestTokLine)
+          ) {
+            matchedOutsideConstraint = true;
+          }
+        }
+      }
+    } else {
+      searchRes = runCandidateSearch(null);
     }
 
     return {
@@ -5512,9 +5581,15 @@ export function refineInverseSyncTarget(
       charIdx: closestCharIdxFor(candWord),
       rowScoreByLine,
       constrainedLines,
+      pageLines,
       ambiguousDisplayRow,
       matchedOutsideConstraint,
-      ...searchRes,
+      bestTok: searchRes.bestTok,
+      bestScore: searchRes.bestScore,
+      bestBaseScore: searchRes.bestBaseScore,
+      bestContextScore: searchRes.bestContextScore,
+      bestTokLine: searchRes.bestTokLine,
+      bestPair: searchRes.bestPair,
     };
   };
 
@@ -5615,7 +5690,10 @@ export function refineInverseSyncTarget(
   if (windowTokens.length === 0) {
     return collapsedFallbackFor(
       baseIsPureDelimiter
-        ? pickBestBodyLine(chosenEval.rowScoreByLine, chosenEval.constrainedLines)
+        ? pickBestBodyLine(
+            chosenEval.rowScoreByLine,
+            chosenEval.constrainedLines ?? chosenEval.pageLines,
+          )
         : baseLine,
       chosenGeom,
     );
@@ -5743,7 +5821,10 @@ export function refineInverseSyncTarget(
 
   return collapsedFallbackFor(
     baseIsPureDelimiter
-      ? pickBestBodyLine(chosenEval.rowScoreByLine, chosenEval.constrainedLines)
+      ? pickBestBodyLine(
+          chosenEval.rowScoreByLine,
+          chosenEval.constrainedLines ?? chosenEval.pageLines,
+        )
       : baseLine,
     chosenGeom,
   );
