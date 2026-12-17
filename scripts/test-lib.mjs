@@ -3720,7 +3720,7 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     false,
   );
 
-  // 2. hasUnsafePreambleConstruct: allows standard, difftexr graphics, and @ catcodes; blocks unsafe constructs
+  // 2. hasUnsafePreambleConstruct: allows standard, difftexr graphics/linkcolor, and @ catcodes; blocks unsafe constructs
   const safeDifftexrPreamble = [
     '\\documentclass[11pt]{article}',
     '\\makeatletter\\catcode`\\@=11\\makeatother',
@@ -3729,6 +3729,10 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\DeclareRobustCommand\\DIFgraphicsold[2][]{%',
     '  \\includegraphics[#1,totalheight=\\DIF@oldheight,keepaspectratio]{#2}}',
     '\\DeclareRobustCommand\\DIFgraphicspair[2]{\\begingroup\\sbox\\DIF@graphicsbox{#2}\\endgroup}',
+    "\\def\\DIF@linkcolor@set#1{\\hypersetup{allcolors=#1}\\ifcsname color_if_exist:nT\\endcsname",
+    "  \\csname color_if_exist:nT\\endcsname{hyp/color/cite}{\\hypersetup{citecolor=#1}}\\fi}",
+    "\\def\\DIF@linkcolor@flag#1{\\@ifundefined{#1}{}{\\csname #1\\endcsname\\@tempswatrue\\fi}}",
+    "\\def\\DIF@linkcolor@bool#1{\\@ifundefined{#1}{}{\\ifnum\\csname #1\\endcsname=1 \\@tempswatrue\\fi}}",
     '\\AtBeginDocument{\\hypersetup{allcolors=blue}}',
     '\\ExplSyntaxOn\\ExplSyntaxOff',
   ].join('\n');
@@ -3741,6 +3745,11 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\closeout\\myout',
     '\\documentclass{article}\n\\write18{echo hi}',
     '\\documentclass{article}\n\\immediate\\write\\myout{hi}',
+    '\\documentclass{article}\n\\IfFileExists{\\jobname.aux}{A}{B}',
+    '\\documentclass{article}\n\\InputIfFileExists{\\jobname.aux}{}{}',
+    '\\documentclass{article}\n\\newread\\r\\openin\\r=state.aux\\ifeof\\r\\fi\\closein\\r',
+    '\\documentclass{article}\n\\csname pdfinfo\\endcsname{/Subject (S)}',
+    '\\documentclass{article}\n\\UseName{pdfinfo}{/Subject (S)}',
     '\\documentclass{article}\n\\dump',
     '\\documentclass{article}\n\\endinput',
     '\\DocumentMetadata{}\n\\documentclass{article}',
@@ -3765,7 +3774,7 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     assert.equal(hasUnsafePreambleConstruct(unsafe), true, `Expected unsafe preamble to be rejected: ${unsafe.slice(0, 80)}`);
   }
 
-  // Loaded dependency checks allow normal .sty \endinput and braced \sbox, but reject \pdfinfo / \makeindex / depth-0 \special
+  // Loaded dependency checks allow normal .sty \endinput and braced \sbox, but reject \pdfinfo / \makeindex / \csname / \IfFileExists / depth-0 \special
   assert.equal(
     isUnsafeLoadedDependencyContent('\\ProvidesPackage{ok}\n\\DeclareRobustCommand\\foo[1]{\\sbox0{#1}}\n\\endinput\n'),
     false,
@@ -3773,6 +3782,8 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
   assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad}\n\\pdfinfo{/Title (X)}\n\\endinput\n'), true);
   assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad2}\n\\makeindex\n'), true);
   assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad3}\n\\special{x}\n'), true);
+  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad4}\n\\csname pdfinfo\\endcsname{/T (1)}\n'), true);
+  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad5}\n\\IfFileExists{state.aux}{}{}\n'), true);
 
   // Escaped % comment containing \dump is ignored
   assert.equal(
@@ -3839,13 +3850,16 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     'diff',
   );
   assert.equal(parsedIdxOut.ok, false);
+  assert.deepEqual(Array.from(parsedIdxOut.projectInputs), ['paper/defs.tex', 'shared/macros.sty']);
 
-  // 5. extractPreambleWarningLog keeps file attribution & balanced parentheses
+  // 5. extractPreambleWarningLog keeps LaTeX, Font, Package, and Class warnings with file attribution
   const warnLog = [
     '(/tmp/difftexr_fmt_build/b_1/pre.tex',
     'LaTeX2e <2025-11-01>',
     'LaTeX Warning: Unused global option(s):',
     '    [bogusopt].',
+    'LaTeX Font Warning: Font shape `OT1/nosuchfont/m/n\' undefined',
+    '(Font)              using `OT1/cmr/m/n\' instead on input line 2.',
     '(./localwarn.sty',
     'Package localwarn Warning: Careful on input line 3.',
     ')',
@@ -3859,8 +3873,25 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
   );
   assert.equal(extractedWarn.includes('./diff.tex'), true);
   assert.equal(extractedWarn.includes('Unused global option(s)'), true);
+  assert.equal(extractedWarn.includes('LaTeX Font Warning:'), true);
+  assert.equal(extractedWarn.includes('on input line 2.'), true);
   assert.equal(extractedWarn.includes('./localwarn.sty'), true);
   assert.equal(extractedWarn.includes('Package localwarn Warning: Careful on input line 3.'), true);
+
+  const fontDiags = parseTeXDiagnostics(extractedWarn, {
+    mainDir: '',
+    knownFiles: new Set(['diff.tex', 'localwarn.sty']),
+  });
+  assert.equal(
+    fontDiags.some(
+      (d) =>
+        d.severity === 'warning' &&
+        d.file === 'diff.tex' &&
+        d.line === 2 &&
+        d.message.includes('LaTeX Font Warning:'),
+    ),
+    true,
+  );
 });
 
 test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async () => {
@@ -4232,6 +4263,7 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
   let iniExtraOutputs = [];
   let iniWarningLog = '';
   let iniIncompleteCond = false;
+  let iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:||0|0|0|';
   let loadedDepsSeen = [];
   let bodyErrorAlsoFailsOrig = true;
 
@@ -4281,6 +4313,7 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
       const logContent = [
         `(${preFile}`,
         iniWarningLog,
+        iniPdfStateLine,
         iniIncompleteCond ? '(\\end occurred when \\iftrue on line 2 was incomplete)' : '',
         ')',
         `Beginning to dump on file ${outDir}/${job}.fmt`,
@@ -4313,6 +4346,9 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
         return { exit_code: 1, stdout: '! Extra \\fi.', stderr: '' };
       }
       return { exit_code: 1, stdout: "Fatal format file error; I'm stymied", stderr: '' };
+    }
+    if (usingCustomFmt && docBehavior === 'fmt-use-trap') {
+      throw new WebAssembly.RuntimeError('Aborted(fmt trap)');
     }
     if (docBehavior === 'body-error' && (bodyErrorAlsoFailsOrig || usingCustomFmt)) {
       FS.writeFile(`${cwd}/${stem}.log`, `(./${texFile}\n! Undefined control sequence.\nl.4 \\badcmd\n`);
@@ -4653,6 +4689,99 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
   assert.equal(observedCmds[1].includes('/texlive/pdflatex.fmt'), true);
   iniIncompleteCond = false;
 
+  // Non-clean engine PDF state marker at -ini dump rejects caching!
+  iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:/Rotate 90||0|0|0|';
+  await postPlan('diff.tex', 'pdftex_bibtex8');
+  observedCmds = [];
+  await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: '\\documentclass{article}\n\\newcommand{\\pdfst}{1}\n\\begin{document}\nState\n\\end{document}\n' }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds[1].includes('/texlive/pdflatex.fmt'), true);
+  iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:||0|0|0|';
+
+  // Adding a generated aux file (state.aux) between compiles changes projectPathSetHash -> rebuilds instead of stale hit!
+  observedFlsDefs = './defs.tex';
+  const auxStateDoc = '\\documentclass{article}\n\\def\\dep{defs.tex}\\input{\\dep}\n\\begin{document}\nAux\n\\end{document}\n';
+  await postPlan('diff.tex', 'pdftex_bibtex8');
+  observedCmds = [];
+  await env.pipeline.compile(
+    [
+      { path: 'diff.tex', contents: auxStateDoc },
+      { path: 'defs.tex', contents: '\\newcommand{\\foo}{A}\n' },
+    ],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds[0].includes('-ini'), true);
+  await postPlan('diff.tex', 'pdftex_bibtex8');
+  observedCmds = [];
+  await env.pipeline.compile(
+    [
+      { path: 'diff.tex', contents: auxStateDoc },
+      { path: 'defs.tex', contents: '\\newcommand{\\foo}{A}\n' },
+      { path: 'state.aux', contents: '\\relax\n' },
+    ],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds[0].includes('-ini'), true);
+
+  // Content-scoped blacklist: unsafe dependency blocks caching, then fixing that dependency re-enables caching!
+  const fixDepDoc = '\\documentclass{article}\n\\input{fixable.tex}\n\\begin{document}\nFixDep\n\\end{document}\n';
+  observedFlsDefs = './fixable.tex';
+  await postPlan('diff.tex', 'pdftex_bibtex8');
+  observedCmds = [];
+  await env.pipeline.compile(
+    [
+      { path: 'diff.tex', contents: fixDepDoc },
+      { path: 'fixable.tex', contents: '\\pdfinfo{/Subject (Bad)}\n' },
+    ],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds[1].includes('/texlive/pdflatex.fmt'), true);
+
+  await postPlan('diff.tex', 'pdftex_bibtex8');
+  observedCmds = [];
+  await env.pipeline.compile(
+    [
+      { path: 'diff.tex', contents: fixDepDoc },
+      { path: 'fixable.tex', contents: '\\newcommand{\\fixedok}{YES}\n' },
+    ],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(observedCmds[0].includes('-ini'), true);
+  assert.equal(observedCmds[1].includes(`--fmt ${PRECOMPILED_FMT_DIR}/`), true);
+  observedFlsDefs = null;
+
   // 5. Fallback-on-failure: when .fmt fails on a body error like Extra \fi that original compiles cleanly,
   //    retry from original source, succeed, and blacklist that fmt!
   docBehavior = 'open-if-orig-ok';
@@ -4766,6 +4895,25 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
   assert.notEqual(env.mod, modBeforeTrap);
   assert.equal(env.mod.HEAPU8[0], 3);
   assert.equal(env.mod.HEAPU8[64], 0);
+
+  // WebAssembly.RuntimeError trap during format-backed TeX pass -> reloads fresh Module, retries base fmt, and succeeds!
+  docBehavior = 'fmt-use-trap';
+  await postPlan('diff.tex', 'pdftex_bibtex8');
+  const modBeforeFmtUseTrap = env.mod;
+  const resFmtUseTrap = await env.pipeline.compile(
+    [{ path: 'diff.tex', contents: '\\documentclass{article}\n\\newcommand{\\fmtusetrap}{1}\n\\begin{document}\nHi\n\\end{document}\n' }],
+    'diff.tex',
+    false,
+    false,
+    false,
+    false,
+    'silent',
+    'pdftex_bibtex8',
+  );
+  assert.equal(resFmtUseTrap.exit_code, 0);
+  assert.equal(env.reloadForcedCount, 2);
+  assert.notEqual(env.mod, modBeforeFmtUseTrap);
+  assert.equal(observedCmds.at(-1).includes('/texlive/pdflatex.fmt'), true);
 
   // Test Part B: TexCompiler delivers explicit lightweight control plans (rapid requests & worker restart)
   const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);

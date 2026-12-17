@@ -137,10 +137,10 @@ code:
 - **Live Preview & Compilation Acceleration**: turn on **Live** in the toolbar
   for fast updates as you type. Across both regular builds and Live Preview
   (for `pdflatex` and `xelatex`), the worker reuses its initial WebAssembly
-  memory snapshot instead of copying the heap before every pass, and final
-  builds stop once auxiliary files (`.aux`, `.toc`, `.out`, etc.) stabilize and
-  no rerun warnings remain (running at least two passes when TeX writes `.aux`
-  state). During **Live** edits, when cached auxiliary files (`.aux`, `.bbl`,
+  memory snapshot across compilations instead of copying the heap on every
+  compile, and final builds run another pass whenever auxiliary files
+  (`.aux`, `.toc`, `.out`, etc.) change or rerun warnings remain, stopping once
+  they stabilize. During **Live** edits, when cached auxiliary files (`.aux`, `.bbl`,
   `.toc`) exist for the current project, BusyTeX runs a single fast pass and
   swaps offscreen-rendered canvases without clearing the page. For `pdflatex`,
   the worker also builds a precompiled `.fmt` dump of safe, self-contained

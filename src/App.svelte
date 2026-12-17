@@ -1298,7 +1298,9 @@
             latestPdfBytes !== null,
         );
         if (latestPdfBytes === null) {
+          compileMs = res.compileMs;
           isDraftPdf = false;
+          usedPrecompiledPreamble = false;
         }
         liveErrorLabel = classifyLiveCompileError({
           errorMessage: compileError,
@@ -1310,9 +1312,6 @@
         if (transient) {
           isTransientLiveError = true;
         } else {
-          compileMs = res.compileMs;
-          usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
-          isDraftPdf = false;
           isTransientLiveError = false;
           diagnosticsOpen = true;
         }
@@ -1333,7 +1332,9 @@
           latestPdfBytes !== null,
       );
       if (latestPdfBytes === null) {
+        compileMs = null;
         isDraftPdf = false;
+        usedPrecompiledPreamble = false;
       }
       liveErrorLabel = classifyLiveCompileError({
         errorMessage: compileError,
@@ -1346,9 +1347,6 @@
       if (transient) {
         isTransientLiveError = true;
       } else {
-        compileMs = null;
-        usedPrecompiledPreamble = false;
-        isDraftPdf = false;
         isTransientLiveError = false;
         diagnosticsOpen = true;
       }

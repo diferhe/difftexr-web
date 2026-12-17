@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "check:assets": "node scripts/check-assets.mjs",
     "test": "node --test scripts/test-lib.mjs",
+    "test:parity": "node --test scripts/test-busytex-parity.mjs",
+    "test:all": "node --expose-gc --test scripts/test-lib.mjs scripts/test-busytex-parity.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.node.json --noEmit",
     "build:wasm": "cargo build --manifest-path ../crates/difftexr-wasm/Cargo.toml --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/lib/difftexr-wasm ../crates/difftexr-wasm/target/wasm32-unknown-unknown/release/difftexr_wasm.wasm",
     "download-assets": "texlyre-busytex download-assets ./public/core"

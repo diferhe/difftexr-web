@@ -504,8 +504,10 @@ export function parseTeXDiagnostics(log: string, context?: DiagnosticParseContex
       continue;
     }
 
-    // 3. LaTeX / Package / Class warnings
-    const warnMatch = /^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/.exec(line);
+    // 3. LaTeX / Font / Package / Class warnings
+    const warnMatch = /^(LaTeX(?:\s+Font)?|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/.exec(
+      line,
+    );
     if (warnMatch) {
       const activeFile = currentProjectFile(fileStack);
       let fullText = `${warnMatch[1]} Warning: ${warnMatch[2].trim()}`;

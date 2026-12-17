@@ -95,8 +95,16 @@
     /\\begin\s*\{filecontents\*?\}/,
     /\\(?:openout|closeout|write18|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)\b/,
     /\\immediate\s*\\write\b/,
+    /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|@input|@input@)(?![A-Za-z])/,
+    /\\(?:file_if_exist|ior_open|ior_str_get|ior_get)(?![A-Za-z@:])/,
     /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdfpageattr|pdfpagesattr|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfoutline|pdfthread|pdfmapfile|pdfmapline|pdfcolorstackinit)\b/,
   ];
+  const COMPUTED_CS_RE = /\\(?:csname|UseName|csuse|nameuse|@nameuse)(?![A-Za-z])/;
+  const PDFSTATE_PROBE_CMD =
+    '\\immediate\\write-1{__DIFFTEXR_PDFSTATE__:\\the\\pdfpageattr|\\the\\pdfpagesattr|\\the\\pdflastobj|\\the\\pdflastxform|\\the\\pdflastximage|}';
+  const PDFSTATE_CLEAN_MARKER = '__DIFFTEXR_PDFSTATE__:||0|0|0|';
+  const PDFSTATE_NONZERO_OBJ_RE =
+    /[1-9]\d*\s+(?:indirect objects|PDF objects out of|named destinations out of)/;
   const UNSAFE_PREAMBLE_EXTRA_PATTERNS = [
     /\\endinput\b/,
     /\\end\s*\{document\}/,
@@ -398,6 +406,16 @@
       if (oldest !== undefined) set.delete(oldest);
     }
     set.add(key);
+  }
+
+  function addBoundedMapEntry(map, key, val, maxSize) {
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, val);
   }
 
   function fnv1a64HexBytes(bytes) {
@@ -871,6 +889,22 @@
     return false;
   }
 
+  function stripKnownDifftexrCsnameDefs(cleanText) {
+    return cleanText
+      .replace(
+        /\\def\\DIF@linkcolor@set#1\{\\hypersetup\{allcolors=#1\}\\ifcsname\s+color_if_exist:nT\\endcsname\s*\\csname\s+color_if_exist:nT\\endcsname\{hyp\/color\/cite\}\{\\hypersetup\{citecolor=#1\}\}\\fi\}/g,
+        '',
+      )
+      .replace(
+        /\\def\\DIF@linkcolor@flag#1\{\\@ifundefined\{#1\}\{\}\{\\csname\s+#1\\endcsname\\@tempswatrue\\fi\}\}/g,
+        '',
+      )
+      .replace(
+        /\\def\\DIF@linkcolor@bool#1\{\\@ifundefined\{#1\}\{\}\{\\ifnum\\csname\s+#1\\endcsname=1\s*\\@tempswatrue\\fi\}\}/g,
+        '',
+      );
+  }
+
   function hasUnsafePreambleConstruct(preambleText) {
     if (!preambleText || preambleText.length > MAX_PREAMBLE_BYTES) {
       return true;
@@ -890,6 +924,9 @@
     for (const re of UNSAFE_PREAMBLE_EXTRA_PATTERNS) {
       if (re.test(clean)) return true;
     }
+    if (COMPUTED_CS_RE.test(stripKnownDifftexrCsnameDefs(clean))) {
+      return true;
+    }
     if (hasUnsafeCatcodeMutation(clean)) {
       return true;
     }
@@ -902,6 +939,9 @@
     const clean = stripTexLineComments(text);
     for (const re of UNSAFE_SHARED_PATTERNS) {
       if (re.test(clean)) return true;
+    }
+    if (COMPUTED_CS_RE.test(stripKnownDifftexrCsnameDefs(clean))) {
+      return true;
     }
     if (hasUnsafeCatcodeMutation(clean)) {
       return true;
@@ -995,6 +1035,7 @@
 
     let pwd = normSourceDir;
     let sawPreFile = false;
+    let firstError = null;
     const projectInputs = new Set();
 
     for (const rawLine of flsText.split(/\r\n|\r|\n/)) {
@@ -1010,12 +1051,12 @@
       if (line.startsWith('OUTPUT ')) {
         const abs = resolveAbsPath(pwd, line.slice(7));
         if (!abs || !allowedOutputs.has(abs)) {
-          return {
-            ok: false,
-            reason: 'unexpected_output',
-            path: abs || line.slice(7),
-            projectInputs: [],
-          };
+          if (!firstError) {
+            firstError = {
+              reason: 'unexpected_output',
+              path: abs || line.slice(7),
+            };
+          }
         }
         continue;
       }
@@ -1040,26 +1081,36 @@
           }
           continue;
         }
-        return {
-          ok: false,
-          reason: 'external_input',
-          path: abs,
-          projectInputs: [],
-        };
+        if (!firstError) {
+          firstError = {
+            reason: 'external_input',
+            path: abs,
+          };
+        }
       }
+    }
+
+    const sortedInputs = Array.from(projectInputs).sort();
+    if (firstError) {
+      return {
+        ok: false,
+        reason: firstError.reason,
+        path: firstError.path,
+        projectInputs: sortedInputs,
+      };
     }
 
     if (!sawPreFile) {
       return {
         ok: false,
         reason: 'missing_pre_input',
-        projectInputs: [],
+        projectInputs: sortedInputs,
       };
     }
 
     return {
       ok: true,
-      projectInputs: Array.from(projectInputs).sort(),
+      projectInputs: sortedInputs,
     };
   }
 
@@ -1138,7 +1189,9 @@
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const warnMatch = /^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/.exec(line);
+      const warnMatch = /^(LaTeX(?:\s+Font)?|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/.exec(
+        line,
+      );
       if (warnMatch) {
         const label = currentStackLabel(stack) || `./${texPath}`;
         const warnLines = [line];
@@ -1249,7 +1302,7 @@
       state = {
         cache: new Map(),
         totalBytes: 0,
-        blacklist: new Set(),
+        blacklist: new Map(),
         seen: new Set(),
         buildSeq: 0,
         stats: {
@@ -1334,7 +1387,7 @@
     for (const file of sortedFiles) {
       if (!file || typeof file.path !== 'string' || file.contents == null) continue;
       const norm = normalizeLookupRelPath(file.path);
-      if (!norm || norm === normMainTexPath || CACHEABLE_AUX_RE.test(norm)) continue;
+      if (!norm || norm === normMainTexPath) continue;
       paths.push(norm);
     }
     paths.sort();
@@ -1653,6 +1706,22 @@
     return true;
   }
 
+  function collectBlacklistDepFingerprints(projectInputs, fileMap) {
+    if (!Array.isArray(projectInputs) || projectInputs.length === 0) return null;
+    const deps = [];
+    for (const relPath of projectInputs) {
+      const f = fileMap.get(relPath);
+      if (!f || f.contents == null) continue;
+      const bytes = contentToBytes(f.contents);
+      deps.push({
+        relPath,
+        byteLength: bytes.byteLength,
+        hash: fnv1a64HexBytes(bytes),
+      });
+    }
+    return deps.length > 0 ? deps : null;
+  }
+
   function buildPrecompiledFmt(
     pipeline,
     Module,
@@ -1681,9 +1750,37 @@
     const builtLogPath = `${buildSubDir}/${plan.jobStem}.log`;
     const builtFlsPath = `${buildSubDir}/${plan.jobStem}.fls`;
 
+    let blacklistDepFingerprints = null;
+    const recordBuildFailure = () => {
+      if (!blacklistDepFingerprints && FS.analyzePath(builtFlsPath).exists) {
+        try {
+          const flsText = pipeline.read_all_text(FS, builtFlsPath);
+          const parsed = parseFlsRecorder(
+            flsText,
+            pipeline.project_dir,
+            sourceDir,
+            buildSubDir,
+            preFile,
+            plan.jobStem,
+          );
+          blacklistDepFingerprints = collectBlacklistDepFingerprints(parsed.projectInputs, fileMap);
+        } catch {
+          // Ignore recorder parse failures during build error fallback
+        }
+      }
+      addBoundedMapEntry(
+        fmtState.blacklist,
+        cacheKey,
+        { depFingerprints: blacklistDepFingerprints },
+        MAX_BLACKLISTED_KEYS,
+      );
+      fmtState.stats.buildFailures += 1;
+      return { fmtPath: null, entry: null, modulePoisoned: false };
+    };
+
     try {
       stageProjectFiles(pipeline, FS, PATH, sortedFiles, sourceDir, mainTexPath, null);
-      FS.writeFile(preFile, `${plan.preambleText}\n\\dump\n`);
+      FS.writeFile(preFile, `${plan.preambleText}\n${PDFSTATE_PROBE_CMD}\n\\dump\n`);
 
       const iniCmd = [
         'pdftex',
@@ -1704,15 +1801,11 @@
       const hasIncompleteDump =
         INCOMPLETE_DUMP_RE.test(builtLog) || INCOMPLETE_DUMP_RE.test(builtStdout);
       if (iniRes.exit_code !== 0 || hasIncompleteDump || !FS.analyzePath(builtFmtPath).exists) {
-        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-        fmtState.stats.buildFailures += 1;
-        return { fmtPath: null, entry: null, modulePoisoned: false };
+        return recordBuildFailure();
       }
 
       if (!FS.analyzePath(builtFlsPath).exists) {
-        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-        fmtState.stats.buildFailures += 1;
-        return { fmtPath: null, entry: null, modulePoisoned: false };
+        return recordBuildFailure();
       }
 
       const flsText = pipeline.read_all_text(FS, builtFlsPath);
@@ -1725,29 +1818,29 @@
         plan.jobStem,
       );
       if (!parsedFls.ok) {
-        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-        fmtState.stats.buildFailures += 1;
-        return { fmtPath: null, entry: null, modulePoisoned: false };
+        return recordBuildFailure();
+      }
+
+      blacklistDepFingerprints = collectBlacklistDepFingerprints(parsedFls.projectInputs, fileMap);
+
+      const hasCleanPdfState =
+        builtLog.includes(PDFSTATE_CLEAN_MARKER) && !PDFSTATE_NONZERO_OBJ_RE.test(builtLog);
+      if (!hasCleanPdfState) {
+        return recordBuildFailure();
       }
 
       const recordedInputs = [];
       for (const relPath of parsedFls.projectInputs) {
         if (relPath === plan.normMain) {
-          addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-          fmtState.stats.buildFailures += 1;
-          return { fmtPath: null, entry: null, modulePoisoned: false };
+          return recordBuildFailure();
         }
         const depFile = fileMap.get(relPath);
         if (!depFile || depFile.contents == null) {
-          addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-          fmtState.stats.buildFailures += 1;
-          return { fmtPath: null, entry: null, modulePoisoned: false };
+          return recordBuildFailure();
         }
         const depText = contentToString(depFile.contents);
         if (isUnsafeLoadedDependencyContent(depText)) {
-          addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-          fmtState.stats.buildFailures += 1;
-          return { fmtPath: null, entry: null, modulePoisoned: false };
+          return recordBuildFailure();
         }
         const depBytes = contentToBytes(depFile.contents);
         recordedInputs.push({
@@ -1760,9 +1853,7 @@
       const stat = FS.stat(builtFmtPath);
       const size = stat && typeof stat.size === 'number' ? stat.size : 0;
       if (size <= 0 || size > MAX_CACHED_FMT_TOTAL_BYTES) {
-        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-        fmtState.stats.buildFailures += 1;
-        return { fmtPath: null, entry: null, modulePoisoned: false };
+        return recordBuildFailure();
       }
 
       const existing = fmtState.cache.get(cacheKey);
@@ -1802,14 +1893,40 @@
     } catch (err) {
       const isRecoverable = Boolean(err && typeof err === 'object' && err.name === 'ExitStatus');
       if (isRecoverable) {
-        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
-        fmtState.stats.buildFailures += 1;
-        return { fmtPath: null, entry: null, modulePoisoned: false };
+        return recordBuildFailure();
       }
       return { fmtPath: null, entry: null, modulePoisoned: true, error: err };
     } finally {
       removeRecursive(FS, PATH, buildSubDir);
     }
+  }
+
+  async function reloadFreshModule(pipeline, rec, data_packages_js, remote_endpoint) {
+    pipeline.Module = pipeline.reload_module_if_needed(
+      true,
+      pipeline.env,
+      pipeline.project_dir,
+      data_packages_js,
+    );
+    const nextModule = await pipeline.Module;
+    installMemfsRecorder(nextModule);
+    rec.usedRecorder = Boolean(nextModule && hookedModules.has(nextModule));
+    if (remote_endpoint) {
+      nextModule.ENV.TEXLIVE_REMOTE_ENDPOINT = remote_endpoint;
+    }
+    const nextHeader = getPristineMemHeader(pipeline, nextModule);
+    if (!nextHeader) {
+      return null;
+    }
+    const nextFmtState = getModuleFmtState(nextModule);
+    nextFmtState.stats.headerCaptures += 1;
+    return {
+      Module: nextModule,
+      FS: nextModule.FS,
+      PATH: nextModule.PATH,
+      memHeader: nextHeader,
+      fmtState: nextFmtState,
+    };
   }
 
   async function runAcceleratedCompile(pipeline, rec, args, controlPlan, origCompile) {
@@ -1957,6 +2074,15 @@
         }
       }
 
+      const blEntry = fmtState.blacklist.get(cacheKey);
+      if (
+        blEntry &&
+        blEntry.depFingerprints &&
+        !validateCachedEntryDependencies({ recordedInputs: blEntry.depFingerprints }, fileMap)
+      ) {
+        fmtState.blacklist.delete(cacheKey);
+      }
+
       if (!activeFmtPath && !fmtState.blacklist.has(cacheKey)) {
         fmtState.stats.misses += 1;
         const shouldBuild = Boolean(
@@ -1982,25 +2108,11 @@
             texPath,
           );
           if (buildRes.modulePoisoned) {
-            pipeline.Module = pipeline.reload_module_if_needed(
-              true,
-              pipeline.env,
-              pipeline.project_dir,
-              data_packages_js,
-            );
-            Module = await pipeline.Module;
-            installMemfsRecorder(Module);
-            rec.usedRecorder = Boolean(Module && hookedModules.has(Module));
-            if (remote_endpoint) {
-              Module.ENV.TEXLIVE_REMOTE_ENDPOINT = remote_endpoint;
-            }
-            ({ FS, PATH } = Module);
-            memHeader = getPristineMemHeader(pipeline, Module);
-            if (!memHeader) {
+            const fresh = await reloadFreshModule(pipeline, rec, data_packages_js, remote_endpoint);
+            if (!fresh) {
               return await origCompile(...args);
             }
-            fmtState = getModuleFmtState(Module);
-            fmtState.stats.headerCaptures += 1;
+            ({ Module, FS, PATH, memHeader, fmtState } = fresh);
           } else if (buildRes.fmtPath) {
             activeFmtPath = buildRes.fmtPath;
             activeFmtEntry = buildRes.entry;
@@ -2252,13 +2364,33 @@
       return { exitCode, logs, usedFmt: Boolean(useFmtPath) };
     };
 
-    let attempt = await runCompileAttempt(activeFmtPath);
+    let attempt;
+    let attemptTrapped = false;
+    try {
+      attempt = await runCompileAttempt(activeFmtPath);
+    } catch (err) {
+      if (!activeFmtPath) {
+        throw err;
+      }
+      attemptTrapped = true;
+      const isRecoverable = Boolean(err && typeof err === 'object' && err.name === 'ExitStatus');
+      if (!isRecoverable) {
+        const fresh = await reloadFreshModule(pipeline, rec, data_packages_js, remote_endpoint);
+        if (!fresh) {
+          return await origCompile(...args);
+        }
+        ({ Module, FS, PATH, memHeader, fmtState } = fresh);
+      }
+      attempt = { exitCode: 1, logs: [], usedFmt: true };
+    }
+
     const missingPdf =
+      !attemptTrapped &&
       attempt.exitCode === 0 &&
       driver === 'pdftex_bibtex8' &&
       (!FS.analyzePath(pdfPath).exists || pipeline.read_all_bytes(FS, pdfPath).byteLength === 0);
 
-    if (activeFmtPath && cacheKey && (attempt.exitCode !== 0 || missingPdf)) {
+    if (activeFmtPath && cacheKey && (attemptTrapped || attempt.exitCode !== 0 || missingPdf)) {
       const fallback = await runCompileAttempt(null);
       const fallbackMissingPdf =
         fallback.exitCode === 0 &&
@@ -2266,11 +2398,23 @@
         (!FS.analyzePath(pdfPath).exists || pipeline.read_all_bytes(FS, pdfPath).byteLength === 0);
 
       if (
+        attemptTrapped ||
         (fallback.exitCode === 0 && !fallbackMissingPdf) ||
         isLikelyFormatError(attempt.logs, texPath, main_tex_path, missingPdf)
       ) {
         evictFmtKey(FS, fmtState, cacheKey);
-        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+        const depFingerprints =
+          activeFmtEntry &&
+          Array.isArray(activeFmtEntry.recordedInputs) &&
+          activeFmtEntry.recordedInputs.length > 0
+            ? activeFmtEntry.recordedInputs
+            : null;
+        addBoundedMapEntry(
+          fmtState.blacklist,
+          cacheKey,
+          { depFingerprints },
+          MAX_BLACKLISTED_KEYS,
+        );
         fmtState.stats.fallbacks += 1;
       }
       attempt = fallback;
@@ -2750,7 +2894,7 @@
                 cacheSize: st.cache.size,
                 cacheTotalBytes: st.totalBytes,
                 cachedKeys: Array.from(st.cache.keys()),
-                blacklistedKeys: Array.from(st.blacklist),
+                blacklistedKeys: Array.from(st.blacklist.keys()),
                 seenKeys: Array.from(st.seen),
               }
             : null,
