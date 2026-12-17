@@ -1410,8 +1410,41 @@ const LITERAL_PAREN_TAG_RE =
 const STANDALONE_PAREN_TAG_RE =
   /^(?:\\(?:left|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\(\s*(\d+(?:\.\d+)*[a-z]?)\s*(?:\\(?:right|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\)$/i;
 
-const ROW_SPACING_DIMEN_RE =
-  /^(?:|[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)|(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*)?\\[a-zA-Z]+)$/i;
+const ROW_SPACING_NUMERIC_DIMEN_RE =
+  /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:true\s*)?(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)(?:\s+(?:plus|minus)\s+[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:true\s*)?(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu|fil{1,3}))*$/i;
+
+const ROW_SPACING_MACRO_DIMEN_RE =
+  /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*|[+-]\s*)?\\([a-zA-Z]+|z@)$/;
+
+const TEX_ROW_SPACING_LENGTH_MACROS = new Set([
+  'jot',
+  'baselineskip',
+  'normalbaselineskip',
+  'lineskip',
+  'normallineskip',
+  'parskip',
+  'bigskipamount',
+  'medskipamount',
+  'smallskipamount',
+  'abovedisplayskip',
+  'belowdisplayskip',
+  'abovedisplayshortskip',
+  'belowdisplayshortskip',
+  'arraycolsep',
+  'tabcolsep',
+  'z@',
+  'fill',
+  'smallskip',
+  'medskip',
+  'bigskip',
+]);
+
+function isRowSpacingDimen(dimText: string): boolean {
+  if (!dimText) return false;
+  if (ROW_SPACING_NUMERIC_DIMEN_RE.test(dimText)) return true;
+  const macroMatch = ROW_SPACING_MACRO_DIMEN_RE.exec(dimText);
+  return macroMatch !== null && TEX_ROW_SPACING_LENGTH_MACROS.has(macroMatch[1]);
+}
 
 function extractLiteralParenTags(maskedText: string, out: Set<string>): void {
   if (!maskedText || !maskedText.includes('(')) return;
@@ -1523,6 +1556,19 @@ function extractStandaloneLiteralParenTags(maskedText: string, out: Set<string>)
   }
 }
 
+export interface DisplayMathLineSegment {
+  startCol: number;
+  endCol: number;
+  hasBody: boolean;
+  endedByBreak: boolean;
+}
+
+export interface DisplayMathRowSegment {
+  line: number;
+  startCol: number;
+  endCol: number;
+}
+
 export interface AnalyzedDisplayMathLine {
   lineNumber: number;
   kind: 'blank' | 'delimiter' | 'metadata' | 'body';
@@ -1532,6 +1578,7 @@ export interface AnalyzedDisplayMathLine {
   hasExplicitTag: boolean;
   literalParenTags: Set<string>;
   standaloneLiteralParenTags: Set<string>;
+  segments: DisplayMathLineSegment[];
 }
 
 export interface AnalyzedDisplayMathBlock {
@@ -1544,6 +1591,7 @@ export interface AnalyzedDisplayMathBlock {
 export interface DisplayMathLogicalRow {
   rowIndex: number;
   lines: number[];
+  segments: DisplayMathRowSegment[];
   representativeLine: number;
 }
 
@@ -1592,6 +1640,10 @@ export function analyzeDisplayMathBlock(
     let sawLineBreak = false;
     let endsRow = false;
     let lineHasExplicitTag = false;
+    let segStart = 0;
+    let segSawBody = false;
+    const lineSegments: DisplayMathLineSegment[] = [];
+    let justSetOptionalDimenPending = false;
     let i = 0;
 
     while (i < end) {
@@ -1637,20 +1689,27 @@ export function analyzeDisplayMathBlock(
 
         if (pending.optionalDimenOnly) {
           if (pending.allowStar && ch === '*') {
-            const sp = skipSpaces(rawLine, i + 1, end);
-            if (sp < end && rawLine[sp] === '[') {
-              const close = findMatchingDelim(rawLine, sp, end, '[', ']');
-              if (close !== -1 && ROW_SPACING_DIMEN_RE.test(rawLine.slice(sp + 1, close).trim())) {
-                sawMetadata = true;
+            sawMetadata = true;
+            maskRange(i, i + 1);
+            pending.allowStar = false;
+            i += 1;
+            if (i < end && rawLine[i] === '[') {
+              const close = findMatchingDelim(rawLine, i, end, '[', ']');
+              if (close !== -1 && isRowSpacingDimen(rawLine.slice(i + 1, close).trim())) {
                 maskRange(i, close + 1);
                 pending = null;
                 i = close + 1;
                 continue;
               }
+            } else if (i === end && end < rawLine.length) {
+              justSetOptionalDimenPending = true;
+              continue;
             }
+            pending = null;
+            continue;
           } else if (ch === '[') {
             const close = findMatchingDelim(rawLine, i, end, '[', ']');
-            if (close !== -1 && ROW_SPACING_DIMEN_RE.test(rawLine.slice(i + 1, close).trim())) {
+            if (close !== -1 && isRowSpacingDimen(rawLine.slice(i + 1, close).trim())) {
               sawMetadata = true;
               maskRange(i, close + 1);
               pending = null;
@@ -1706,6 +1765,7 @@ export function analyzeDisplayMathBlock(
       const verbEnd = skipInlineVerbatim(rawLine, i, end);
       if (verbEnd !== null) {
         sawBody = true;
+        segSawBody = true;
         i = verbEnd;
         continue;
       }
@@ -1724,12 +1784,14 @@ export function analyzeDisplayMathBlock(
 
       if (ch !== '\\') {
         sawBody = true;
+        segSawBody = true;
         i += 1;
         continue;
       }
 
       if (i + 1 >= end) {
         sawBody = true;
+        segSawBody = true;
         i += 1;
         continue;
       }
@@ -1742,27 +1804,24 @@ export function analyzeDisplayMathBlock(
       }
 
       if (nextCh === '\\') {
+        const breakStart = i;
         sawLineBreak = true;
-        if (innerEnvDepth === 0) {
-          endsRow = true;
-        }
         let cur = i + 2;
         let sawStar = false;
         if (cur < end && rawLine[cur] === '*') {
           cur++;
           sawStar = true;
         }
-        const sp = skipSpaces(rawLine, cur, end);
-        if (sp < end && rawLine[sp] === '[') {
-          const close = findMatchingDelim(rawLine, sp, end, '[', ']');
+        if (cur < end && rawLine[cur] === '[') {
+          const close = findMatchingDelim(rawLine, cur, end, '[', ']');
           if (close !== -1) {
-            const dimText = rawLine.slice(sp + 1, close).trim();
-            if (ROW_SPACING_DIMEN_RE.test(dimText)) {
-              maskRange(sp, close + 1);
+            const dimText = rawLine.slice(cur + 1, close).trim();
+            if (isRowSpacingDimen(dimText)) {
+              maskRange(cur, close + 1);
               cur = close + 1;
             }
           }
-        } else if (sp >= end) {
+        } else if (cur === end && end < rawLine.length) {
           pending = {
             allowStar: !sawStar,
             remainingOptional: 1,
@@ -1770,7 +1829,18 @@ export function analyzeDisplayMathBlock(
             inDelim: null,
             optionalDimenOnly: true,
           };
-          cur = sp;
+          justSetOptionalDimenPending = true;
+        }
+        if (innerEnvDepth === 0) {
+          endsRow = true;
+          lineSegments.push({
+            startCol: segStart,
+            endCol: breakStart,
+            hasBody: segSawBody,
+            endedByBreak: true,
+          });
+          segStart = cur;
+          segSawBody = false;
         }
         i = cur;
         continue;
@@ -1778,6 +1848,7 @@ export function analyzeDisplayMathBlock(
 
       if (!isAsciiLetter(nextCh)) {
         sawBody = true;
+        segSawBody = true;
         i += 2;
         continue;
       }
@@ -1848,13 +1919,27 @@ export function analyzeDisplayMathBlock(
             innerEnvDepth -= 1;
           }
           sawBody = true;
+          segSawBody = true;
           i = parsed.nextPos;
           continue;
         }
       }
 
       sawBody = true;
+      segSawBody = true;
       i = cmdEnd;
+    }
+
+    if (pending?.optionalDimenOnly && !justSetOptionalDimenPending && end === rawLine.length) {
+      pending = null;
+    }
+    if (segStart < end || segSawBody || lineSegments.length === 0) {
+      lineSegments.push({
+        startCol: segStart,
+        endCol: end,
+        hasBody: segSawBody,
+        endedByBreak: false,
+      });
     }
 
     const kind: AnalyzedDisplayMathLine['kind'] = sawBody
@@ -1870,7 +1955,13 @@ export function analyzeDisplayMathBlock(
     const lineStandaloneTags = new Set<string>();
     if (!isNonBody) {
       extractLiteralParenTags(maskedText, lineLiteralTags);
-      extractStandaloneLiteralParenTags(maskedText, lineStandaloneTags);
+      for (const seg of lineSegments) {
+        if (!seg.hasBody) continue;
+        extractStandaloneLiteralParenTags(
+          maskedText.slice(seg.startCol, seg.endCol),
+          lineStandaloneTags,
+        );
+      }
       for (const t of lineLiteralTags) literalParenTags.add(t);
       for (const t of lineStandaloneTags) standaloneLiteralParenTags.add(t);
     }
@@ -1886,6 +1977,7 @@ export function analyzeDisplayMathBlock(
       hasExplicitTag: lineHasExplicitTag,
       literalParenTags: lineLiteralTags,
       standaloneLiteralParenTags: lineStandaloneTags,
+      segments: lineSegments,
     });
   }
 
@@ -1910,34 +2002,60 @@ export function collectDisplayMathLogicalRows(
   interface RowAccum {
     bodyLines: number[];
     tokenizedLines: number[];
+    segments: DisplayMathRowSegment[];
   }
   const rows: RowAccum[] = [];
-  let currentRow: RowAccum = { bodyLines: [], tokenizedLines: [] };
+  let currentRow: RowAccum = { bodyLines: [], tokenizedLines: [], segments: [] };
 
   for (let ln = startLine; ln <= endLine; ln++) {
     const info = block.byLine.get(ln);
     const masked = info ? info.maskedText : (lines[ln - 1] ?? '');
     const isNonBody = info ? info.isNonBody : isNonBodyDisplayLine(masked);
-    if (!isNonBody) {
-      currentRow.bodyLines.push(ln);
-      if (
-        tokenizeLatexLine(masked, ln, {
+    const segments: ReadonlyArray<DisplayMathLineSegment> =
+      info?.segments && info.segments.length > 0
+        ? info.segments
+        : [
+            {
+              startCol: 0,
+              endCol: masked.length,
+              hasBody: !isNonBody,
+              endedByBreak: Boolean(info?.endsRow),
+            },
+          ];
+    const lineTokens = segments.some((s) => s.hasBody)
+      ? tokenizeLatexLine(masked, ln, {
           includeMathSymbols: true,
           mathMode: true,
           initialInMath: ln > startLine,
-        }).length > 0
-      ) {
-        currentRow.tokenizedLines.push(ln);
+        })
+      : [];
+
+    for (const seg of segments) {
+      if (seg.hasBody) {
+        currentRow.segments.push({
+          line: ln,
+          startCol: seg.startCol,
+          endCol: seg.endCol,
+        });
+        if (!currentRow.bodyLines.includes(ln)) {
+          currentRow.bodyLines.push(ln);
+        }
+        if (
+          lineTokens.some((tok) => tok.startCol >= seg.startCol && tok.startCol < seg.endCol) &&
+          !currentRow.tokenizedLines.includes(ln)
+        ) {
+          currentRow.tokenizedLines.push(ln);
+        }
       }
-    }
-    if (info?.endsRow) {
-      if (currentRow.bodyLines.length > 0) {
-        rows.push(currentRow);
+      if (seg.endedByBreak) {
+        if (currentRow.segments.length > 0) {
+          rows.push(currentRow);
+        }
+        currentRow = { bodyLines: [], tokenizedLines: [], segments: [] };
       }
-      currentRow = { bodyLines: [], tokenizedLines: [] };
     }
   }
-  if (currentRow.bodyLines.length > 0) {
+  if (currentRow.segments.length > 0) {
     rows.push(currentRow);
   }
 
@@ -1945,6 +2063,7 @@ export function collectDisplayMathLogicalRows(
     return rows.map((r, rowIndex) => ({
       rowIndex,
       lines: r.bodyLines,
+      segments: r.segments,
       representativeLine: r.tokenizedLines[0] ?? r.bodyLines[0],
     }));
   }
@@ -1954,6 +2073,7 @@ export function collectDisplayMathLogicalRows(
     fallback.push({
       rowIndex: fallback.length,
       lines: [ln],
+      segments: [{ line: ln, startCol: 0, endCol: (lines[ln - 1] ?? '').length }],
       representativeLine: ln,
     });
   }
@@ -1961,20 +2081,49 @@ export function collectDisplayMathLogicalRows(
 }
 
 /**
- * Resolve the 0-based logical row ordinal and total row count for `lineNumber` in a display block.
+ * Resolve the 0-based logical row ordinal and total row count for `lineNumber` (and optional column) in a display block.
  */
 export function resolveDisplayMathRowOrdinal(
   rows: ReadonlyArray<DisplayMathLogicalRow>,
   lineNumber: number,
+  column?: number,
 ): { blockLineIndex: number; blockLineCount: number } {
   const blockLineCount = Math.max(1, rows.length);
   if (rows.length === 0) {
     return { blockLineIndex: 0, blockLineCount: 1 };
   }
   const clamped = Math.max(1, Math.floor(lineNumber));
-  const exactRow = rows.find((r) => r.lines.includes(clamped));
-  if (exactRow) {
-    return { blockLineIndex: exactRow.rowIndex, blockLineCount };
+  const exactRows = rows.filter((r) => r.lines.includes(clamped));
+  if (exactRows.length === 1) {
+    return { blockLineIndex: exactRows[0].rowIndex, blockLineCount };
+  }
+  if (exactRows.length > 1) {
+    if (column !== undefined && Number.isFinite(column)) {
+      const col = Math.max(0, Math.floor(column));
+      for (const r of exactRows) {
+        if (
+          r.segments.some(
+            (seg) => seg.line === clamped && col >= seg.startCol && col <= seg.endCol,
+          )
+        ) {
+          return { blockLineIndex: r.rowIndex, blockLineCount };
+        }
+      }
+      let bestRowIndex = exactRows[0].rowIndex;
+      let bestSegDist = Number.POSITIVE_INFINITY;
+      for (const r of exactRows) {
+        for (const seg of r.segments) {
+          if (seg.line !== clamped) continue;
+          const d = Math.min(Math.abs(col - seg.startCol), Math.abs(col - seg.endCol));
+          if (d < bestSegDist) {
+            bestSegDist = d;
+            bestRowIndex = r.rowIndex;
+          }
+        }
+      }
+      return { blockLineIndex: bestRowIndex, blockLineCount };
+    }
+    return { blockLineIndex: exactRows[0].rowIndex, blockLineCount };
   }
   let bestRowIndex = 0;
   let bestDist = Number.POSITIVE_INFINITY;
@@ -2369,16 +2518,12 @@ export function tokenizeLatexLine(
           flushToken();
           i += 2;
           if (i < end && lineText[i] === '*') i++;
-          const sp = skipSpaces(lineText, i, end);
-          if (sp < end && lineText[sp] === '[') {
-            const close = findMatchingDelim(lineText, sp, end, '[', ']');
+          const bracketPos = includeMath && inMath ? i : skipSpaces(lineText, i, end);
+          if (bracketPos < end && lineText[bracketPos] === '[') {
+            const close = findMatchingDelim(lineText, bracketPos, end, '[', ']');
             if (close !== -1) {
-              const dimText = lineText.slice(sp + 1, close).trim();
-              if (
-                dimText === '' ||
-                /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)$/i.test(dimText) ||
-                /^[+-]?\\[a-zA-Z]+$/.test(dimText)
-              ) {
+              const dimText = lineText.slice(bracketPos + 1, close).trim();
+              if (isRowSpacingDimen(dimText)) {
                 i = close + 1;
               }
             }
@@ -5759,17 +5904,35 @@ function collectDisplayRowTokens(
   row: DisplayMathLogicalRow,
   tokByLine: Map<number, SourceToken[]>,
 ): SourceToken[] {
-  if (row.lines.length === 1) {
-    return tokByLine.get(row.lines[0]) ?? [];
-  }
   const combined: SourceToken[] = [];
-  for (const ln of row.lines) {
-    const lineToks = tokByLine.get(ln);
-    if (lineToks && lineToks.length > 0) {
-      combined.push(...lineToks);
+  for (const seg of row.segments) {
+    const lineToks = tokByLine.get(seg.line);
+    if (!lineToks || lineToks.length === 0) continue;
+    for (const tok of lineToks) {
+      if (tok.startCol >= seg.startCol && tok.startCol < seg.endCol) {
+        combined.push(tok);
+      }
     }
   }
   return combined;
+}
+
+function findLogicalRowForToken(
+  tok: SourceToken,
+  rows: ReadonlyArray<DisplayMathLogicalRow>,
+): DisplayMathLogicalRow | null {
+  const ln = tok.line;
+  if (ln === undefined) return null;
+  for (const r of rows) {
+    if (
+      r.segments.some(
+        (seg) => seg.line === ln && tok.startCol >= seg.startCol && tok.startCol < seg.endCol,
+      )
+    ) {
+      return r;
+    }
+  }
+  return rows.find((r) => r.lines.includes(ln)) ?? null;
 }
 
 function computeDisplayBandOrdinalMap(
@@ -5780,6 +5943,7 @@ function computeDisplayBandOrdinalMap(
   pageDisplayLines?: ReadonlyArray<number>,
 ): {
   ordinalMap: Map<number, number> | null;
+  ordinalByRowIndex: Map<number, number> | null;
   ambiguousRow: boolean;
   constrainedLines: ReadonlySet<number> | null;
   pageLines: ReadonlySet<number> | null;
@@ -5817,11 +5981,23 @@ function computeDisplayBandOrdinalMap(
       : null;
 
   if (logicalRows.length < 2) {
-    return { ordinalMap: null, ambiguousRow: false, constrainedLines, pageLines };
+    return {
+      ordinalMap: null,
+      ordinalByRowIndex: null,
+      ambiguousRow: false,
+      constrainedLines,
+      pageLines,
+    };
   }
   const targetIdx = bands.indexOf(targetBand);
   if (targetIdx === -1) {
-    return { ordinalMap: null, ambiguousRow: false, constrainedLines, pageLines };
+    return {
+      ordinalMap: null,
+      ordinalByRowIndex: null,
+      ambiguousRow: false,
+      constrainedLines,
+      pageLines,
+    };
   }
 
   const bandScore = (b: MathRowBand): number => {
@@ -5856,7 +6032,9 @@ function computeDisplayBandOrdinalMap(
   const naturalBlockLen = hi - lo + 1;
   if (naturalBlockLen === candidateRows.length) {
     const out = new Map<number, number>();
+    const outByRow = new Map<number, number>();
     if (naturalBlockLen === 1) {
+      outByRow.set(candidateRows[0].rowIndex, 1);
       for (const ln of candidateRows[0].lines) {
         out.set(ln, 1);
       }
@@ -5865,12 +6043,20 @@ function computeDisplayBandOrdinalMap(
       for (let i = 0; i < candidateRows.length; i++) {
         const lineFrac = i / (candidateRows.length - 1);
         const weight = Math.max(0, 1 - Math.abs(bandFrac - lineFrac));
+        outByRow.set(candidateRows[i].rowIndex, weight);
         for (const ln of candidateRows[i].lines) {
-          out.set(ln, weight);
+          const prev = out.get(ln);
+          out.set(ln, prev === undefined ? weight : Math.max(prev, weight));
         }
       }
     }
-    return { ordinalMap: out, ambiguousRow: false, constrainedLines, pageLines };
+    return {
+      ordinalMap: out,
+      ordinalByRowIndex: outByRow,
+      ambiguousRow: false,
+      constrainedLines,
+      pageLines,
+    };
   }
 
   const rowScores = candidateRows.map((r) =>
@@ -5881,7 +6067,13 @@ function computeDisplayBandOrdinalMap(
     maxScore > 0
       ? rowScores.filter((s) => Math.abs(s - maxScore) <= 1e-6).length
       : rowScores.length;
-  return { ordinalMap: null, ambiguousRow: tiedCount >= 2, constrainedLines, pageLines };
+  return {
+    ordinalMap: null,
+    ordinalByRowIndex: null,
+    ambiguousRow: tiedCount >= 2,
+    constrainedLines,
+    pageLines,
+  };
 }
 
 /**
@@ -6038,9 +6230,9 @@ export function refineInverseSyncTarget(
     if (baseIsPureDelimiter) {
       scopedLiteralParenTags = displayBlockAnalysis.standaloneLiteralParenTags;
     } else {
-      const baseLogicalRow = displayLogicalRows.find((r) => r.lines.includes(baseLine));
       const rowStandalone = new Set<string>();
-      if (baseLogicalRow) {
+      for (const baseLogicalRow of displayLogicalRows) {
+        if (!baseLogicalRow.lines.includes(baseLine)) continue;
         for (const ln of baseLogicalRow.lines) {
           const lineTags = displayBlockAnalysis.byLine.get(ln)?.standaloneLiteralParenTags;
           if (lineTags) {
@@ -6245,30 +6437,52 @@ export function refineInverseSyncTarget(
 
     const candStart = displayBlock ? displayBlock.startLine : minLine;
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
+    const tagCandidateRows: DisplayMathLogicalRow[] = displayBlock
+      ? displayLogicalRows.filter((r) => r.lines.some((ln) => !isLineNonBody(ln)))
+      : (() => {
+          const singleRows: DisplayMathLogicalRow[] = [];
+          for (let ln = candStart; ln <= candEnd; ln++) {
+            if (isLineNonBody(ln)) continue;
+            singleRows.push({
+              rowIndex: singleRows.length,
+              lines: [ln],
+              segments: [{ line: ln, startCol: 0, endCol: (lines[ln - 1] ?? '').length }],
+              representativeLine: ln,
+            });
+          }
+          return singleRows;
+        })();
     const scanTagRange = (
       limitSet: ReadonlySet<number> | null,
-    ): { line: number; rawRowScore: number; maxRawRowScore: number; tiedCount: number } => {
-      let picked = -1;
+    ): {
+      row: DisplayMathLogicalRow | null;
+      rawRowScore: number;
+      maxRawRowScore: number;
+      tiedCount: number;
+    } => {
+      let picked: DisplayMathLogicalRow | null = null;
       let pickedRawRowScore = 0;
       let maxRawRowScore = 0;
       let bestRowScore = -1;
       let bestDist = Number.POSITIVE_INFINITY;
       let tiedCount = 0;
-      for (let ln = candStart; ln <= candEnd; ln++) {
-        if (limitSet && !limitSet.has(ln)) continue;
-        if (isLineNonBody(ln)) continue;
-        const lineToks = tokensByLine.get(ln) ?? [];
-        const rawRowScore = scoreMathRowAgainstLine(rowTokens, lineToks);
+      for (const row of tagCandidateRows) {
+        if (limitSet && !row.lines.some((ln) => limitSet.has(ln))) continue;
+        const rowToks = collectDisplayRowTokens(row, tokensByLine);
+        const rawRowScore = scoreMathRowAgainstLine(rowTokens, rowToks);
         if (rawRowScore > maxRawRowScore) {
           maxRawRowScore = rawRowScore;
         }
-        const rowScore =
-          rawRowScore +
-          (effectiveTagLines?.has(ln) ? 0.3 : 0) +
-          (ordinalMap?.get(ln) ?? 0) * 0.15;
-        const dist = Math.abs(ln - baseLine);
-        if (picked === -1 || rowScore > bestRowScore + 1e-6) {
-          picked = ln;
+        const inEffective = Boolean(
+          effectiveTagLines && row.lines.some((ln) => effectiveTagLines.has(ln)),
+        );
+        const ordWeight =
+          ordinalResult?.ordinalByRowIndex?.get(row.rowIndex) ??
+          (ordinalMap ? Math.max(...row.lines.map((ln) => ordinalMap.get(ln) ?? 0)) : 0);
+        const rowScore = rawRowScore + (inEffective ? 0.3 : 0) + ordWeight * 0.15;
+        const dist = Math.min(...row.lines.map((ln) => Math.abs(ln - baseLine)));
+        if (picked === null || rowScore > bestRowScore + 1e-6) {
+          picked = row;
           pickedRawRowScore = rawRowScore;
           bestRowScore = rowScore;
           bestDist = dist;
@@ -6276,40 +6490,47 @@ export function refineInverseSyncTarget(
         } else if (Math.abs(rowScore - bestRowScore) <= 1e-6) {
           tiedCount += 1;
           if (dist < bestDist) {
-            picked = ln;
+            picked = row;
             pickedRawRowScore = rawRowScore;
             bestDist = dist;
           }
         }
       }
-      return { line: picked, rawRowScore: pickedRawRowScore, maxRawRowScore, tiedCount };
+      return { row: picked, rawRowScore: pickedRawRowScore, maxRawRowScore, tiedCount };
     };
 
     let tagScan =
       effectiveTagLines && effectiveTagLines.size > 0
         ? scanTagRange(effectiveTagLines)
-        : { line: -1, rawRowScore: 0, maxRawRowScore: 0, tiedCount: 0 };
+        : { row: null, rawRowScore: 0, maxRawRowScore: 0, tiedCount: 0 };
     let usedOutsideConstraint = false;
-    if (tagScan.line === -1) {
+    if (tagScan.row === null) {
       tagScan = scanTagRange(null);
       if (
-        tagScan.line !== -1 &&
+        tagScan.row !== null &&
         effectiveTagLines &&
         effectiveTagLines.size > 0 &&
-        !effectiveTagLines.has(tagScan.line)
+        !tagScan.row.lines.some((ln) => effectiveTagLines.has(ln))
       ) {
         usedOutsideConstraint = true;
       }
     }
 
-    if (tagScan.line !== -1) {
-      const bestLn = tagScan.line;
-      const lineToks = (tokensByLine.get(bestLn) ?? []).filter(
+    if (tagScan.row !== null) {
+      const bestRow = tagScan.row;
+      const combinedRowToks = collectDisplayRowTokens(bestRow, tokensByLine);
+      const nonMacroToks = combinedRowToks.filter(
         (t) => t.kind !== 'macro' && t.norm.length > 0,
       );
-      const firstTok = lineToks[0];
-      const fallbackCol = firstNonWsFor(bestLn);
-      const evidence = countTagRowTokenEvidence(rowTokens, tokensByLine.get(bestLn) ?? []);
+      const firstTok = nonMacroToks[0];
+      const bestLn = firstTok?.line ?? bestRow.representativeLine;
+      const seg = bestRow.segments.find((s) => s.line === bestLn);
+      let fallbackCol = firstNonWsFor(bestLn);
+      if (seg) {
+        const relNonWs = (lines[bestLn - 1] ?? '').slice(seg.startCol, seg.endCol).search(/\S/);
+        fallbackCol = relNonWs === -1 ? seg.startCol : seg.startCol + relNonWs;
+      }
+      const evidence = countTagRowTokenEvidence(rowTokens, combinedRowToks);
       const f1Score =
         evidence.rowActiveLen + evidence.lineActiveLen > 0
           ? (2 * evidence.matchedCount) / (evidence.rowActiveLen + evidence.lineActiveLen)
@@ -6402,6 +6623,7 @@ export function refineInverseSyncTarget(
     }
 
     const rowScoreByLine = new Map<number, number>();
+    const rowScoreByRowIndex = new Map<number, number>();
     let constrainedLines: ReadonlySet<number> | null = null;
     let pageLines: ReadonlySet<number> | null = null;
     let ordinalMap: Map<number, number> | null = null;
@@ -6417,21 +6639,29 @@ export function refineInverseSyncTarget(
           )
         : null;
       ordinalMap = ordinalResult?.ordinalMap ?? null;
+      const ordinalByRowIndex = ordinalResult?.ordinalByRowIndex ?? null;
       constrainedLines = ordinalResult?.constrainedLines ?? null;
       pageLines = ordinalResult?.pageLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
+      const activeConstrained = constrainedLines;
       for (const row of displayLogicalRows) {
         const combinedScore =
           scoreMathRowAgainstLine(
             clickedBand.tokens,
             collectDisplayRowTokens(row, tokensByLine),
           ) * 75;
+        const rowInConstrained = Boolean(
+          activeConstrained && row.lines.some((ln) => activeConstrained.has(ln)),
+        );
+        const rowOrdWeight = ordinalByRowIndex?.get(row.rowIndex) ?? 0;
+        const rowTotalScore =
+          combinedScore + (rowInConstrained ? 30 : 0) + rowOrdWeight * 32;
+        rowScoreByRowIndex.set(row.rowIndex, rowTotalScore);
         for (const ln of row.lines) {
+          const prev = rowScoreByLine.get(ln);
           rowScoreByLine.set(
             ln,
-            combinedScore +
-              (constrainedLines?.has(ln) ? 30 : 0) +
-              (ordinalMap?.get(ln) ?? 0) * 32,
+            prev === undefined ? rowTotalScore : Math.max(prev, rowTotalScore),
           );
         }
       }
@@ -6465,7 +6695,7 @@ export function refineInverseSyncTarget(
       let bestBaseScore = 0;
       let bestContextScore = 0;
       let bestTokLine = baseLine;
-      const bestLineTieSet = new Set<number>();
+      const bestRowTieSet = new Set<string>();
 
       const recordScore = (
         score: number,
@@ -6473,6 +6703,7 @@ export function refineInverseSyncTarget(
         tok: SourceToken,
         contextScore: number,
         tokLine: number,
+        rowKey: string,
       ): void => {
         if (score > bestScore + 1e-6) {
           bestScore = score;
@@ -6480,17 +6711,17 @@ export function refineInverseSyncTarget(
           bestTok = tok;
           bestContextScore = contextScore;
           bestTokLine = tokLine;
-          bestLineTieSet.clear();
-          bestLineTieSet.add(tokLine);
+          bestRowTieSet.clear();
+          bestRowTieSet.add(rowKey);
         } else if (score > bestScore) {
           bestScore = score;
           bestBaseScore = base;
           bestTok = tok;
           bestContextScore = contextScore;
           bestTokLine = tokLine;
-          bestLineTieSet.add(tokLine);
+          bestRowTieSet.add(rowKey);
         } else if (bestTok !== null && Math.abs(score - bestScore) <= 1e-6) {
-          bestLineTieSet.add(tokLine);
+          bestRowTieSet.add(rowKey);
         }
       };
 
@@ -6500,7 +6731,12 @@ export function refineInverseSyncTarget(
         if (allowedLines && !allowedLines.has(tokLine)) continue;
         const delta = Math.abs(tokLine - baseLine);
         const lineBonus = disableLineProximityBonus ? 0 : delta === 0 ? 25 : delta === 1 ? 10 : 0;
-        const rowScore = rowScoreByLine.get(tokLine) ?? 0;
+        const tokRow =
+          displayLogicalRows.length > 0 ? findLogicalRowForToken(tok, displayLogicalRows) : null;
+        const rowKey = tokRow ? `r:${tokRow.rowIndex}` : `l:${tokLine}`;
+        const rowScore = tokRow
+          ? (rowScoreByRowIndex.get(tokRow.rowIndex) ?? 0)
+          : (rowScoreByLine.get(tokLine) ?? 0);
 
         if (tok.kind === 'macro') {
           if (!looksShortOrNumeric) continue;
@@ -6534,7 +6770,7 @@ export function refineInverseSyncTarget(
           if (!leftMatch && !rightMatch) continue;
           const contextScore = leftMatch && rightMatch ? 110 : 70;
           const score = contextScore + lineBonus + rowScore;
-          recordScore(score, 0, tok, contextScore, tokLine);
+          recordScore(score, 0, tok, contextScore, tokLine, rowKey);
           continue;
         }
 
@@ -6573,7 +6809,7 @@ export function refineInverseSyncTarget(
           scoreContextAlignment(rightPdfNorms, srcRight, [35, 20, 10], hasMathInWindow);
 
         const score = base + contextScore + lineBonus + rowScore;
-        recordScore(score, base, tok, contextScore, tokLine);
+        recordScore(score, base, tok, contextScore, tokLine, rowKey);
       }
 
       let bestPair: InverseCandidateEval['bestPair'] = null;
@@ -6598,7 +6834,13 @@ export function refineInverseSyncTarget(
             const gap = iR - iL;
             const lineDist = Math.abs(tokLLine - baseLine);
             const linePenalty = disableLineProximityBonus ? 0 : lineDist * 5;
-            const rowScore = rowScoreByLine.get(tokLLine) ?? 0;
+            const tokLRow =
+              displayLogicalRows.length > 0
+                ? findLogicalRowForToken(tokL, displayLogicalRows)
+                : null;
+            const rowScore = tokLRow
+              ? (rowScoreByRowIndex.get(tokLRow.rowIndex) ?? 0)
+              : (rowScoreByLine.get(tokLLine) ?? 0);
             const pairScore =
               100 - leftIdx * 20 - rightIdx * 20 - gap * 4 - linePenalty + rowScore;
             if (!bestPair || pairScore > bestPair.score) {
@@ -6615,7 +6857,7 @@ export function refineInverseSyncTarget(
         bestContextScore,
         bestTokLine,
         bestPair,
-        tiedBestLineCount: bestLineTieSet.size,
+        tiedBestLineCount: bestRowTieSet.size,
       };
     };
 

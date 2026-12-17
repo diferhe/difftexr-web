@@ -8821,3 +8821,310 @@ test('synctex-text: Round-12 review fixes (#1, #2, #3)', () => {
     true,
   );
 });
+
+test('synctex-text: Round-13 review fixes (#1, #2, #3)', () => {
+  // #1: Split equation tag clicks use combined logical-row tokens for ranking and evidence check
+  const splitTagLines = [
+    '\\begin{align}',
+    '  a + b',
+    '  &= c + d \\\\',
+    '  a + b &= c + e',
+    '\\end{align}',
+  ];
+  const splitTagSrc = splitTagLines.join('\n');
+  const twoBandSplitTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a + b = c + d', left: 220, top: 100, width: 70, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 500, top: 100, width: 14, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'a + b = c + e', left: 220, top: 130, width: 70, height: 10, baselineY: 138, hasEOL: false },
+      { str: '(2)', left: 500, top: 130, width: 14, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  for (const coarseLine of [1, 4]) {
+    const res2 = refineInverseSyncTarget(twoBandSplitTagPage, 507, 105, splitTagSrc, coarseLine);
+    assert.equal(res2.line, 2);
+    assert.equal(splitTagLines[1].slice(res2.fromCol, res2.toCol), 'a');
+    assert.equal(res2.matchQuality, 'exact');
+  }
+  const oneBandSplitTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a + b = c + d', left: 220, top: 100, width: 70, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 500, top: 100, width: 14, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  for (const coarseLine of [1, 4]) {
+    const res1 = refineInverseSyncTarget(oneBandSplitTagPage, 507, 105, splitTagSrc, coarseLine);
+    assert.equal(res1.line, 2);
+    assert.equal(splitTagLines[1].slice(res1.fromCol, res1.toCol), 'a');
+    assert.equal(res1.matchQuality, 'exact');
+  }
+
+  const singleSplitTagLines = [
+    '\\begin{equation}',
+    '  a',
+    '  = b + c + d',
+    '\\end{equation}',
+  ];
+  const singleSplitTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b + c + d', left: 220, top: 100, width: 70, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 500, top: 100, width: 14, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSingleSplitTag = refineInverseSyncTarget(
+    singleSplitTagPage,
+    507,
+    105,
+    singleSplitTagLines.join('\n'),
+    1,
+  );
+  assert.equal(invSingleSplitTag.line, 2);
+  assert.equal(invSingleSplitTag.matchQuality, 'exact');
+
+  const sharedLineTagSrc = ['\\begin{align}', '  a &= b \\\\ c &= d', '\\end{align}'].join('\n');
+  const sharedLineTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 500, top: 100, width: 14, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = d', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: false },
+      { str: '(2)', left: 500, top: 130, width: 14, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const sharedTag1 = refineInverseSyncTarget(sharedLineTagPage, 507, 105, sharedLineTagSrc, 2);
+  assert.equal(sharedTag1.line, 2);
+  assert.equal('  a &= b \\\\ c &= d'.slice(sharedTag1.fromCol, sharedTag1.toCol), 'a');
+  assert.equal(sharedTag1.matchQuality, 'exact');
+  const sharedTag2 = refineInverseSyncTarget(sharedLineTagPage, 507, 135, sharedLineTagSrc, 2);
+  assert.equal(sharedTag2.line, 2);
+  assert.equal('  a &= b \\\\ c &= d'.slice(sharedTag2.fromCol, sharedTag2.toCol), 'c');
+  assert.equal(sharedTag2.matchQuality, 'exact');
+
+  // #2: AMSMath row-spacing parser preserves [alpha] and non-% / non-contiguous [2pt]
+  const ordinaryNewlineAlphaLines = [
+    '\\begin{align}',
+    '  x &= y \\\\',
+    '  [\\alpha] &= z',
+    '\\end{align}',
+  ];
+  const ordinaryAlphaAnalysis = analyzeDisplayMathBlock(
+    ordinaryNewlineAlphaLines,
+    1,
+    ordinaryNewlineAlphaLines.length,
+  );
+  assert.equal(ordinaryAlphaAnalysis.byLine.get(3)?.isNonBody, false);
+  assert.equal(
+    ordinaryAlphaAnalysis.byLine.get(3)?.maskedText.includes('[\\alpha]'),
+    true,
+  );
+  const alphaPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = y', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: '[\u03B1] = z', left: 240, top: 130, width: 32, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invAlpha = refineInverseSyncTarget(
+    alphaPage,
+    247,
+    135,
+    ordinaryNewlineAlphaLines.join('\n'),
+    3,
+  );
+  assert.equal(invAlpha.line, 3);
+  assert.equal(ordinaryNewlineAlphaLines[2].slice(invAlpha.fromCol, invAlpha.toCol), '\\alpha');
+  assert.equal(invAlpha.matchQuality, 'exact');
+
+  const ordinaryNewlineDimenLines = [
+    '\\begin{align}',
+    '  x &= y \\\\',
+    '  [2pt] y &= z',
+    '\\end{align}',
+  ];
+  assert.equal(
+    analyzeDisplayMathBlock(ordinaryNewlineDimenLines, 1, 4).byLine
+      .get(3)
+      ?.maskedText.includes('[2pt]'),
+    true,
+  );
+
+  const spaceBeforeCommentLines = [
+    '\\begin{align}',
+    '  x &= y \\\\ % comment',
+    '  [2pt] y &= z',
+    '\\end{align}',
+  ];
+  assert.equal(
+    analyzeDisplayMathBlock(spaceBeforeCommentLines, 1, 4).byLine
+      .get(3)
+      ?.maskedText.includes('[2pt]'),
+    true,
+  );
+
+  const blankLineAfterPercentLines = [
+    '\\begin{align}',
+    '  x &= y \\\\%',
+    '',
+    '  [2pt] y &= z',
+    '\\end{align}',
+  ];
+  assert.equal(
+    analyzeDisplayMathBlock(blankLineAfterPercentLines, 1, 5).byLine
+      .get(4)
+      ?.maskedText.includes('[2pt]'),
+    true,
+  );
+
+  const sameLineSpaceAlpha = ['\\begin{align}', '  x &= y \\\\ [\\alpha] &= z', '\\end{align}'];
+  const sameLineSpaceMasked = analyzeDisplayMathBlock(sameLineSpaceAlpha, 1, 3).byLine.get(2)?.maskedText;
+  assert.equal(sameLineSpaceMasked?.includes('[\\alpha]'), true);
+  assert.equal(
+    tokenizeLatexLine(sameLineSpaceAlpha[1], 2, { includeMathSymbols: true, mathMode: true }).some(
+      (t) => t.norm === 'α',
+    ),
+    true,
+  );
+
+  const sameLineNoSpaceAlpha = ['\\begin{align}', '  x &= y \\\\[\\alpha] &= z', '\\end{align}'];
+  const sameLineNoSpaceMasked = analyzeDisplayMathBlock(sameLineNoSpaceAlpha, 1, 3).byLine.get(2)?.maskedText;
+  assert.equal(sameLineNoSpaceMasked?.includes('[\\alpha]'), true);
+  assert.equal(
+    tokenizeLatexLine(sameLineNoSpaceAlpha[1], 2, { includeMathSymbols: true, mathMode: true }).some(
+      (t) => t.norm === 'α',
+    ),
+    true,
+  );
+
+  for (const validCase of [
+    ['\\begin{align}', '  x &= y \\\\%', '  [2pt] y &= z', '\\end{align}'],
+    ['\\begin{align}', '  x &= y \\\\%', '  % note', '  [2pt] y &= z', '\\end{align}'],
+    ['\\begin{align}', '  x &= y \\\\*%', '  [2pt] y &= z', '\\end{align}'],
+    ['\\begin{align}', '  x &= y \\\\%', '  *[2pt] y &= z', '\\end{align}'],
+    ['\\begin{align}', '  x &= y \\\\[2pt] y &= z', '\\end{align}'],
+  ]) {
+    const an = analyzeDisplayMathBlock(validCase, 1, validCase.length);
+    const yLineIdx = validCase.findIndex((l) => l.includes('y &= z'));
+    const maskedYLine = an.byLine.get(yLineIdx + 1)?.maskedText;
+    assert.ok(maskedYLine);
+    assert.equal(maskedYLine.includes('[2pt]'), false);
+    assert.equal(maskedYLine.indexOf('y &= z'), validCase[yLineIdx].indexOf('y &= z'));
+  }
+
+  // #3: Segment-level logical rows distinguish multiple equations sharing one physical line
+  const twoOnOneLineSrc = ['\\begin{align}', '  x &= y \\\\ x &= y', '\\end{align}'];
+  const twoOnOneRows = collectDisplayMathLogicalRows(twoOnOneLineSrc, 1, 3);
+  assert.equal(twoOnOneRows.length, 2);
+  assert.equal(twoOnOneRows[0].segments.length, 1);
+  assert.equal(twoOnOneRows[1].segments.length, 1);
+  assert.ok(twoOnOneRows[0].segments[0].endCol < twoOnOneRows[1].segments[0].startCol);
+
+  const line2Text = twoOnOneLineSrc[1];
+  const colFirstX = line2Text.indexOf('x');
+  const colSecondX = line2Text.indexOf('x', colFirstX + 1);
+  const ordFirst = resolveDisplayMathRowOrdinal(twoOnOneRows, 2, colFirstX);
+  const ordSecond = resolveDisplayMathRowOrdinal(twoOnOneRows, 2, colSecondX);
+  assert.deepEqual(ordFirst, { blockLineIndex: 0, blockLineCount: 2 });
+  assert.deepEqual(ordSecond, { blockLineIndex: 1, blockLineCount: 2 });
+
+  const twoEqualRowsPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = y', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'x = y', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const twoEqualSyncRects = [
+    { left: 235, top: 96, width: 40, height: 18 },
+    { left: 235, top: 126, width: 40, height: 18 },
+  ];
+  const fwdFirstX = refineForwardSyncTarget(twoEqualSyncRects, twoEqualRowsPage, line2Text, colFirstX, {
+    mathMode: true,
+    initialInMath: true,
+    ...ordFirst,
+  });
+  const fwdSecondX = refineForwardSyncTarget(twoEqualSyncRects, twoEqualRowsPage, line2Text, colSecondX, {
+    mathMode: true,
+    initialInMath: true,
+    ...ordSecond,
+  });
+  assert.ok(fwdFirstX && fwdFirstX.matchedWord && fwdFirstX.viewportRect.top < 115);
+  assert.ok(fwdSecondX && fwdSecondX.matchedWord && fwdSecondX.viewportRect.top > 120);
+
+  const seg0 = twoOnOneRows[0].segments[0];
+  const seg1 = twoOnOneRows[1].segments[0];
+  const fwdFirstSliced = refineForwardSyncTarget(
+    twoEqualSyncRects,
+    twoEqualRowsPage,
+    line2Text.slice(seg0.startCol, seg0.endCol),
+    colFirstX - seg0.startCol,
+    { mathMode: true, initialInMath: true, ...ordFirst },
+  );
+  const fwdSecondSliced = refineForwardSyncTarget(
+    twoEqualSyncRects,
+    twoEqualRowsPage,
+    line2Text.slice(seg1.startCol, seg1.endCol),
+    colSecondX - seg1.startCol,
+    { mathMode: true, initialInMath: true, ...ordSecond },
+  );
+  assert.ok(fwdFirstSliced && fwdFirstSliced.matchedWord && fwdFirstSliced.viewportRect.top < 115);
+  assert.ok(fwdSecondSliced && fwdSecondSliced.matchedWord && fwdSecondSliced.viewportRect.top > 120);
+
+  const invFirstX = refineInverseSyncTarget(
+    twoEqualRowsPage,
+    243,
+    105,
+    twoOnOneLineSrc.join('\n'),
+    2,
+  );
+  const invSecondX = refineInverseSyncTarget(
+    twoEqualRowsPage,
+    243,
+    135,
+    twoOnOneLineSrc.join('\n'),
+    2,
+  );
+  assert.equal(invFirstX.line, 2);
+  assert.equal(invFirstX.fromCol, colFirstX);
+  assert.equal(invFirstX.matchQuality, 'exact');
+  assert.equal(invSecondX.line, 2);
+  assert.equal(invSecondX.fromCol, colSecondX);
+  assert.equal(invSecondX.matchQuality, 'exact');
+
+  const mixedSplitSharedLines = [
+    '\\begin{align}',
+    '  a +',
+    '  b &= c \\\\ x &= y',
+    '\\end{align}',
+  ];
+  const mixedRows = collectDisplayMathLogicalRows(mixedSplitSharedLines, 1, 4);
+  assert.equal(mixedRows.length, 2);
+  assert.deepEqual(mixedRows[0].lines, [2, 3]);
+  assert.deepEqual(mixedRows[1].lines, [3]);
+  assert.deepEqual(resolveDisplayMathRowOrdinal(mixedRows, 2), {
+    blockLineIndex: 0,
+    blockLineCount: 2,
+  });
+  assert.deepEqual(
+    resolveDisplayMathRowOrdinal(mixedRows, 3, mixedSplitSharedLines[2].indexOf('b')),
+    { blockLineIndex: 0, blockLineCount: 2 },
+  );
+  assert.deepEqual(
+    resolveDisplayMathRowOrdinal(mixedRows, 3, mixedSplitSharedLines[2].indexOf('x')),
+    { blockLineIndex: 1, blockLineCount: 2 },
+  );
+});

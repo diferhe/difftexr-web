@@ -2211,15 +2211,29 @@
       const { blockLineIndex, blockLineCount } = resolveDisplayMathRowOrdinal(
         logicalRows,
         clampedLine,
+        column,
       );
+      const maskedLine =
+        blockAnalysis.byLine.get(clampedLine)?.maskedText ?? (lines[clampedLine - 1] ?? '');
+      const lineSharedByRows =
+        logicalRows.filter((r) => r.lines.includes(clampedLine)).length > 1;
+      const activeSeg = lineSharedByRows
+        ? logicalRows[blockLineIndex]?.segments.find((s) => s.line === clampedLine)
+        : undefined;
 
       return {
         match,
-        lineText: blockAnalysis.byLine.get(clampedLine)?.maskedText ?? (lines[clampedLine - 1] ?? ''),
-        cursorCol: column,
+        lineText: activeSeg ? maskedLine.slice(activeSeg.startCol, activeSeg.endCol) : maskedLine,
+        cursorCol: activeSeg
+          ? Math.max(
+              0,
+              Math.min(column - activeSeg.startCol, activeSeg.endCol - activeSeg.startCol),
+            )
+          : column,
         refineOpts: {
           mathMode: true,
-          initialInMath: clampedLine > displayBlock.startLine,
+          initialInMath:
+            clampedLine > displayBlock.startLine || Boolean(activeSeg && activeSeg.startCol > 0),
           blockLineIndex,
           blockLineCount,
           allowEquationTags: displayBlockCanHaveTags(
