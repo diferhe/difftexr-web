@@ -6,6 +6,7 @@
     loadPdfDocument,
     renderPdfPageRaster,
     renderPdfPageText,
+    type CachedPageTextContent,
     type PDFDocumentProxy,
     type PageViewport,
     type PdfLoadHandle,
@@ -100,6 +101,7 @@
   let docVersion = $state(0);
   let deferredRemovedMaxPage = $state(0);
   let retainedRemovedPageSizes = $state<Record<number, { width: number; height: number }>>({});
+  let retainedRemovedPageViewports = $state<Record<number, PageViewport | undefined>>({});
   let committedTextGeom = $state<Record<number, { scale: number; userUnit: number }>>({});
   let committedTextRotations = $state<Record<number, string | null>>({});
   let deferredPageFlags = $state<Record<number, boolean>>({});
@@ -128,6 +130,7 @@
   const renderedScaleByPage = new Map<number, number>();
   const rasteredScaleByPage = new Map<number, number>();
   const pageTextDataCache = new Map<number, PdfPageTextData>();
+  const pageTextContentCache = new Map<number, CachedPageTextContent>();
   const failedPages = new Set<number>();
   const measuredPageViewports = new Map<number, PageViewport>();
   const deferredReloadPages = new Set<number>();
@@ -139,6 +142,8 @@
     number,
     { scale: number; docVersion: number; handle: PdfTextHandle }
   >();
+  const settlingTexts = new Set<PdfTextHandle>();
+  const settlingTextDocPages = new Map<string, Set<PdfTextHandle>>();
   const pendingPageCommits = new Map<number, PendingPageCommit>();
   const selectedProtectedPages = new Set<number>();
   let pointerDownInfo: { pageNum: number; x: number; y: number; moved: boolean } | null = null;
@@ -232,15 +237,48 @@
 
   let zoomPercent = $derived(Math.round(effectiveScale * 100));
 
+  function trackSettlingText(docVer: number, pageNum: number, handle: PdfTextHandle): void {
+    settlingTexts.add(handle);
+    const key = `${docVer}:${pageNum}`;
+    let set = settlingTextDocPages.get(key);
+    if (!set) {
+      set = new Set<PdfTextHandle>();
+      settlingTextDocPages.set(key, set);
+    }
+    set.add(handle);
+    void handle.promise
+      .catch(() => {})
+      .finally(() => {
+        settlingTexts.delete(handle);
+        const bucket = settlingTextDocPages.get(key);
+        if (bucket) {
+          bucket.delete(handle);
+          if (bucket.size === 0) {
+            settlingTextDocPages.delete(key);
+          }
+        }
+        if (!unmounted && visible) {
+          pumpRenderQueue();
+        }
+      });
+  }
+
+  function cancelInFlightText(pageNum: number): void {
+    const inFlight = inFlightTexts.get(pageNum);
+    if (!inFlight) return;
+    inFlight.handle.cancel();
+    inFlightTexts.delete(pageNum);
+    trackSettlingText(inFlight.docVersion, pageNum, inFlight.handle);
+  }
+
   function cancelAllInFlightRenders(): void {
     for (const entry of inFlightRasters.values()) {
       entry.handle.cancel();
     }
     inFlightRasters.clear();
-    for (const entry of inFlightTexts.values()) {
-      entry.handle.cancel();
+    for (const pageNum of Array.from(inFlightTexts.keys())) {
+      cancelInFlightText(pageNum);
     }
-    inFlightTexts.clear();
   }
 
   function viewportsMatch(a: PageViewport | undefined, b: PageViewport): boolean {
@@ -425,13 +463,10 @@
       inFlightRaster.handle.cancel();
       inFlightRasters.delete(pageNum);
     }
-    const inFlightText = inFlightTexts.get(pageNum);
-    if (inFlightText) {
-      inFlightText.handle.cancel();
-      inFlightTexts.delete(pageNum);
-    }
+    cancelInFlightText(pageNum);
     disposePendingCommit(pageNum);
     deferredReloadPages.delete(pageNum);
+    pageTextContentCache.delete(pageNum);
     rasteredScaleByPage.delete(pageNum);
     renderedScaleByPage.delete(pageNum);
     delete renderedPageScales[pageNum];
@@ -709,7 +744,8 @@
       measuredPageViewports.get(pageNum)?.userUnit ??
       pageBaseViewports[pageNum - 1]?.userUnit ??
       1;
-    const handle = renderPdfPageText(doc, pageNum, targetScale, true);
+    const cached = pageTextContentCache.get(pageNum) ?? null;
+    const handle = renderPdfPageText(doc, pageNum, targetScale, true, cached);
     inFlightTexts.set(pageNum, { scale: targetScale, docVersion: renderDocVersion, handle });
 
     void handle.promise
@@ -733,6 +769,13 @@
         if (!res.cancelled) {
           if (res.baseViewport && res.baseViewport.width > 0 && res.baseViewport.height > 0) {
             measuredPageViewports.set(pageNum, res.baseViewport);
+          }
+          if (!cached && res.textContent && res.baseViewport && res.textData && !res.textLayerFailed) {
+            pageTextContentCache.set(pageNum, {
+              textContent: res.textContent,
+              baseViewport: res.baseViewport,
+              textData: res.textData,
+            });
           }
           const actualUserUnit = res.baseViewport?.userUnit ?? renderUserUnit;
           const existing = pendingPageCommits.get(pageNum);
@@ -846,8 +889,7 @@
     }
     for (const [pageNum, entry] of Array.from(inFlightTexts.entries())) {
       if (entry.scale !== targetScale || entry.docVersion !== renderDocVersion) {
-        entry.handle.cancel();
-        inFlightTexts.delete(pageNum);
+        cancelInFlightText(pageNum);
       }
     }
 
@@ -900,10 +942,15 @@
 
     // Queue 2: Page text extraction & TextLayer construction (runs only after raster for that page)
     for (const pageNum of orderedCandidates) {
-      if (inFlightTexts.size >= MAX_CONCURRENT_TEXTS) {
+      if (inFlightTexts.size + settlingTexts.size >= MAX_CONCURRENT_TEXTS) {
         break;
       }
-      if (inFlightTexts.has(pageNum) || inFlightRasters.has(pageNum) || failedPages.has(pageNum)) {
+      if (
+        inFlightTexts.has(pageNum) ||
+        inFlightRasters.has(pageNum) ||
+        settlingTextDocPages.has(`${renderDocVersion}:${pageNum}`) ||
+        failedPages.has(pageNum)
+      ) {
         continue;
       }
       if (renderedScaleByPage.get(pageNum) === targetScale) {
@@ -1081,6 +1128,7 @@
         rasteredScaleByPage.clear();
         renderedScaleByPage.clear();
         pageTextDataCache.clear();
+        pageTextContentCache.clear();
         selectedProtectedPages.clear();
         failedPages.clear();
         measuredPageViewports.clear();
@@ -1090,6 +1138,7 @@
         pageCount = 0;
         deferredRemovedMaxPage = 0;
         retainedRemovedPageSizes = {};
+        retainedRemovedPageViewports = {};
         pageBaseSizes = [];
         pageBaseViewports = [];
         renderedPageScales = {};
@@ -1151,9 +1200,15 @@
           }
 
           // Snapshot active selections synchronously after all viewport awaits so selections
-          // started while measuring viewports are preserved across the document swap.
+          // started while measuring viewports (including pages retained from earlier removals)
+          // are preserved across the document swap.
           const prevSizes = pageBaseSizes;
           const prevViewports = pageBaseViewports;
+          const prevRetainedSizes = { ...retainedRemovedPageSizes };
+          const prevRetainedViewports = { ...retainedRemovedPageViewports };
+          const getPrevPageSize = (p: number) => prevSizes[p - 1] ?? prevRetainedSizes[p];
+          const getPrevPageViewport = (p: number) =>
+            prevViewports[p - 1] ?? prevRetainedViewports[p];
           const prevSlotCount = Math.max(pageCount, deferredRemovedMaxPage);
           const selectedOnReload = new Set<number>();
           for (let p = 1; p <= prevSlotCount; p++) {
@@ -1174,13 +1229,13 @@
             }
           }
           const nextRetainedSizes: Record<number, { width: number; height: number }> = {};
+          const nextRetainedViewports: Record<number, PageViewport | undefined> = {};
           for (let p = loadedDoc.numPages + 1; p <= maxSelectedRemoved; p++) {
-            nextRetainedSizes[p] =
-              prevSizes[p - 1] ??
-              retainedRemovedPageSizes[p] ?? {
-                width: basePageWidth,
-                height: basePageHeight,
-              };
+            nextRetainedSizes[p] = getPrevPageSize(p) ?? {
+              width: basePageWidth,
+              height: basePageHeight,
+            };
+            nextRetainedViewports[p] = getPrevPageViewport(p);
           }
           const maxKeptPage = Math.max(loadedDoc.numPages, maxSelectedRemoved);
 
@@ -1194,6 +1249,7 @@
           rasteredScaleByPage.clear();
           renderedScaleByPage.clear();
           pageTextDataCache.clear();
+          pageTextContentCache.clear();
           selectedProtectedPages.clear();
           pointerDownInfo = null;
           failedPages.clear();
@@ -1203,7 +1259,7 @@
             measuredPageViewports.set(p, vp);
           }
           for (const p of selectedOnReload) {
-            if (p >= 1 && p <= loadedDoc.numPages && p - 1 < prevSizes.length) {
+            if (p >= 1 && p <= loadedDoc.numPages && getPrevPageSize(p)) {
               deferredReloadPages.add(p);
             }
           }
@@ -1228,24 +1284,26 @@
           basePageWidth = w;
           basePageHeight = h;
           retainedRemovedPageSizes = nextRetainedSizes;
+          retainedRemovedPageViewports = nextRetainedViewports;
           deferredRemovedMaxPage = maxSelectedRemoved;
           pageCount = loadedDoc.numPages;
 
           const nextSizes: Array<{ width: number; height: number }> = [];
           const nextViewports: Array<PageViewport | undefined> = [];
           for (let p = 1; p <= loadedDoc.numPages; p++) {
-            if (selectedOnReload.has(p) && p - 1 < prevSizes.length) {
-              nextSizes.push({ ...prevSizes[p - 1] });
-              nextViewports.push(prevViewports[p - 1] ?? firstViewport);
+            const carriedSize = getPrevPageSize(p);
+            if (selectedOnReload.has(p) && carriedSize) {
+              nextSizes.push({ ...carriedSize });
+              nextViewports.push(getPrevPageViewport(p) ?? firstViewport);
               continue;
             }
             const measuredVp = preMeasured.get(p);
             if (measuredVp && measuredVp.width > 0 && measuredVp.height > 0) {
               nextSizes.push({ width: measuredVp.width, height: measuredVp.height });
               nextViewports.push(measuredVp);
-            } else if (p - 1 < prevSizes.length) {
-              nextSizes.push({ ...prevSizes[p - 1] });
-              nextViewports.push(prevViewports[p - 1] ?? firstViewport);
+            } else if (carriedSize) {
+              nextSizes.push({ ...carriedSize });
+              nextViewports.push(getPrevPageViewport(p) ?? firstViewport);
             } else {
               nextSizes.push({ width: w, height: h });
               nextViewports.push(firstViewport);
@@ -1489,6 +1547,7 @@
           for (let p = nextLimit + 1; p <= deferredRemovedMaxPage; p++) {
             releaseCanvasMemory(p);
             delete retainedRemovedPageSizes[p];
+            delete retainedRemovedPageViewports[p];
           }
           deferredRemovedMaxPage = maxStillSelectedRemoved;
         }
@@ -2180,7 +2239,10 @@
               })}
           {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
           {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
-          {@const pageUserUnit = pageBaseViewports[pageNum - 1]?.userUnit ?? 1}
+          {@const pageUserUnit =
+            (!isRemovedRetained
+              ? pageBaseViewports[pageNum - 1]?.userUnit
+              : retainedRemovedPageViewports[pageNum]?.userUnit) ?? 1}
           {@const committedGeom = committedTextGeom[pageNum]}
           {@const textScaleFactor = committedGeom?.scale ?? effectiveScale}
           {@const textUserUnit = committedGeom?.userUnit ?? pageUserUnit}

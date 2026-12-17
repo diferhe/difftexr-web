@@ -3,21 +3,28 @@ import {
   GlobalWorkerOptions,
   RenderingCancelledException,
   TextLayer,
-  Util,
   getDocument,
   type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
   type PageViewport,
   type RenderTask,
 } from 'pdfjs-dist';
-import type { TextContent, TextItem } from 'pdfjs-dist/types/src/display/api';
+import type { TextContent } from 'pdfjs-dist/types/src/display/api';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { PdfPageTextData, PdfTextSpan } from './types';
+import type { PdfPageTextData } from './types';
+import { extractPageTextData, resolvePdfPageFontNames } from './pdf-text';
 export { extractPdfPageMediaBoxes } from './pdf-boxes';
+export { extractPageTextData, resolvePdfPageFontNames } from './pdf-text';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export type { PDFDocumentProxy, PageViewport };
+
+export interface CachedPageTextContent {
+  textContent: TextContent;
+  baseViewport: PageViewport;
+  textData: PdfPageTextData;
+}
 
 const MAX_CANVAS_PIXELS = 4_000_000;
 
@@ -81,6 +88,7 @@ export interface RenderedPageTextResult {
   cancelled: boolean;
   payload: PendingTextLayerPayload | null;
   textData: PdfPageTextData | null;
+  textContent: TextContent | null;
   textLayerFailed: boolean;
   baseViewport: PageViewport | null;
 }
@@ -142,93 +150,6 @@ export async function getPdfPageBaseSize(
 }
 
 /**
- * Extract normalized span bounding boxes (in unscaled `scale = 1` top-left CSS px)
- * from PDF.js `TextContent` using `baseViewport.transform`.
- */
-export function extractPageTextData(
-  pageNum: number,
-  textContent: TextContent,
-  baseViewport: PageViewport,
-): PdfPageTextData {
-  const spans: PdfTextSpan[] = [];
-  const userUnit = baseViewport.userUnit ?? 1;
-
-  for (const item of textContent.items) {
-    if (!('str' in item) || typeof item.str !== 'string' || item.str.length === 0) {
-      continue;
-    }
-    const textItem: TextItem = item;
-    if (!Array.isArray(textItem.transform) || textItem.transform.length < 6) {
-      continue;
-    }
-
-    const t = Util.transform(baseViewport.transform, textItem.transform);
-    const normX = Math.hypot(t[0], t[1]);
-    const ux = normX > 1e-6 ? t[0] / normX : 1;
-    const uy = normX > 1e-6 ? t[1] / normX : 0;
-
-    const normY = Math.hypot(t[2], t[3]);
-    const vx = normY > 1e-6 ? t[2] / normY : 0;
-    const vy = normY > 1e-6 ? t[3] / normY : -1;
-
-    const fontH = normY > 0.5 ? normY : textItem.height > 0 ? textItem.height : 10;
-    const adv = Math.max(0, textItem.width) * userUnit;
-
-    // In Y-down viewport space, +Y_pdf maps to (vx, vy) pointing visually upward.
-    const asc = 0.85 * fontH;
-    const desc = 0.2 * fontH;
-    const bx = t[4];
-    const by = t[5];
-
-    const x0 = bx + vx * asc;
-    const y0 = by + vy * asc;
-    const x1 = bx + ux * adv + vx * asc;
-    const y1 = by + uy * adv + vy * asc;
-    const x2 = bx - vx * desc;
-    const y2 = by - vy * desc;
-    const x3 = bx + ux * adv - vx * desc;
-    const y3 = by + uy * adv - vy * desc;
-
-    const minX = Math.min(x0, x1, x2, x3);
-    const maxX = Math.max(x0, x1, x2, x3);
-    const minY = Math.min(y0, y1, y2, y3);
-    const maxY = Math.max(y0, y1, y2, y3);
-
-    const fontName = textItem.fontName || undefined;
-    const fontFamily =
-      (textItem.fontName ? textContent.styles?.[textItem.fontName]?.fontFamily : undefined) ||
-      undefined;
-
-    spans.push({
-      str: textItem.str,
-      left: minX,
-      top: minY,
-      width: maxX - minX,
-      height: maxY - minY,
-      baselineX: bx,
-      baselineY: by,
-      dirX: ux,
-      dirY: uy,
-      advance: adv,
-      fontName,
-      fontFamily,
-      hasEOL: Boolean(textItem.hasEOL),
-    });
-  }
-
-  const rawRotation = Number.isFinite(baseViewport.rotation) ? baseViewport.rotation : 0;
-  const rotation = ((((rawRotation % 360) + 360) % 360) as 0 | 90 | 180 | 270);
-
-  return {
-    pageNum,
-    viewportWidth: baseViewport.width,
-    viewportHeight: baseViewport.height,
-    rotation,
-    spans,
-  };
-}
-
-/**
  * Fetch a page's unscaled viewport (`scale = 1`) and extracted text span geometry.
  */
 export async function getPdfPageTextData(
@@ -239,7 +160,8 @@ export async function getPdfPageTextData(
   try {
     const baseViewport = page.getViewport({ scale: 1 });
     const textContent = await page.getTextContent();
-    const textData = extractPageTextData(pageNum, textContent, baseViewport);
+    const fontNames = await resolvePdfPageFontNames(page, textContent);
+    const textData = extractPageTextData(pageNum, textContent, baseViewport, fontNames);
     return { baseViewport, textData };
   } finally {
     page.cleanup();
@@ -313,47 +235,88 @@ interface TextPhaseOutput {
   cancelled: boolean;
   payload: PendingTextLayerPayload | null;
   textData: PdfPageTextData | null;
+  textContent: TextContent | null;
   textLayerFailed: boolean;
 }
 
-async function renderPageTextPhase(
+async function readCancellableTextContent(
   page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
-  pageNum: number,
-  baseViewport: PageViewport,
+  isCancelled: () => boolean,
+  setReader: (reader: ReadableStreamDefaultReader<unknown> | null) => void,
+): Promise<TextContent | null> {
+  if (typeof page.streamTextContent !== 'function') {
+    const textContent = await page.getTextContent();
+    return isCancelled() ? null : textContent;
+  }
+
+  const stream = page.streamTextContent();
+  const reader = stream.getReader();
+  setReader(reader);
+  const textContent: TextContent = {
+    items: [],
+    styles: Object.create(null),
+    lang: null,
+  };
+
+  try {
+    while (!isCancelled()) {
+      const { done, value } = await reader.read();
+      if (isCancelled()) return null;
+      if (done) break;
+      if (value && typeof value === 'object') {
+        const chunk = value as Partial<TextContent>;
+        if (textContent.lang == null && chunk.lang !== undefined) {
+          textContent.lang = chunk.lang;
+        }
+        if (chunk.styles) {
+          Object.assign(textContent.styles, chunk.styles);
+        }
+        if (Array.isArray(chunk.items) && chunk.items.length > 0) {
+          textContent.items.push(...chunk.items);
+        }
+      }
+    }
+    return isCancelled() ? null : textContent;
+  } finally {
+    setReader(null);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors when cancelled or closed
+    }
+  }
+}
+
+async function buildTextLayerFromContent(
+  textContent: TextContent,
   viewport: PageViewport,
-  buildTextLayer: boolean,
   isCancelled: () => boolean,
   setActiveTextLayer: (layer: TextLayer | null) => void,
-): Promise<TextPhaseOutput> {
-  let textData: PdfPageTextData | null = null;
+): Promise<{ cancelled: boolean; payload: PendingTextLayerPayload | null; textLayerFailed: boolean }> {
   let staging: HTMLDivElement | null = null;
-  let textLayerFailed = false;
   let localLayer: TextLayer | null = null;
 
   try {
-    const textContent = await page.getTextContent();
+    staging = document.createElement('div');
+    localLayer = new TextLayer({
+      textContentSource: textContent,
+      container: staging,
+      viewport,
+    });
+    setActiveTextLayer(localLayer);
+    await localLayer.render();
+    localLayer = null;
+    setActiveTextLayer(null);
+
     if (isCancelled()) {
-      return { cancelled: true, payload: null, textData: null, textLayerFailed: false };
+      return { cancelled: true, payload: null, textLayerFailed: false };
     }
-    textData = extractPageTextData(pageNum, textContent, baseViewport);
-
-    if (buildTextLayer) {
-      staging = document.createElement('div');
-      localLayer = new TextLayer({
-        textContentSource: textContent,
-        container: staging,
-        viewport,
-      });
-      setActiveTextLayer(localLayer);
-      await localLayer.render();
-      localLayer = null;
-      setActiveTextLayer(null);
-
-      if (isCancelled()) {
-        return { cancelled: true, payload: null, textData: null, textLayerFailed: false };
-      }
-    }
-  } catch (textErr) {
+    return {
+      cancelled: false,
+      payload: stagingToTextLayerPayload(staging),
+      textLayerFailed: false,
+    };
+  } catch (err) {
     if (localLayer) {
       try {
         localLayer.cancel();
@@ -365,20 +328,103 @@ async function renderPageTextPhase(
     setActiveTextLayer(null);
     if (
       isCancelled() ||
+      err instanceof RenderingCancelledException ||
+      err instanceof AbortException
+    ) {
+      return { cancelled: true, payload: null, textLayerFailed: false };
+    }
+    return { cancelled: false, payload: null, textLayerFailed: true };
+  }
+}
+
+async function renderPageTextPhase(
+  page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
+  pageNum: number,
+  baseViewport: PageViewport,
+  viewport: PageViewport,
+  buildTextLayer: boolean,
+  isCancelled: () => boolean,
+  setActiveTextLayer: (layer: TextLayer | null) => void,
+  setReader: (reader: ReadableStreamDefaultReader<unknown> | null) => void,
+): Promise<TextPhaseOutput> {
+  let textContent: TextContent | null = null;
+  let textData: PdfPageTextData | null = null;
+  let payload: PendingTextLayerPayload | null = null;
+  let textLayerFailed = false;
+
+  try {
+    textContent = await readCancellableTextContent(page, isCancelled, setReader);
+    if (!textContent || isCancelled()) {
+      return {
+        cancelled: true,
+        payload: null,
+        textData: null,
+        textContent: null,
+        textLayerFailed: false,
+      };
+    }
+    const fontNames = await resolvePdfPageFontNames(page, textContent, isCancelled);
+    if (isCancelled()) {
+      return {
+        cancelled: true,
+        payload: null,
+        textData: null,
+        textContent: null,
+        textLayerFailed: false,
+      };
+    }
+    textData = extractPageTextData(pageNum, textContent, baseViewport, fontNames);
+
+    if (buildTextLayer) {
+      const layerRes = await buildTextLayerFromContent(
+        textContent,
+        viewport,
+        isCancelled,
+        setActiveTextLayer,
+      );
+      if (layerRes.cancelled) {
+        return {
+          cancelled: true,
+          payload: null,
+          textData: null,
+          textContent: null,
+          textLayerFailed: false,
+        };
+      }
+      if (layerRes.textLayerFailed) {
+        textData = null;
+        payload = null;
+        textLayerFailed = true;
+      } else {
+        payload = layerRes.payload;
+      }
+    }
+  } catch (textErr) {
+    setActiveTextLayer(null);
+    if (
+      isCancelled() ||
       textErr instanceof RenderingCancelledException ||
       textErr instanceof AbortException
     ) {
-      return { cancelled: true, payload: null, textData: null, textLayerFailed: false };
+      return {
+        cancelled: true,
+        payload: null,
+        textData: null,
+        textContent: null,
+        textLayerFailed: false,
+      };
     }
+    textContent = null;
     textData = null;
-    staging = null;
+    payload = null;
     textLayerFailed = true;
   }
 
   return {
     cancelled: isCancelled(),
-    payload: stagingToTextLayerPayload(staging),
+    payload,
     textData,
+    textContent,
     textLayerFailed,
   };
 }
@@ -495,31 +541,93 @@ export function renderPdfPageText(
   pageNum: number,
   scale: number,
   buildTextLayer = true,
+  cached?: CachedPageTextContent | null,
 ): PdfTextHandle {
   let cancelled = false;
-  let activeTextLayer: TextLayer | null = null;
+  const activeState: {
+    textLayer: TextLayer | null;
+    reader: ReadableStreamDefaultReader<unknown> | null;
+  } = {
+    textLayer: null,
+    reader: null,
+  };
 
   const cancelledResult = (): RenderedPageTextResult => ({
     cancelled: true,
     payload: null,
     textData: null,
+    textContent: null,
     textLayerFailed: false,
     baseViewport: null,
   });
 
   const cancel = () => {
     cancelled = true;
-    if (activeTextLayer) {
+    if (activeState.reader) {
+      const reader = activeState.reader;
+      activeState.reader = null;
+      void reader.cancel().catch(() => {});
+    }
+    if (activeState.textLayer) {
       try {
-        activeTextLayer.cancel();
+        activeState.textLayer.cancel();
       } catch {
         // Ignore cancellation errors if text layer render already finished
       }
-      activeTextLayer = null;
+      activeState.textLayer = null;
     }
   };
 
   const promise = (async (): Promise<RenderedPageTextResult> => {
+    if (cached) {
+      try {
+        if (cancelled) {
+          return cancelledResult();
+        }
+        const viewport = cached.baseViewport.clone({ scale });
+        let payload: PendingTextLayerPayload | null = null;
+        let textLayerFailed = false;
+        let textData: PdfPageTextData | null = cached.textData;
+        if (buildTextLayer) {
+          const layerRes = await buildTextLayerFromContent(
+            cached.textContent,
+            viewport,
+            () => cancelled,
+            (layer) => {
+              activeState.textLayer = layer;
+            },
+          );
+          if (layerRes.cancelled) {
+            return cancelledResult();
+          }
+          payload = layerRes.payload;
+          textLayerFailed = layerRes.textLayerFailed;
+          if (textLayerFailed) {
+            textData = null;
+          }
+        }
+        return {
+          cancelled: false,
+          payload,
+          textData,
+          textContent: cached.textContent,
+          textLayerFailed,
+          baseViewport: cached.baseViewport,
+        };
+      } catch (err) {
+        if (
+          cancelled ||
+          err instanceof RenderingCancelledException ||
+          err instanceof AbortException
+        ) {
+          return cancelledResult();
+        }
+        throw err;
+      } finally {
+        activeState.textLayer = null;
+      }
+    }
+
     const page = await doc.getPage(pageNum);
     try {
       if (cancelled) {
@@ -536,7 +644,10 @@ export function renderPdfPageText(
         buildTextLayer,
         () => cancelled,
         (layer) => {
-          activeTextLayer = layer;
+          activeState.textLayer = layer;
+        },
+        (reader) => {
+          activeState.reader = reader;
         },
       );
       if (textPhase.cancelled) {
@@ -547,6 +658,7 @@ export function renderPdfPageText(
         cancelled: false,
         payload: textPhase.payload,
         textData: textPhase.textData,
+        textContent: textPhase.textContent,
         textLayerFailed: textPhase.textLayerFailed,
         baseViewport,
       };
@@ -560,7 +672,8 @@ export function renderPdfPageText(
       }
       throw err;
     } finally {
-      activeTextLayer = null;
+      activeState.reader = null;
+      activeState.textLayer = null;
       page.cleanup();
     }
   })();
@@ -585,9 +698,14 @@ export function renderPdfPage(
   },
 ): PdfRenderHandle {
   let cancelled = false;
-  const activeState: { task: RenderTask | null; textLayer: TextLayer | null } = {
+  const activeState: {
+    task: RenderTask | null;
+    textLayer: TextLayer | null;
+    reader: ReadableStreamDefaultReader<unknown> | null;
+  } = {
     task: null,
     textLayer: null,
+    reader: null,
   };
 
   const cancelledResult = (): RenderedPageResult => ({
@@ -608,6 +726,11 @@ export function renderPdfPage(
         // Ignore cancellation errors if render already finished
       }
       activeState.task = null;
+    }
+    if (activeState.reader) {
+      const reader = activeState.reader;
+      activeState.reader = null;
+      void reader.cancel().catch(() => {});
     }
     if (activeState.textLayer) {
       try {
@@ -683,6 +806,9 @@ export function renderPdfPage(
         (layer) => {
           activeState.textLayer = layer;
         },
+        (reader) => {
+          activeState.reader = reader;
+        },
       );
       if (textPhase.cancelled) {
         return cancelledResult();
@@ -750,6 +876,7 @@ export function renderPdfPage(
       throw err;
     } finally {
       activeState.task = null;
+      activeState.reader = null;
       activeState.textLayer = null;
       if (ownsScratch) {
         scratch.width = 0;

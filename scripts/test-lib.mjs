@@ -74,7 +74,8 @@ import {
   tokenizeLatexLine,
 } from '../src/lib/synctex-text.ts';
 import { DEMO_PRESETS } from '../src/lib/examples.ts';
-import { Util } from '../node_modules/pdfjs-dist/legacy/build/pdf.mjs';
+import { extractPageTextData, resolvePdfPageFontNames } from '../src/lib/pdf-text.ts';
+import { Util, getDocument } from '../node_modules/pdfjs-dist/legacy/build/pdf.mjs';
 
 const encoder = new TextEncoder();
 
@@ -6895,4 +6896,217 @@ test('synctex-text: Round-3 review fixes (#1, #2, #3, #4, #9)', () => {
   assert.ok(smallColonFiltered.some((s) => s.fontName === 'g_d0_f3' && s.str === ':::'));
   assert.ok(smallColonFiltered.some((s) => s.fontName === 'g_d0_f4' && s.str === ':::'));
   assert.ok(!smallColonFiltered.some((s) => s.fontName === 'g_d0_f7'));
+});
+
+test('synctex-text: Round-4 review fixes (#1, #2, #5, #6)', async () => {
+  // #1: Split 4-row align on page 2 with matching neighbors above & below and with non-matching tagged neighbors
+  const split4DupSrc = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  x &= a \\\\',
+    '  x &= a \\\\',
+    '  x &= a',
+    '\\end{align}',
+  ].join('\n');
+  const split4WithNeighborsPage2 = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = a', left: 260, top: 80, width: 28, height: 10, baselineY: 88, hasEOL: true },
+      { str: 'x', left: 260, top: 120, width: 8, height: 10, baselineY: 128, hasEOL: false },
+      { str: '= a', left: 270, top: 120, width: 18, height: 10, baselineY: 128, hasEOL: false },
+      { str: '(3)', left: 520, top: 120, width: 16, height: 10, baselineY: 128, hasEOL: true },
+      { str: 'x', left: 260, top: 144, width: 8, height: 10, baselineY: 152, hasEOL: false },
+      { str: '= a', left: 270, top: 144, width: 18, height: 10, baselineY: 152, hasEOL: false },
+      { str: '(4)', left: 520, top: 144, width: 16, height: 10, baselineY: 152, hasEOL: true },
+      { str: 'x = a', left: 260, top: 184, width: 28, height: 10, baselineY: 192, hasEOL: true },
+    ],
+  };
+  const invNeighborsRow3 = refineInverseSyncTarget(
+    split4WithNeighborsPage2,
+    264,
+    125,
+    split4DupSrc,
+    6,
+    { pageDisplayLines: [4, 5] },
+  );
+  assert.ok(invNeighborsRow3.line === 4 || invNeighborsRow3.line === 5);
+  assert.equal(invNeighborsRow3.matchQuality, 'context');
+  const invNeighborsRow4 = refineInverseSyncTarget(
+    split4WithNeighborsPage2,
+    264,
+    149,
+    split4DupSrc,
+    6,
+    { pageDisplayLines: [4, 5] },
+  );
+  assert.ok(invNeighborsRow4.line === 4 || invNeighborsRow4.line === 5);
+  assert.equal(invNeighborsRow4.matchQuality, 'context');
+
+  const split4TaggedNeighborsPage2 = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'p = q', left: 260, top: 80, width: 28, height: 10, baselineY: 88, hasEOL: false },
+      { str: '(1)', left: 520, top: 80, width: 16, height: 10, baselineY: 88, hasEOL: true },
+      { str: 'x', left: 260, top: 120, width: 8, height: 10, baselineY: 128, hasEOL: false },
+      { str: '= a', left: 270, top: 120, width: 18, height: 10, baselineY: 128, hasEOL: false },
+      { str: '(3)', left: 520, top: 120, width: 16, height: 10, baselineY: 128, hasEOL: true },
+      { str: 'x', left: 260, top: 144, width: 8, height: 10, baselineY: 152, hasEOL: false },
+      { str: '= a', left: 270, top: 144, width: 18, height: 10, baselineY: 152, hasEOL: false },
+      { str: '(4)', left: 520, top: 144, width: 16, height: 10, baselineY: 152, hasEOL: true },
+      { str: 'r = s', left: 260, top: 184, width: 28, height: 10, baselineY: 192, hasEOL: false },
+      { str: '(5)', left: 520, top: 184, width: 16, height: 10, baselineY: 192, hasEOL: true },
+    ],
+  };
+  const invUnmatchedTagRow3 = refineInverseSyncTarget(
+    split4TaggedNeighborsPage2,
+    264,
+    125,
+    split4DupSrc,
+    6,
+    { pageDisplayLines: [4, 5] },
+  );
+  const invUnmatchedTagRow4 = refineInverseSyncTarget(
+    split4TaggedNeighborsPage2,
+    264,
+    149,
+    split4DupSrc,
+    6,
+    { pageDisplayLines: [4, 5] },
+  );
+  assert.equal(invUnmatchedTagRow3.line, 4);
+  assert.equal(invUnmatchedTagRow3.matchQuality, 'exact');
+  assert.equal(invUnmatchedTagRow4.line, 5);
+  assert.equal(invUnmatchedTagRow4.matchQuality, 'exact');
+
+  const invUnmatchedNoHint = refineInverseSyncTarget(
+    split4TaggedNeighborsPage2,
+    264,
+    125,
+    split4DupSrc,
+    6,
+  );
+  assert.equal(invUnmatchedNoHint.matchQuality, 'context');
+
+  // #2: Compatibility NFKD (\ell vs l) stays 'context', while Unicode math italic 𝑥 (U+1D465) is 'exact'
+  const ellNewSrc = '$\\ell$';
+  const ellDiffSrc = '$\\DIFdel{l}\\DIFadd{\\ell}$';
+  const ellPage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [{ str: 'l', left: 100, top: 100, width: 6, height: 10, baselineY: 108, hasEOL: true }],
+  };
+  const invEllNew = refineInverseSyncTarget(ellPage, 102, 105, ellNewSrc, 1);
+  assert.equal(invEllNew.matchQuality, 'context');
+  const invEllDiff = refineInverseSyncTarget(ellPage, 102, 105, ellDiffSrc, 1);
+  assert.equal(invEllDiff.matchQuality, 'exact');
+  assert.equal(ellDiffSrc.slice(invEllDiff.fromCol, invEllDiff.toCol), 'l');
+
+  const mathItalicPage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [{ str: '\u{1D465}', left: 100, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+  const mathItalicLowerSrc = '$x$';
+  const mathItalicUpperSrc = '$X$';
+  assert.equal(refineInverseSyncTarget(mathItalicPage, 104, 105, mathItalicLowerSrc, 1).matchQuality, 'exact');
+  assert.equal(refineInverseSyncTarget(mathItalicPage, 104, 105, mathItalicUpperSrc, 1).matchQuality, 'context');
+
+  // #5: Real PDF.js extraction resolves /BaseFont /ABCDEF+CMEX10 vs /ABCDEF+CMMI10 on generated g_d0_f1 IDs
+  const buildSingleGlyphPdf = (baseFont) => {
+    const objs = [
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj',
+      `4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /${baseFont} >> endobj`,
+      '5 0 obj << /Length 31 >> stream\nBT /F1 12 Tf 50 100 Td (Z) Tj ET\nendstream endobj',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offs = [0];
+    for (const o of objs) {
+      offs.push(pdf.length);
+      pdf += `${o}\n`;
+    }
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i++) {
+      pdf += `${String(offs[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    pdf += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    return encoder.encode(pdf);
+  };
+
+  const extractSinglePageWithFonts = async (baseFont) => {
+    const doc = await getDocument({
+      data: buildSingleGlyphPdf(baseFont),
+      useWorkerFetch: false,
+      isEvalSupported: false,
+      verbosity: 0,
+    }).promise;
+    try {
+      const page = await doc.getPage(1);
+      try {
+        const baseViewport = page.getViewport({ scale: 1 });
+        const textContent = await page.getTextContent();
+        const fontNames = await resolvePdfPageFontNames(page, textContent);
+        return extractPageTextData(1, textContent, baseViewport, fontNames);
+      } finally {
+        page.cleanup();
+      }
+    } finally {
+      await doc.destroy();
+    }
+  };
+
+  const extractedCmexPage = await extractSinglePageWithFonts('ABCDEF+CMEX10');
+  const cmexSpan = extractedCmexPage.spans.find((s) => s.str === 'Z');
+  assert.ok(cmexSpan && /cmex/i.test(cmexSpan.fontName || ''), `expected resolved CMEX fontName, got ${cmexSpan?.fontName}`);
+  const invExtractedCmex = refineInverseSyncTarget(
+    extractedCmexPage,
+    cmexSpan.left + cmexSpan.width * 0.5,
+    cmexSpan.top + cmexSpan.height * 0.5,
+    '$\\int$',
+    1,
+  );
+  assert.equal(invExtractedCmex.matchQuality, 'exact');
+  assert.equal('$\\int$'.slice(invExtractedCmex.fromCol, invExtractedCmex.toCol), '\\int');
+
+  const extractedCmmiPage = await extractSinglePageWithFonts('ABCDEF+CMMI10');
+  const cmmiSpan = extractedCmmiPage.spans.find((s) => s.str === 'Z');
+  assert.ok(cmmiSpan && /cmmi/i.test(cmmiSpan.fontName || ''), `expected resolved CMMI fontName, got ${cmmiSpan?.fontName}`);
+  const invExtractedCmmiNew = refineInverseSyncTarget(
+    extractedCmmiPage,
+    cmmiSpan.left + cmmiSpan.width * 0.5,
+    cmmiSpan.top + cmmiSpan.height * 0.5,
+    '$\\int$',
+    1,
+  );
+  assert.equal(invExtractedCmmiNew.matchQuality, 'context');
+  const invExtractedCmmiDiff = refineInverseSyncTarget(
+    extractedCmmiPage,
+    cmmiSpan.left + cmmiSpan.width * 0.5,
+    cmmiSpan.top + cmmiSpan.height * 0.5,
+    '$\\DIFdel{Z}\\DIFadd{\\int}$',
+    1,
+  );
+  assert.equal(invExtractedCmmiDiff.matchQuality, 'exact');
+  assert.equal('$\\DIFdel{Z}\\DIFadd{\\int}$'.slice(invExtractedCmmiDiff.fromCol, invExtractedCmmiDiff.toCol), 'Z');
+
+  // #6: Two-column opposite-baseline text does NOT preserve an underline \uwave run as inline
+  const twoColWaveSpans = [
+    { str: 'underlined', left: 60, top: 196, width: 48, height: 10, baselineY: 204, fontName: 'g_d0_f1', hasEOL: false },
+    { str: '::::', left: 62, top: 207, width: 44, height: 6, baselineY: 212, fontName: 'g_d0_f7', hasEOL: false },
+    { str: 'other column', left: 320, top: 204, width: 65, height: 10, baselineY: 212, fontName: 'g_d0_f1', hasEOL: true },
+    { str: 'a', left: 60, top: 260, width: 6, height: 10, baselineY: 268, fontName: 'g_d0_f1', hasEOL: false },
+    { str: ':::', left: 68, top: 261, width: 12, height: 7, baselineY: 268, fontName: 'g_d0_f3', hasEOL: false },
+    { str: 'b', left: 82, top: 260, width: 6, height: 10, baselineY: 268, fontName: 'g_d0_f1', hasEOL: true },
+  ];
+  const twoColFiltered = filterDecorativePdfSpans(twoColWaveSpans);
+  assert.ok(!twoColFiltered.some((s) => s.fontName === 'g_d0_f7'));
+  assert.ok(twoColFiltered.some((s) => s.fontName === 'g_d0_f3' && s.str === ':::'));
 });

@@ -2647,14 +2647,20 @@ export function filterDecorativePdfSpans(spans: ReadonlyArray<PdfTextSpan>): Pdf
     }
   }
 
-  const hasInlineNeighbor = (span: PdfTextSpan): boolean =>
-    cleaned.some(
-      (other) =>
-        other !== span &&
-        !/^:+$/.test(other.str.trim()) &&
-        other.str.trim().length > 0 &&
-        Math.abs(other.baselineY - span.baselineY) <= 2.5,
-    );
+  const hasInlineNeighbor = (span: PdfTextSpan): boolean => {
+    const sLeft = span.left;
+    const sRight = span.left + Math.max(0, span.width);
+    const maxGap = Math.max(18, Math.max(span.height, 6) * 2.5);
+    return cleaned.some((other) => {
+      if (other === span) return false;
+      const oTrim = other.str.trim();
+      if (!oTrim || /^:+$/.test(oTrim)) return false;
+      if (Math.abs(other.baselineY - span.baselineY) > 2.5) return false;
+      const oRight = other.left + Math.max(0, other.width);
+      const hGap = Math.max(sLeft - oRight, other.left - sRight, 0);
+      return hGap <= maxGap;
+    });
+  };
 
   const hasCoveringSpanAbove = (span: PdfTextSpan, maxGapBelow = 4): boolean => {
     const sLeft = span.left;
@@ -4129,12 +4135,21 @@ function buildSingleBoxFallback(
   };
 }
 
-function normalizeCasePreservingMathRaw(s: string): string {
+function canonicalizeExactMathRaw(s: string): string {
   let out = '';
-  for (const ch of s) {
-    out += MATH_UNICODE_FOLD[ch] ?? ch;
+  for (const ch of s.normalize('NFC')) {
+    if (MATH_UNICODE_FOLD[ch]) {
+      out += MATH_UNICODE_FOLD[ch];
+      continue;
+    }
+    const cp = ch.codePointAt(0);
+    if (cp === 0x210e || (cp !== undefined && cp >= 0x1d400 && cp <= 0x1d7ff)) {
+      out += ch.normalize('NFKD');
+      continue;
+    }
+    out += ch;
   }
-  return out.normalize('NFKD').replace(/\p{M}/gu, '');
+  return out;
 }
 
 function scoreBaseTokenPair(
@@ -4147,8 +4162,8 @@ function scoreBaseTokenPair(
       srcTok.rawSym &&
       pdfTok.rawSym &&
       (srcTok.rawSym === pdfTok.rawSym ||
-        normalizeCasePreservingMathRaw(srcTok.rawSym) ===
-          normalizeCasePreservingMathRaw(pdfTok.rawSym))
+        canonicalizeExactMathRaw(srcTok.rawSym) ===
+          canonicalizeExactMathRaw(pdfTok.rawSym))
     ) {
       return 105;
     }
@@ -4160,6 +4175,13 @@ function scoreBaseTokenPair(
     }
     if (pdfTok.splitJoinedNorm && pdfTok.splitJoinedNorm === srcTok.norm) {
       return 95;
+    }
+    if (
+      srcTok.rawSym &&
+      pdfTok.rawSym &&
+      srcTok.rawSym.normalize('NFKD') === pdfTok.rawSym.normalize('NFKD')
+    ) {
+      return 65;
     }
     if (isCmexAliasMatch(srcTok, pdfTok)) {
       return pdfTok.fontName && /cmex/i.test(pdfTok.fontName) ? 80 : 68;
@@ -4773,33 +4795,55 @@ function computeDisplayBandOrdinalMap(
   targetBand: MathRowBand,
   bodyLines: ReadonlyArray<number>,
   tokByLine: Map<number, SourceToken[]>,
-  allPdfWords: ReadonlyArray<PdfWord>,
   pageDisplayLines?: ReadonlyArray<number>,
-): { ordinalMap: Map<number, number> | null; ambiguousRow: boolean } {
+): {
+  ordinalMap: Map<number, number> | null;
+  ambiguousRow: boolean;
+  constrainedLines: ReadonlySet<number> | null;
+} {
+  const pageLineSet =
+    pageDisplayLines && pageDisplayLines.length > 0 ? new Set(pageDisplayLines) : null;
+  const pageFiltered = pageLineSet ? bodyLines.filter((ln) => pageLineSet.has(ln)) : [];
+  const maxAllScore = Math.max(
+    ...bodyLines.map((ln) => scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? [])),
+    0,
+  );
+  const maxPageScore =
+    pageFiltered.length > 0
+      ? Math.max(
+          ...pageFiltered.map((ln) =>
+            scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? []),
+          ),
+          0,
+        )
+      : -1;
+  const pageFilteredAuthoritative =
+    pageFiltered.length > 0 && maxPageScore >= maxAllScore - 1e-6;
+  const candidateBodyLines = pageFilteredAuthoritative ? pageFiltered : bodyLines;
+  const constrainedLines =
+    pageFilteredAuthoritative && pageFiltered.length < bodyLines.length
+      ? new Set(pageFiltered)
+      : null;
+
   if (bodyLines.length < 2) {
-    return { ordinalMap: null, ambiguousRow: false };
+    return { ordinalMap: null, ambiguousRow: false, constrainedLines };
   }
   const targetIdx = bands.indexOf(targetBand);
   if (targetIdx === -1) {
-    return { ordinalMap: null, ambiguousRow: false };
+    return { ordinalMap: null, ambiguousRow: false, constrainedLines };
   }
 
   const bandScore = (b: MathRowBand): number => {
     let best = 0;
-    for (const ln of bodyLines) {
+    for (const ln of candidateBodyLines) {
       const s = scoreMathRowAgainstLine(b.tokens, tokByLine.get(ln) ?? []);
       if (s > best) best = s;
     }
     return best;
   };
 
-  const bandBelongsToBlock = (b: MathRowBand): boolean => {
-    if (b === targetBand) return true;
-    if (bandScore(b) > 0.2) return true;
-    return (allPdfWords as PdfMathToken[]).some(
-      (t) => t.isEquationTag && Math.abs(t.baselineY - b.baselineY) <= 26,
-    );
-  };
+  const bandBelongsToBlock = (b: MathRowBand): boolean =>
+    b === targetBand || bandScore(b) > 0.45;
 
   let lo = targetIdx;
   let hi = targetIdx;
@@ -4818,55 +4862,22 @@ function computeDisplayBandOrdinalMap(
     hi++;
   }
 
-  while (hi - lo + 1 > bodyLines.length) {
-    if (lo === targetIdx) {
-      hi--;
-    } else if (hi === targetIdx) {
-      lo++;
-    } else {
-      const loScore = bandScore(bands[lo]);
-      const hiScore = bandScore(bands[hi]);
-      if (loScore < hiScore) {
-        lo++;
-      } else if (hiScore < loScore) {
-        hi--;
-      } else {
-        const loDist = Math.abs(bands[targetIdx].baselineY - bands[lo].baselineY);
-        const hiDist = Math.abs(bands[hi].baselineY - bands[targetIdx].baselineY);
-        if (loDist >= hiDist) lo++;
-        else hi--;
-      }
-    }
-  }
-
-  const blockLen = hi - lo + 1;
-  let effectiveBodyLines: ReadonlyArray<number> | null = null;
-  if (blockLen === bodyLines.length) {
-    effectiveBodyLines = bodyLines;
-  } else if (blockLen < bodyLines.length) {
-    const pageLineSet =
-      pageDisplayLines && pageDisplayLines.length > 0 ? new Set(pageDisplayLines) : null;
-    const pageFiltered = pageLineSet ? bodyLines.filter((ln) => pageLineSet.has(ln)) : [];
-    if (pageFiltered.length === blockLen && blockLen >= 1) {
-      effectiveBodyLines = pageFiltered;
-    }
-  }
-
-  if (effectiveBodyLines) {
+  const naturalBlockLen = hi - lo + 1;
+  if (naturalBlockLen === candidateBodyLines.length) {
     const out = new Map<number, number>();
-    if (blockLen === 1) {
-      out.set(effectiveBodyLines[0], 1);
+    if (naturalBlockLen === 1) {
+      out.set(candidateBodyLines[0], 1);
     } else {
-      const bandFrac = (targetIdx - lo) / (blockLen - 1);
-      for (let i = 0; i < effectiveBodyLines.length; i++) {
-        const lineFrac = i / (effectiveBodyLines.length - 1);
-        out.set(effectiveBodyLines[i], Math.max(0, 1 - Math.abs(bandFrac - lineFrac)));
+      const bandFrac = (targetIdx - lo) / (naturalBlockLen - 1);
+      for (let i = 0; i < candidateBodyLines.length; i++) {
+        const lineFrac = i / (candidateBodyLines.length - 1);
+        out.set(candidateBodyLines[i], Math.max(0, 1 - Math.abs(bandFrac - lineFrac)));
       }
     }
-    return { ordinalMap: out, ambiguousRow: false };
+    return { ordinalMap: out, ambiguousRow: false, constrainedLines };
   }
 
-  const lineScores = bodyLines.map((ln) =>
+  const lineScores = candidateBodyLines.map((ln) =>
     scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? []),
   );
   const maxScore = Math.max(...lineScores, 0);
@@ -4874,7 +4885,7 @@ function computeDisplayBandOrdinalMap(
     maxScore > 0
       ? lineScores.filter((s) => Math.abs(s - maxScore) <= 1e-6).length
       : lineScores.length;
-  return { ordinalMap: null, ambiguousRow: tiedCount >= 2 };
+  return { ordinalMap: null, ambiguousRow: tiedCount >= 2, constrainedLines };
 }
 
 /**
@@ -5120,11 +5131,11 @@ export function refineInverseSyncTarget(
             tagBand,
             displayBodyLines,
             tokensByLine,
-            words,
             opts?.pageDisplayLines,
           )
         : null;
     const ordinalMap = ordinalResult?.ordinalMap ?? null;
+    const constrainedLines = ordinalResult?.constrainedLines ?? null;
 
     const candStart = displayBlock ? displayBlock.startLine : minLine;
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
@@ -5137,6 +5148,7 @@ export function refineInverseSyncTarget(
       const lineToks = tokensByLine.get(ln) ?? [];
       const rowScore =
         scoreMathRowAgainstLine(rowTokens, lineToks) +
+        (constrainedLines?.has(ln) ? 0.3 : 0) +
         (ordinalMap?.get(ln) ?? 0) * 0.25;
       const dist = Math.abs(ln - baseLine);
       if (
@@ -5234,17 +5246,18 @@ export function refineInverseSyncTarget(
             clickedBand,
             displayBodyLines,
             tokensByLine,
-            words,
             opts?.pageDisplayLines,
           )
         : null;
       const ordinalMap = ordinalResult?.ordinalMap ?? null;
+      const constrainedLines = ordinalResult?.constrainedLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
         if (isPureMathDelimiterLine(lines[ln - 1] ?? '')) continue;
         rowScoreByLine.set(
           ln,
           scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75 +
+            (constrainedLines?.has(ln) ? 30 : 0) +
             (ordinalMap?.get(ln) ?? 0) * 32,
         );
       }
