@@ -7884,3 +7884,113 @@ test('synctex-text + pdf-text: Round-7 review fixes (#1, #2)', async () => {
   assert.equal((await nLease2Normal.promise)?.textData.spans[0].str, 'n2');
   normExtractor.disposeAll();
 });
+
+test('synctex-text: Round-8 review fixes (#1, #2, #3)', () => {
+  // #1a: Equation tag beside -a=c does NOT pick -a=b as exact even with an ordinal map
+  const abacSrc = [
+    '\\begin{align}',
+    '  -a &= b \\\\',
+    '  -a &= c \\\\',
+    '  y &= d',
+    '\\end{align}',
+  ].join('\n');
+  const abacSwappedOrderPage = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '−a = c', left: 240, top: 100, width: 36, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: '−a = b', left: 240, top: 124, width: 36, height: 10, baselineY: 132, hasEOL: false },
+      { str: '(2)', left: 520, top: 124, width: 16, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const invAbacTag = refineInverseSyncTarget(abacSwappedOrderPage, 526, 105, abacSrc, 1, {
+    pageDisplayLines: [1, 2, 3],
+  });
+  assert.equal(invAbacTag.line, 3);
+  assert.equal(invAbacTag.matchQuality, 'exact');
+
+  // #1b: Equation tag over a macro-heavy row where only '=' matches never reports 'exact'
+  const macroTagSrc = [
+    '\\begin{align}',
+    '  \\firstMacro &= \\secondMacro \\\\',
+    '  \\thirdMacro &= \\fourthMacro',
+    '\\end{align}',
+  ].join('\n');
+  const macroTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'u = v + w', left: 240, top: 100, width: 52, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'p = q + r', left: 240, top: 124, width: 52, height: 10, baselineY: 132, hasEOL: false },
+      { str: '(2)', left: 520, top: 124, width: 16, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const invMacroTag = refineInverseSyncTarget(macroTagPage, 526, 105, macroTagSrc, 1);
+  assert.equal(invMacroTag.matchQuality, 'context');
+
+  // #2: Missing PDF text (null or empty spans) honors display page hints when falling back from delimiter line
+  const splitHintSrc = [
+    '\\begin{align}',
+    '  x &= a + b \\\\',
+    '  y &= c + d \\\\',
+    '  z &= e + f \\\\',
+    '  w &= g + h',
+    '\\end{align}',
+  ].join('\n');
+  const nullFallback = refineInverseSyncTarget(null, 100, 100, splitHintSrc, 1, {
+    pageDisplayLines: [1, 4, 5],
+  });
+  assert.equal(nullFallback.line, 4);
+  assert.equal(nullFallback.matchQuality, 'fallback');
+
+  const emptySpansFallback = refineInverseSyncTarget(
+    { pageNum: 2, viewportWidth: 600, viewportHeight: 800, spans: [] },
+    100,
+    100,
+    splitHintSrc,
+    1,
+    { pageDisplayLines: [1, 4, 5] },
+  );
+  assert.equal(emptySpansFallback.line, 4);
+  assert.equal(emptySpansFallback.matchQuality, 'fallback');
+
+  // #3: Hinted comment-only line (% page split) is excluded from page hints and fallbacks
+  const commentSplitSrc = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  % page split',
+    '  y &= b \\\\',
+    '  z &= c',
+    '\\end{align}',
+  ].join('\n');
+  const commentTagPage = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Header', left: 100, top: 42, width: 40, height: 10, baselineY: 50, hasEOL: true },
+      { str: '(2)', left: 520, top: 192, width: 16, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invCommentTag = refineInverseSyncTarget(commentTagPage, 526, 197, commentSplitSrc, 1, {
+    pageDisplayLines: [1, 3, 4, 5],
+  });
+  assert.equal(invCommentTag.line, 4);
+  assert.equal(invCommentTag.matchQuality, 'context');
+
+  const invCommentWs = refineInverseSyncTarget(commentTagPage, 300, 320, commentSplitSrc, 1, {
+    pageDisplayLines: [1, 3, 4, 5],
+  });
+  assert.equal(invCommentWs.line, 4);
+  assert.equal(invCommentWs.matchQuality, 'fallback');
+
+  const invCommentNull = refineInverseSyncTarget(null, 100, 100, commentSplitSrc, 1, {
+    pageDisplayLines: [1, 3, 4, 5],
+  });
+  assert.equal(invCommentNull.line, 4);
+  assert.equal(invCommentNull.matchQuality, 'fallback');
+});

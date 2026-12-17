@@ -1000,6 +1000,10 @@ function findUnescapedCommentStart(lineText: string): number {
   return lineText.length;
 }
 
+function isBlankOrCommentOnlyLine(lineText: string): boolean {
+  return lineText.slice(0, findUnescapedCommentStart(lineText)).trim().length === 0;
+}
+
 function foldMathChar(ch: string): string {
   return MATH_UNICODE_FOLD[ch] ?? ch;
 }
@@ -3878,18 +3882,38 @@ function getSpatialMathNeighbors(
   };
 }
 
-function scoreMathRowAgainstLine(
+const GENERIC_MATH_OP_RE = /^[=+\-\u2212,.;:()[\]{}<>|/]$/;
+
+interface RowLineMatchStats {
+  score: number;
+  matchedCount: number;
+  matchedNonGenericCount: number;
+  rowActiveLen: number;
+  lineActiveLen: number;
+}
+
+function countTagRowTokenEvidence(
   rowTokens: ReadonlyArray<PdfMathToken>,
   lineTokens: ReadonlyArray<SourceToken>,
-): number {
+): RowLineMatchStats {
   const expandedRow = expandMathTokensForSource(rowTokens, lineTokens);
   const rowActive = expandedRow.filter((t) => !t.isEquationTag && t.norm.length > 0);
   const lineActive = lineTokens.filter((t) => t.kind !== 'macro' && t.norm.length > 0);
-  if (rowActive.length === 0 || lineActive.length === 0) return 0;
+  if (rowActive.length === 0 || lineActive.length === 0) {
+    return {
+      score: 0,
+      matchedCount: 0,
+      matchedNonGenericCount: 0,
+      rowActiveLen: rowActive.length,
+      lineActiveLen: lineActive.length,
+    };
+  }
 
   const usedRow = new Uint8Array(rowActive.length);
   const usedLine = new Uint8Array(lineActive.length);
   let matchedWeight = 0;
+  let matchedCount = 0;
+  let matchedNonGenericCount = 0;
   let effectiveRowLen = rowActive.length;
 
   // Pass 1: exact raw symbol matches
@@ -3904,6 +3928,10 @@ function scoreMathRowAgainstLine(
         usedLine[li] = 1;
         usedRow[ri] = 1;
         matchedWeight += 1.0;
+        matchedCount += 1;
+        if (!GENERIC_MATH_OP_RE.test(lt.norm)) {
+          matchedNonGenericCount += 1;
+        }
         break;
       }
     }
@@ -3919,6 +3947,10 @@ function scoreMathRowAgainstLine(
         usedLine[li] = 1;
         usedRow[ri] = 1;
         matchedWeight += 0.85;
+        matchedCount += 1;
+        if (!GENERIC_MATH_OP_RE.test(lt.norm)) {
+          matchedNonGenericCount += 1;
+        }
         break;
       }
     }
@@ -3934,6 +3966,10 @@ function scoreMathRowAgainstLine(
         usedLine[li] = 1;
         usedRow[ri] = 1;
         matchedWeight += 0.75;
+        matchedCount += 1;
+        if (!GENERIC_MATH_OP_RE.test(lt.norm)) {
+          matchedNonGenericCount += 1;
+        }
         break;
       }
     }
@@ -3947,6 +3983,7 @@ function scoreMathRowAgainstLine(
 
     let subMatchedCount = 0;
     let subMatchedWeight = 0;
+    let subNonGeneric = 0;
     for (const atom of subAtoms) {
       const aRaw = atom.rawSym ?? atom.text;
       let exactIdx = -1;
@@ -3968,10 +4005,16 @@ function scoreMathRowAgainstLine(
         usedLine[exactIdx] = 1;
         subMatchedCount += 1;
         subMatchedWeight += 0.95;
+        if (!GENERIC_MATH_OP_RE.test(atom.norm)) {
+          subNonGeneric += 1;
+        }
       } else if (normIdx !== -1) {
         usedLine[normIdx] = 1;
         subMatchedCount += 1;
         subMatchedWeight += 0.85;
+        if (!GENERIC_MATH_OP_RE.test(atom.norm)) {
+          subNonGeneric += 1;
+        }
       }
     }
 
@@ -3979,10 +4022,25 @@ function scoreMathRowAgainstLine(
       usedRow[ri] = 1;
       effectiveRowLen += subAtoms.length - 1;
       matchedWeight += subMatchedWeight;
+      matchedCount += subMatchedCount;
+      matchedNonGenericCount += subNonGeneric;
     }
   }
 
-  return 0.5 * (matchedWeight / lineActive.length + matchedWeight / effectiveRowLen);
+  return {
+    score: 0.5 * (matchedWeight / lineActive.length + matchedWeight / effectiveRowLen),
+    matchedCount,
+    matchedNonGenericCount,
+    rowActiveLen: effectiveRowLen,
+    lineActiveLen: lineActive.length,
+  };
+}
+
+function scoreMathRowAgainstLine(
+  rowTokens: ReadonlyArray<PdfMathToken>,
+  lineTokens: ReadonlyArray<SourceToken>,
+): number {
+  return countTagRowTokenEvidence(rowTokens, lineTokens).score;
 }
 
 function rectsOverlapWithPadding(a: SyncTexRect, b: SyncTexRect, padX: number, padY: number): boolean {
@@ -4978,16 +5036,6 @@ export function refineInverseSyncTarget(
     };
   };
 
-  if (
-    !pageTextData ||
-    !pageTextData.spans ||
-    pageTextData.spans.length === 0 ||
-    !Number.isFinite(vpX) ||
-    !Number.isFinite(vpY)
-  ) {
-    return collapsedFallbackFor(baseLine);
-  }
-
   // Keep opts typed/consumed cleanly (keyboard jumps still match if a word sits near center,
   // and fall back cleanly to beginning of baseLine when center hits whitespace)
   void opts;
@@ -4996,14 +5044,8 @@ export function refineInverseSyncTarget(
       ? new Set(opts.pageDisplayLines)
       : null;
 
-  const rot = normalizeRotation(pageTextData.rotation);
-  const W = Number.isFinite(pageTextData.viewportWidth) ? pageTextData.viewportWidth : 0;
-  const H = Number.isFinite(pageTextData.viewportHeight) ? pageTextData.viewportHeight : 0;
-  const hasRotation = rot !== 0 && W > 0 && H > 0;
-  const uPt = hasRotation ? toUnrotatedPoint(vpX, vpY, W, H, rot) : { x: vpX, y: vpY };
-  const uVpX = uPt.x;
-  const uVpY = uPt.y;
-  const unrotPageData = hasRotation ? toUnrotatedPageData(pageTextData) : pageTextData;
+  const isNonBodyDisplayLine = (txt: string): boolean =>
+    isBlankOrCommentOnlyLine(txt) || isPureMathDelimiterLine(txt);
 
   const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
   let displayPageHintLines: ReadonlySet<number> | null = null;
@@ -5012,7 +5054,7 @@ export function refineInverseSyncTarget(
     let totalBody = 0;
     for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
       const txt = lines[ln - 1] ?? '';
-      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+      if (isNonBodyDisplayLine(txt)) continue;
       totalBody += 1;
       if (pageLineSet.has(ln)) {
         hinted.push(ln);
@@ -5042,7 +5084,7 @@ export function refineInverseSyncTarget(
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
         if (limitSet && !limitSet.has(ln)) continue;
         const txt = lines[ln - 1] ?? '';
-        if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+        if (isNonBodyDisplayLine(txt)) continue;
         const s = rowScoreByLine?.get(ln) ?? 0;
         const dist = Math.abs(ln - baseLine);
         if (bestLn === -1 || s > bestScore + 1e-6 || (Math.abs(s - bestScore) <= 1e-6 && dist < bestDist)) {
@@ -5062,7 +5104,28 @@ export function refineInverseSyncTarget(
     return unrestricted !== -1 ? unrestricted : baseLine;
   };
 
-  const baseIsPureDelimiter = Boolean(displayBlock && isPureMathDelimiterLine(baseLineText));
+  const baseIsPureDelimiter = Boolean(displayBlock && isNonBodyDisplayLine(baseLineText));
+
+  if (
+    !pageTextData ||
+    !pageTextData.spans ||
+    pageTextData.spans.length === 0 ||
+    !Number.isFinite(vpX) ||
+    !Number.isFinite(vpY)
+  ) {
+    return collapsedFallbackFor(
+      baseIsPureDelimiter ? pickBestBodyLine(undefined, displayPageHintLines) : baseLine,
+    );
+  }
+
+  const rot = normalizeRotation(pageTextData.rotation);
+  const W = Number.isFinite(pageTextData.viewportWidth) ? pageTextData.viewportWidth : 0;
+  const H = Number.isFinite(pageTextData.viewportHeight) ? pageTextData.viewportHeight : 0;
+  const hasRotation = rot !== 0 && W > 0 && H > 0;
+  const uPt = hasRotation ? toUnrotatedPoint(vpX, vpY, W, H, rot) : { x: vpX, y: vpY };
+  const uVpX = uPt.x;
+  const uVpY = uPt.y;
+  const unrotPageData = hasRotation ? toUnrotatedPageData(pageTextData) : pageTextData;
 
   let hasMathInWindow = displayBlock !== null;
   if (!hasMathInWindow) {
@@ -5177,7 +5240,7 @@ export function refineInverseSyncTarget(
   if (displayBlock) {
     for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
       const txt = lines[ln - 1] ?? '';
-      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+      if (isNonBodyDisplayLine(txt)) continue;
       if ((tokensByLine.get(ln) ?? []).length === 0) continue;
       displayBodyLines.push(ln);
     }
@@ -5231,22 +5294,26 @@ export function refineInverseSyncTarget(
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
     const scanTagRange = (
       limitSet: ReadonlySet<number> | null,
-    ): { line: number; rawRowScore: number; tiedCount: number } => {
+    ): { line: number; rawRowScore: number; maxRawRowScore: number; tiedCount: number } => {
       let picked = -1;
       let pickedRawRowScore = 0;
+      let maxRawRowScore = 0;
       let bestRowScore = -1;
       let bestDist = Number.POSITIVE_INFINITY;
       let tiedCount = 0;
       for (let ln = candStart; ln <= candEnd; ln++) {
         if (limitSet && !limitSet.has(ln)) continue;
         const txt = lines[ln - 1] ?? '';
-        if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+        if (isNonBodyDisplayLine(txt)) continue;
         const lineToks = tokensByLine.get(ln) ?? [];
         const rawRowScore = scoreMathRowAgainstLine(rowTokens, lineToks);
+        if (rawRowScore > maxRawRowScore) {
+          maxRawRowScore = rawRowScore;
+        }
         const rowScore =
           rawRowScore +
           (effectiveTagLines?.has(ln) ? 0.3 : 0) +
-          (ordinalMap?.get(ln) ?? 0) * 0.25;
+          (ordinalMap?.get(ln) ?? 0) * 0.15;
         const dist = Math.abs(ln - baseLine);
         if (picked === -1 || rowScore > bestRowScore + 1e-6) {
           picked = ln;
@@ -5263,13 +5330,13 @@ export function refineInverseSyncTarget(
           }
         }
       }
-      return { line: picked, rawRowScore: pickedRawRowScore, tiedCount };
+      return { line: picked, rawRowScore: pickedRawRowScore, maxRawRowScore, tiedCount };
     };
 
     let tagScan =
       effectiveTagLines && effectiveTagLines.size > 0
         ? scanTagRange(effectiveTagLines)
-        : { line: -1, rawRowScore: 0, tiedCount: 0 };
+        : { line: -1, rawRowScore: 0, maxRawRowScore: 0, tiedCount: 0 };
     let usedOutsideConstraint = false;
     if (tagScan.line === -1) {
       tagScan = scanTagRange(null);
@@ -5290,9 +5357,16 @@ export function refineInverseSyncTarget(
       );
       const firstTok = lineToks[0];
       const fallbackCol = firstNonWsFor(bestLn);
-      const hasRowEvidence = rowTokens.length > 0 && tagScan.rawRowScore > 0;
+      const evidence = countTagRowTokenEvidence(rowTokens, tokensByLine.get(bestLn) ?? []);
+      const hasRowEvidence =
+        rowTokens.length > 0 &&
+        tagScan.rawRowScore >= 0.45 &&
+        evidence.matchedNonGenericCount >= 1 &&
+        (evidence.rowActiveLen < 2 || evidence.lineActiveLen < 2 || evidence.matchedCount >= 2);
       const tagRowAmbiguous =
-        Boolean(ordinalResult?.ambiguousRow) || (!ordinalMap && tagScan.tiedCount >= 2);
+        Boolean(ordinalResult?.ambiguousRow) ||
+        tagScan.tiedCount >= 2 ||
+        tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6;
       const tagExact = hasRowEvidence && !tagRowAmbiguous && !usedOutsideConstraint;
       return {
         line: bestLn,
@@ -5389,7 +5463,7 @@ export function refineInverseSyncTarget(
       pageLines = ordinalResult?.pageLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
       for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-        if (isPureMathDelimiterLine(lines[ln - 1] ?? '')) continue;
+        if (isNonBodyDisplayLine(lines[ln - 1] ?? '')) continue;
         rowScoreByLine.set(
           ln,
           scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75 +
