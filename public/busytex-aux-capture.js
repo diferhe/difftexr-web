@@ -17,23 +17,104 @@
 
   const FMT_CACHE_DIR = '/tmp/difftexr_fmt';
   const FMT_BUILD_DIR = '/tmp/difftexr_fmt_build';
+  const MAX_PREAMBLE_BYTES = 512 * 1024;
   const MAX_CACHED_FMTS = 3;
   const MAX_CACHED_FMT_TOTAL_BYTES = 20 * 1024 * 1024;
   const MAX_BLACKLISTED_KEYS = 64;
   const MAX_SEEN_KEYS = 64;
-  const VALID_FMT_KEY_RE = /^v1_[0-9a-f]{16}$/;
+  const VALID_FMT_KEY_RE = /^v[12]_[0-9a-f]{16}$/;
   const SAFE_JOB_STEM_RE = /^[A-Za-z0-9._-]{1,120}$/;
   const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
   const FNV1A_64_PRIME = 0x100000001b3n;
   const FNV1A_64_MASK = 0xffffffffffffffffn;
+
+  const NON_CONDITIONAL_IF_MACROS = new Set([
+    'iff',
+    'ifthenelse',
+    'iflanguage',
+    'ifpdfstringunicode',
+    'ifdef',
+    'ifundef',
+    'ifstrequal',
+    'ifstrempty',
+    'ifblank',
+    'ifcsdef',
+    'ifcsundef',
+    'ifcsvoid',
+    'ifnumcomp',
+    'ifnumequal',
+    'ifnumgreater',
+    'ifnumless',
+    'ifdimcomp',
+    'ifdimequal',
+    'ifdimgreater',
+    'ifdimless',
+    'ifboolexpr',
+    'ifbool',
+    'iftoggle',
+    'ifpatchable',
+    'ifempty',
+    'ifnotempty',
+    'ifnotblank',
+    'ifdefvoid',
+    'ifdefmacro',
+    'ifdefstring',
+    'ifdefequal',
+    'ifdefstrequal',
+    'ifcsequal',
+    'ifcsstring',
+    'ifpackagewith',
+    'ifclasswith',
+    'ifclassloaded',
+    'ifpackageloaded',
+  ]);
+  const SKIP1_DEF_MACROS = new Set([
+    'newif',
+    'def',
+    'edef',
+    'gdef',
+    'xdef',
+    'newcommand',
+    'renewcommand',
+    'providecommand',
+    'DeclareRobustCommand',
+    'DeclareDocumentCommand',
+    'ProvideDocumentCommand',
+    'RenewDocumentCommand',
+  ]);
+  const SKIP2_DEF_MACROS = new Set(['let', 'futurelet']);
+  const DEPTH0_FORBIDDEN_MACROS = new Set([
+    'includegraphics',
+    'pgfdeclareimage',
+    'sbox',
+    'savebox',
+    'setbox',
+    'special',
+  ]);
+  const UNSAFE_SHARED_PATTERNS = [
+    /\\begin\s*\{filecontents\*?\}/,
+    /\\(?:openout|closeout|write18|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)\b/,
+    /\\immediate\s*\\write\b/,
+    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdfpageattr|pdfpagesattr|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfoutline|pdfthread|pdfmapfile|pdfmapline|pdfcolorstackinit)\b/,
+  ];
+  const UNSAFE_PREAMBLE_EXTRA_PATTERNS = [
+    /\\endinput\b/,
+    /\\end\s*\{document\}/,
+    /\\(?:MakeOther|MakePercentIgnore|MakePercentComment|obeylines|obeyspaces)\b/,
+  ];
+  const CATCODE_AT_TARGET_RE = /^\s*(?:`\\?@|64(?![0-9])|"40(?![0-9A-Fa-f])|'100(?![0-7]))/;
+  const INCOMPLETE_DUMP_RE = /\(\\end occurred (?:when|inside)/i;
+  const LOG_FILE_EXT_RE =
+    /\.(?:tex|ltx|bib|bbl|sty|cls|clo|def|cfg|fd|aux|bbl|out|toc|lof|lot|nav|snm|idx|ind|png|jpe?g|pdf)$/i;
+
   const EXTRA_RERUN_PATTERNS = [
     /No file [^\s)]+\.(?:bbl|toc|lof|lot|out|nav|snm|vrb)\b/i,
     /Table widths have changed/i,
     /Please \(re\)run/i,
     /There were undefined citations/i,
     /Citation [`'"]?[^\n`'"\]]+[`'"]?(?: on page \d+)? undefined/i,
+    /Package rerunfilecheck Warning:/i,
   ];
-  const TRIVIAL_AUX_LINE_RE = /^(?:\\relax|\\gdef\s*\\@abspage@last\{\d+\})\s*$/;
   const FORMAT_ERROR_RE =
     /Fatal format file error|I'm stymied|can't find the format|doesn't match the pool|format file .* (?:error|corrupt)/i;
 
@@ -83,6 +164,21 @@
     }
     if (segments.length === 0) return null;
     return segments.join('/');
+  }
+
+  function normalizeLookupRelPath(raw) {
+    if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
+    const parts = String(raw).replace(/\\/g, '/').split('/');
+    const stack = [];
+    for (const part of parts) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (stack.length > 0) stack.pop();
+        continue;
+      }
+      stack.push(part);
+    }
+    return stack.length > 0 ? stack.join('/') : null;
   }
 
   function extractMainStem(mainTexPath) {
@@ -313,19 +409,17 @@
     return hash.toString(16).padStart(16, '0');
   }
 
-  function computeContentHash(contents) {
-    if (typeof contents === 'string') {
+  function fnv1a64Hex(input) {
+    if (typeof input === 'string') {
       const bytes = utf8Encoder
-        ? utf8Encoder.encode(contents)
-        : Uint8Array.from(contents, (c) => c.charCodeAt(0) & 0xff);
+        ? utf8Encoder.encode(input)
+        : Uint8Array.from(input, (c) => c.charCodeAt(0) & 0xff);
       return fnv1a64HexBytes(bytes);
     }
-    if (ArrayBuffer.isView(contents)) {
-      return fnv1a64HexBytes(
-        new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength),
-      );
+    if (ArrayBuffer.isView(input)) {
+      return fnv1a64HexBytes(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
     }
-    return '';
+    return fnv1a64HexBytes(new Uint8Array(0));
   }
 
   function contentToString(contents) {
@@ -370,6 +464,709 @@
     return true;
   }
 
+  function isAsciiLetter(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  function isWhitespace(code) {
+    return code === 32 || code === 9 || code === 10 || code === 13;
+  }
+
+  function isHorizontalWhitespace(code) {
+    return code === 32 || code === 9;
+  }
+
+  function stripTexLineComments(texSource) {
+    const lines = String(texSource || '').split(/\r\n|\r|\n/);
+    const stripped = [];
+    for (const line of lines) {
+      let commentIdx = -1;
+      for (let i = 0; i < line.length; i++) {
+        if (line.charCodeAt(i) === 37 /* '%' */) {
+          let backslashes = 0;
+          let j = i - 1;
+          while (j >= 0 && line.charCodeAt(j) === 92 /* '\\' */) {
+            backslashes += 1;
+            j -= 1;
+          }
+          if ((backslashes & 1) === 0) {
+            commentIdx = i;
+            break;
+          }
+        }
+      }
+      stripped.push(commentIdx === -1 ? line : line.slice(0, commentIdx));
+    }
+    return stripped.join('\n');
+  }
+
+  function skipWhitespaceAndComments(src, idx) {
+    let pos = idx;
+    while (pos < src.length) {
+      const ch = src.charCodeAt(pos);
+      if (isWhitespace(ch)) {
+        pos += 1;
+        continue;
+      }
+      if (ch === 37 /* '%' */) {
+        while (pos < src.length) {
+          const c = src.charCodeAt(pos);
+          pos += 1;
+          if (c === 10 /* '\n' */) break;
+          if (c === 13 /* '\r' */) {
+            if (pos < src.length && src.charCodeAt(pos) === 10) pos += 1;
+            break;
+          }
+        }
+        continue;
+      }
+      break;
+    }
+    return pos;
+  }
+
+  function skipVerbSpan(src, afterVerb) {
+    let pos = afterVerb;
+    if (pos < src.length && src.charCodeAt(pos) === 42 /* '*' */) {
+      pos += 1;
+    }
+    if (pos >= src.length) return pos;
+    const delim = src.charCodeAt(pos);
+    if (delim === 10 || delim === 13) return pos;
+    pos += 1;
+    while (pos < src.length) {
+      const c = src.charCodeAt(pos);
+      if (c === delim) {
+        return pos + 1;
+      }
+      if (c === 10 || c === 13) {
+        return pos;
+      }
+      pos += 1;
+    }
+    return pos;
+  }
+
+  function parseBracedGroupWord(src, idx) {
+    let pos = skipWhitespaceAndComments(src, idx);
+    if (pos >= src.length || src.charCodeAt(pos) !== 123 /* '{' */) {
+      return null;
+    }
+    pos = skipWhitespaceAndComments(src, pos + 1);
+    const nameStart = pos;
+    while (pos < src.length) {
+      const c = src.charCodeAt(pos);
+      if (isWhitespace(c) || c === 125 /* '}' */ || c === 37 /* '%' */) break;
+      pos += 1;
+    }
+    const name = src.slice(nameStart, pos);
+    if (!name) return null;
+    pos = skipWhitespaceAndComments(src, pos);
+    if (pos >= src.length || src.charCodeAt(pos) !== 125 /* '}' */) {
+      return null;
+    }
+    return { name, end: pos + 1 };
+  }
+
+  function isLineAnchoredEndComment(src, endIdx, afterBraceIdx) {
+    let p = endIdx - 1;
+    while (p >= 0) {
+      const c = src.charCodeAt(p);
+      if (c === 10 || c === 13) break;
+      if (!isHorizontalWhitespace(c)) return null;
+      p -= 1;
+    }
+    let q = afterBraceIdx;
+    while (q < src.length) {
+      const c = src.charCodeAt(q);
+      if (c === 10 || c === 13) {
+        if (c === 13 && q + 1 < src.length && src.charCodeAt(q + 1) === 10) {
+          return q + 2;
+        }
+        return q + 1;
+      }
+      if (!isHorizontalWhitespace(c)) return null;
+      q += 1;
+    }
+    return q;
+  }
+
+  function findMatchingEndEnv(src, fromIdx, envName, maxScanOffset = Infinity) {
+    let pos = fromIdx;
+    const limit = Math.min(src.length, maxScanOffset);
+    while (pos < limit) {
+      const idx = src.indexOf('\\end', pos);
+      if (idx === -1 || idx >= limit) {
+        return maxScanOffset < src.length && src.length > maxScanOffset ? limit + 1 : src.length;
+      }
+
+      if (envName === 'comment') {
+        const afterCmd = idx + 4;
+        if (afterCmd < src.length && isAsciiLetter(src.charCodeAt(afterCmd))) {
+          pos = afterCmd;
+          continue;
+        }
+        const parsed = parseBracedGroupWord(src, afterCmd);
+        if (parsed && parsed.name === 'comment') {
+          const anchoredEnd = isLineAnchoredEndComment(src, idx, parsed.end);
+          if (anchoredEnd !== null) {
+            return anchoredEnd;
+          }
+        }
+        pos = afterCmd;
+        continue;
+      }
+
+      let backslashes = 0;
+      let b = idx - 1;
+      while (b >= 0 && src.charCodeAt(b) === 92 /* '\\' */) {
+        backslashes += 1;
+        b -= 1;
+      }
+      if ((backslashes & 1) === 1) {
+        pos = idx + 4;
+        continue;
+      }
+
+      const afterCmd = idx + 4;
+      if (afterCmd < src.length && isAsciiLetter(src.charCodeAt(afterCmd))) {
+        pos = afterCmd;
+        continue;
+      }
+
+      const parsed = parseBracedGroupWord(src, afterCmd);
+      if (parsed && parsed.name === envName) {
+        return parsed.end;
+      }
+      pos = afterCmd;
+    }
+    return maxScanOffset < src.length && src.length > maxScanOffset ? limit + 1 : src.length;
+  }
+
+  function findDocumentBeginOffset(texSource, maxScanOffset = Infinity) {
+    if (!texSource) return -1;
+
+    let depth = 0;
+    let ifDepth = 0;
+    let atLetter = false;
+    let skipTokens = 0;
+    let skipEquals = false;
+    let i = 0;
+    const len = texSource.length;
+    const scanLimit = Number.isFinite(maxScanOffset) ? Math.min(len, maxScanOffset) : len;
+
+    while (i < len) {
+      if (i > scanLimit) {
+        return -1;
+      }
+      const ch = texSource.charCodeAt(i);
+
+      if (ch === 37 /* '%' */) {
+        while (i < len && texSource.charCodeAt(i) !== 10 && texSource.charCodeAt(i) !== 13) {
+          i += 1;
+        }
+        continue;
+      }
+
+      if (isWhitespace(ch)) {
+        i += 1;
+        continue;
+      }
+
+      if (ch === 123 /* '{' */) {
+        skipTokens = 0;
+        skipEquals = false;
+        depth += 1;
+        i += 1;
+        continue;
+      }
+
+      if (ch === 125 /* '}' */) {
+        skipTokens = 0;
+        skipEquals = false;
+        if (depth > 0) depth -= 1;
+        i += 1;
+        continue;
+      }
+
+      if (ch === 92 /* '\\' */) {
+        if (i + 1 >= len) break;
+        const next = texSource.charCodeAt(i + 1);
+        const isCmdStart = isAsciiLetter(next) || (atLetter && next === 64 /* '@' */);
+
+        if (!isCmdStart) {
+          if (depth === 0 && skipTokens > 0) {
+            skipTokens -= 1;
+            skipEquals = skipTokens === 1 && skipEquals;
+          }
+          i += 2;
+          continue;
+        }
+
+        const cmdStart = i + 1;
+        let cmdEnd = cmdStart;
+        while (cmdEnd < len) {
+          const c = texSource.charCodeAt(cmdEnd);
+          if (!isAsciiLetter(c) && !(atLetter && c === 64 /* '@' */)) break;
+          cmdEnd += 1;
+        }
+        const cmd = texSource.slice(cmdStart, cmdEnd);
+
+        if (cmd === 'verb') {
+          skipTokens = 0;
+          skipEquals = false;
+          i = skipVerbSpan(texSource, cmdEnd);
+          continue;
+        }
+
+        if (depth === 0 && skipTokens > 0) {
+          skipTokens -= 1;
+          if (skipTokens === 0) skipEquals = false;
+          i = cmdEnd;
+          continue;
+        }
+
+        if (cmd === 'begin') {
+          const env = parseBracedGroupWord(texSource, cmdEnd);
+          if (env) {
+            if (env.name === 'document' && depth === 0) {
+              if (ifDepth === 0) {
+                return i;
+              }
+              i = env.end;
+              continue;
+            }
+            if (
+              depth === 0 &&
+              (env.name === 'comment' || env.name === 'verbatim' || env.name === 'verbatim*')
+            ) {
+              i = findMatchingEndEnv(texSource, env.end, env.name, maxScanOffset);
+              continue;
+            }
+          }
+        }
+
+        if (depth === 0) {
+          if (cmd === 'makeatletter') {
+            atLetter = true;
+          } else if (cmd === 'makeatother') {
+            atLetter = false;
+          } else if (SKIP2_DEF_MACROS.has(cmd)) {
+            skipTokens = 2;
+            skipEquals = true;
+          } else if (SKIP1_DEF_MACROS.has(cmd)) {
+            skipTokens = 1;
+            skipEquals = false;
+          } else if (cmd === 'fi') {
+            if (ifDepth === 0) return -1;
+            ifDepth -= 1;
+          } else if (cmd === 'else' || cmd === 'or') {
+            if (ifDepth === 0) return -1;
+          } else if (cmd.startsWith('if') && !NON_CONDITIONAL_IF_MACROS.has(cmd)) {
+            ifDepth += 1;
+            if (cmd === 'ifdefined') {
+              skipTokens = 1;
+            } else if (cmd === 'ifx') {
+              skipTokens = 2;
+            }
+          }
+        }
+
+        i = cmdEnd;
+        continue;
+      }
+
+      if (depth === 0 && skipTokens > 0) {
+        if (skipEquals && ch === 61 /* '=' */) {
+          skipEquals = false;
+        } else {
+          skipTokens -= 1;
+          if (skipTokens === 0) skipEquals = false;
+        }
+      }
+
+      i += 1;
+    }
+
+    return -1;
+  }
+
+  function hasUnsafeCatcodeMutation(cleanText) {
+    const catcodeRe = /\\catcode(?![A-Za-z@])/g;
+    let m;
+    while ((m = catcodeRe.exec(cleanText)) !== null) {
+      const rest = cleanText.slice(m.index + m[0].length);
+      if (!CATCODE_AT_TARGET_RE.test(rest)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasForbiddenDepth0Construct(cleanText, checkBracesAndExplSyntax) {
+    let depth = 0;
+    let explSyntaxDepth = 0;
+    let i = 0;
+    const len = cleanText.length;
+
+    while (i < len) {
+      const ch = cleanText.charCodeAt(i);
+      if (ch === 123 /* '{' */) {
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === 125 /* '}' */) {
+        if (depth > 0) depth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === 92 /* '\\' */) {
+        if (i + 1 >= len) break;
+        const next = cleanText.charCodeAt(i + 1);
+        if (!isAsciiLetter(next) && next !== 64 /* '@' */) {
+          i += 2;
+          continue;
+        }
+        const cmdStart = i + 1;
+        let cmdEnd = cmdStart;
+        while (cmdEnd < len) {
+          const c = cleanText.charCodeAt(cmdEnd);
+          if (!isAsciiLetter(c) && c !== 64 /* '@' */) break;
+          cmdEnd += 1;
+        }
+        const cmd = cleanText.slice(cmdStart, cmdEnd);
+        if (cmd === 'verb') {
+          i = skipVerbSpan(cleanText, cmdEnd);
+          continue;
+        }
+        if (cmd === 'begin') {
+          const env = parseBracedGroupWord(cleanText, cmdEnd);
+          if (env && (env.name === 'comment' || env.name === 'verbatim' || env.name === 'verbatim*')) {
+            i = findMatchingEndEnv(cleanText, env.end, env.name);
+            continue;
+          }
+        }
+        if (depth === 0) {
+          if (DEPTH0_FORBIDDEN_MACROS.has(cmd)) {
+            return true;
+          }
+          if (checkBracesAndExplSyntax) {
+            if (cmd === 'ExplSyntaxOn') {
+              explSyntaxDepth += 1;
+            } else if (cmd === 'ExplSyntaxOff' && explSyntaxDepth > 0) {
+              explSyntaxDepth -= 1;
+            }
+          }
+        }
+        i = cmdEnd;
+        continue;
+      }
+      i += 1;
+    }
+
+    if (checkBracesAndExplSyntax && (depth !== 0 || explSyntaxDepth !== 0)) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasUnsafePreambleConstruct(preambleText) {
+    if (!preambleText || preambleText.length > MAX_PREAMBLE_BYTES) {
+      return true;
+    }
+    if (utf8Encoder && utf8Encoder.encode(preambleText).byteLength > MAX_PREAMBLE_BYTES) {
+      return true;
+    }
+
+    const clean = stripTexLineComments(preambleText);
+    if (!/\\document(?:class|style)\b/.test(clean)) {
+      return true;
+    }
+
+    for (const re of UNSAFE_SHARED_PATTERNS) {
+      if (re.test(clean)) return true;
+    }
+    for (const re of UNSAFE_PREAMBLE_EXTRA_PATTERNS) {
+      if (re.test(clean)) return true;
+    }
+    if (hasUnsafeCatcodeMutation(clean)) {
+      return true;
+    }
+
+    return hasForbiddenDepth0Construct(clean, true);
+  }
+
+  function isUnsafeLoadedDependencyContent(text) {
+    if (typeof text !== 'string') return false;
+    const clean = stripTexLineComments(text);
+    for (const re of UNSAFE_SHARED_PATTERNS) {
+      if (re.test(clean)) return true;
+    }
+    if (hasUnsafeCatcodeMutation(clean)) {
+      return true;
+    }
+    return hasForbiddenDepth0Construct(clean, false);
+  }
+
+  function dirnameOf(normPath) {
+    const idx = normPath.lastIndexOf('/');
+    return idx === -1 ? '' : normPath.slice(0, idx);
+  }
+
+  function extractPrecompiledPreamblePlan(texSource, mainTexPath = 'diff.tex', driver = 'pdftex_bibtex8') {
+    if (driver !== 'pdftex_bibtex8' || typeof texSource !== 'string' || !texSource) {
+      return null;
+    }
+
+    const normMain = normalizeLookupRelPath(mainTexPath) || 'diff.tex';
+    const mainDir = dirnameOf(normMain);
+    const baseName = normMain.slice(normMain.lastIndexOf('/') + 1);
+    const jobStem = baseName.replace(/\.(?:tex|ltx)$/i, '');
+    if (!SAFE_JOB_STEM_RE.test(jobStem)) {
+      return null;
+    }
+
+    const beginOffset = findDocumentBeginOffset(texSource, MAX_PREAMBLE_BYTES);
+    if (beginOffset <= 0) {
+      return null;
+    }
+
+    const preambleText = texSource.slice(0, beginOffset);
+    if (hasUnsafePreambleConstruct(preambleText)) {
+      return null;
+    }
+
+    const prefixNewlines = (preambleText.match(/\r\n|\r|\n/g) || []).length;
+    const paddedBody = '%\n'.repeat(prefixNewlines) + texSource.slice(beginOffset);
+    const preamblePayload = [
+      'v2',
+      driver,
+      mainDir,
+      jobStem,
+      String(preambleText.length),
+      preambleText,
+    ].join('\0');
+
+    return {
+      preambleHash: fnv1a64Hex(preamblePayload),
+      preambleText,
+      paddedBody,
+      jobStem,
+      prefixNewlines,
+      normMain,
+    };
+  }
+
+  function resolveAbsPath(baseDir, rawPath) {
+    if (!rawPath) return null;
+    const clean = String(rawPath).replace(/\r$/, '').replace(/\\/g, '/');
+    if (!clean) return null;
+    const combined = clean.startsWith('/') ? clean : `${baseDir || '/'}/${clean}`;
+    const stack = [];
+    for (const seg of combined.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (stack.length > 0) stack.pop();
+        continue;
+      }
+      stack.push(seg);
+    }
+    return '/' + stack.join('/');
+  }
+
+  function parseFlsRecorder(flsText, projectDir, sourceDir, buildSubDir, preFile, jobStem) {
+    if (!flsText || typeof flsText !== 'string') {
+      return { ok: false, reason: 'missing_fls', projectInputs: [] };
+    }
+
+    const normProjectDir = resolveAbsPath('/', projectDir) || '/';
+    const normSourceDir = resolveAbsPath('/', sourceDir) || normProjectDir;
+    const normBuildSubDir = resolveAbsPath('/', buildSubDir) || '/tmp/difftexr_fmt_build';
+    const normPreFile = resolveAbsPath('/', preFile) || '';
+    const projectPrefix = normProjectDir === '/' ? '/' : `${normProjectDir}/`;
+    const buildPrefix = normBuildSubDir === '/' ? '/' : `${normBuildSubDir}/`;
+
+    const allowedOutputs = new Set([
+      `${normBuildSubDir}/${jobStem}.fmt`,
+      `${normBuildSubDir}/${jobStem}.log`,
+      `${normBuildSubDir}/${jobStem}.fls`,
+    ]);
+
+    let pwd = normSourceDir;
+    let sawPreFile = false;
+    const projectInputs = new Set();
+
+    for (const rawLine of flsText.split(/\r\n|\r|\n/)) {
+      const line = rawLine.replace(/\r$/, '');
+      if (!line) continue;
+
+      if (line.startsWith('PWD ')) {
+        const resolved = resolveAbsPath('/', line.slice(4));
+        if (resolved) pwd = resolved;
+        continue;
+      }
+
+      if (line.startsWith('OUTPUT ')) {
+        const abs = resolveAbsPath(pwd, line.slice(7));
+        if (!abs || !allowedOutputs.has(abs)) {
+          return {
+            ok: false,
+            reason: 'unexpected_output',
+            path: abs || line.slice(7),
+            projectInputs: [],
+          };
+        }
+        continue;
+      }
+
+      if (line.startsWith('INPUT ')) {
+        const abs = resolveAbsPath(pwd, line.slice(6));
+        if (!abs) continue;
+        if (abs === normPreFile) {
+          sawPreFile = true;
+          continue;
+        }
+        if (abs.startsWith(buildPrefix)) {
+          continue;
+        }
+        if (abs.startsWith('/texlive/') || abs.startsWith('/texmf/')) {
+          continue;
+        }
+        if (abs.startsWith(projectPrefix)) {
+          const rel = normalizeLookupRelPath(abs.slice(projectPrefix.length));
+          if (rel) {
+            projectInputs.add(rel);
+          }
+          continue;
+        }
+        return {
+          ok: false,
+          reason: 'external_input',
+          path: abs,
+          projectInputs: [],
+        };
+      }
+    }
+
+    if (!sawPreFile) {
+      return {
+        ok: false,
+        reason: 'missing_pre_input',
+        projectInputs: [],
+      };
+    }
+
+    return {
+      ok: true,
+      projectInputs: Array.from(projectInputs).sort(),
+    };
+  }
+
+  function scanLogFileStack(line, stack, preFileAbs, texPath) {
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === '(') {
+        const rest = line.slice(i + 1);
+        let token = '';
+        let consumed = 1;
+        if (rest.startsWith('"')) {
+          const endQuote = rest.indexOf('"', 1);
+          if (endQuote > 1) {
+            token = rest.slice(1, endQuote);
+            consumed = endQuote + 2;
+          }
+        } else {
+          const m = /^([^\s()]+)/.exec(rest);
+          if (m) {
+            token = m[1];
+            consumed = 1 + token.length;
+          }
+        }
+
+        const isPreFile =
+          token === preFileAbs || (preFileAbs && token.endsWith('/' + preFileAbs.replace(/^\/+/, '')));
+        const looksLikeFile =
+          isPreFile ||
+          token.startsWith('/work/') ||
+          token.startsWith('/home/') ||
+          token.startsWith('/texlive/') ||
+          token.startsWith('/texmf/') ||
+          token.startsWith('./') ||
+          token.startsWith('../') ||
+          LOG_FILE_EXT_RE.test(token);
+
+        if (looksLikeFile) {
+          stack.push({
+            isFile: true,
+            label: isPreFile ? `./${texPath}` : token,
+          });
+          i += consumed;
+          continue;
+        }
+        stack.push({ isFile: false, label: null });
+        i += 1;
+        continue;
+      }
+      if (ch === ')') {
+        if (stack.length > 0) stack.pop();
+        i += 1;
+        continue;
+      }
+      i += 1;
+    }
+  }
+
+  function currentStackLabel(stack) {
+    for (let idx = stack.length - 1; idx >= 0; idx--) {
+      if (stack[idx].isFile && stack[idx].label) {
+        return stack[idx].label;
+      }
+    }
+    return null;
+  }
+
+  function extractPreambleWarningLog(builtLog, preFileAbs, texPath) {
+    if (!builtLog || typeof builtLog !== 'string') return '';
+    const dumpIdx = builtLog.indexOf('\nBeginning to dump on file ');
+    const relevant = dumpIdx === -1 ? builtLog : builtLog.slice(0, dumpIdx);
+    const lines = relevant.split(/\r\n|\r|\n/);
+    const stack = [];
+    const chunks = [];
+    const seen = new Set();
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const warnMatch = /^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/.exec(line);
+      if (warnMatch) {
+        const label = currentStackLabel(stack) || `./${texPath}`;
+        const warnLines = [line];
+        for (let j = i + 1; j < Math.min(lines.length, i + 8); j++) {
+          const next = lines[j];
+          if (/^\([a-zA-Z0-9_-]+\)\s+/.test(next) || /^\s{4,}\S/.test(next)) {
+            warnLines.push(next);
+            i = j;
+          } else {
+            break;
+          }
+        }
+        const body = warnLines.join('\n');
+        const dedupKey = `${label}\0${body}`;
+        if (!seen.has(dedupKey)) {
+          seen.add(dedupKey);
+          chunks.push(`(${label}\n${body}\n)`);
+        }
+        continue;
+      }
+      if (line.includes('(') || line.includes(')')) {
+        scanLogFileStack(line, stack, preFileAbs, texPath);
+      }
+    }
+
+    return chunks.join('\n');
+  }
+
   function unlinkSafe(FS, fullPath) {
     try {
       if (FS.analyzePath(fullPath).exists) {
@@ -377,6 +1174,29 @@
       }
     } catch {
       // ignore missing/unlinked paths
+    }
+  }
+
+  function removeRecursive(FS, PATH, targetPath) {
+    try {
+      const info = FS.analyzePath(targetPath);
+      if (!info || !info.exists) return;
+      const stat = typeof FS.lstat === 'function' ? FS.lstat(targetPath) : FS.stat(targetPath);
+      if (stat && FS.isDir(stat.mode)) {
+        if (typeof FS.readdir === 'function') {
+          for (const entry of FS.readdir(targetPath)) {
+            if (entry === '.' || entry === '..') continue;
+            removeRecursive(FS, PATH, PATH.join(targetPath, entry));
+          }
+        }
+        if (typeof FS.rmdir === 'function') {
+          FS.rmdir(targetPath);
+        }
+      } else {
+        FS.unlink(targetPath);
+      }
+    } catch {
+      // ignore cleanup errors on temporary scratch directories
     }
   }
 
@@ -393,12 +1213,34 @@
   }
 
   function resetWasmHeapFast(Module, memHeader) {
+    if (!Module || !Module.HEAPU8 || !memHeader) return;
     const heapLen = Module.HEAPU8.byteLength;
     const headerLen = memHeader.byteLength;
     if (heapLen > headerLen) {
       Module.HEAPU8.fill(0, headerLen);
     }
     Module.HEAPU8.set(heapLen >= headerLen ? memHeader : memHeader.subarray(0, heapLen));
+  }
+
+  function callAppletSafe(pipeline, Module, memHeader, cmd, doPrint) {
+    let trap = false;
+    try {
+      return Module.callMainWithRedirects([...cmd], doPrint);
+    } catch (err) {
+      const recoverable = Boolean(err && typeof err === 'object' && err.name === 'ExitStatus');
+      trap = !recoverable;
+      throw err;
+    } finally {
+      if (trap) {
+        pristineMemHeaders.delete(Module);
+        moduleFmtStates.delete(Module);
+        if (pipeline.Module) {
+          pipeline.Module = null;
+        }
+      } else {
+        resetWasmHeapFast(Module, memHeader);
+      }
+    }
   }
 
   function getModuleFmtState(Module) {
@@ -473,7 +1315,41 @@
     );
   }
 
-  function stageProjectFiles(pipeline, FS, PATH, projectFiles, sourceDir, mainTexPath, mainContentOverride) {
+  function buildProjectFileLookup(files) {
+    const fileMap = new Map();
+    const sortedFiles = [...files].sort((lhs, rhs) =>
+      lhs.path < rhs.path ? -1 : lhs.path > rhs.path ? 1 : 0,
+    );
+    for (const file of sortedFiles) {
+      if (!file || typeof file.path !== 'string') continue;
+      const norm = normalizeLookupRelPath(file.path);
+      if (!norm) continue;
+      fileMap.set(norm, file);
+    }
+    return { sortedFiles, fileMap };
+  }
+
+  function computeProjectPathSetHash(sortedFiles, normMainTexPath) {
+    const paths = [];
+    for (const file of sortedFiles) {
+      if (!file || typeof file.path !== 'string' || file.contents == null) continue;
+      const norm = normalizeLookupRelPath(file.path);
+      if (!norm || norm === normMainTexPath || CACHEABLE_AUX_RE.test(norm)) continue;
+      paths.push(norm);
+    }
+    paths.sort();
+    return fnv1a64Hex(paths.join('\0'));
+  }
+
+  function stageProjectFiles(
+    pipeline,
+    FS,
+    PATH,
+    sortedFiles,
+    sourceDir,
+    mainTexPath,
+    mainContentOverride,
+  ) {
     const rootInfo = FS.analyzePath(pipeline.project_dir);
     if (
       rootInfo &&
@@ -486,7 +1362,6 @@
     }
     FS.mount(FS.filesystems.MEMFS, {}, pipeline.project_dir);
 
-    const sortedFiles = [...projectFiles].sort((lhs, rhs) => (lhs.path < rhs.path ? -1 : lhs.path > rhs.path ? 1 : 0));
     const dirs = new Set(['/', pipeline.project_dir]);
     let replacedMain = false;
 
@@ -521,12 +1396,13 @@
     const verboseInfo = pipeline.constructor.VerboseInfo || 'info';
     const verboseDebug = pipeline.constructor.VerboseDebug || 'debug';
     const verboseSilent = pipeline.constructor.VerboseSilent || 'silent';
-    const { exit_code, stdout, stderr } = Module.callMainWithRedirects(
-      [...cmd],
+    const { exit_code, stdout, stderr } = callAppletSafe(
+      pipeline,
+      Module,
+      memHeader,
+      cmd,
       verbose != verboseSilent,
     );
-
-    resetWasmHeapFast(Module, memHeader);
 
     pipeline.print('$ echo $?');
     pipeline.print(`${exit_code}\n`);
@@ -569,30 +1445,52 @@
     return map;
   }
 
-  function snapshotConvergenceAux(FS, PATH, root, rootPrefix, sourceDir, cleanDir, rec, stem) {
+  function snapshotConvergenceAux(FS, PATH, root, sourceDir, cleanDir, rec, stem) {
     const map = new Map();
+    let complete = true;
 
     const tryAdd = (fullPath, relRaw) => {
       const norm = normalizeAuxRelPath(relRaw);
       if (!norm || !CONV_AUX_RE.test(norm) || map.has(norm)) return;
+      let exists = false;
       try {
-        if (!FS.analyzePath(fullPath).exists) return;
-        const stat = typeof FS.lstat === 'function' ? FS.lstat(fullPath) : FS.stat(fullPath);
-        if (!stat) return;
-        if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) return;
-        if (FS.isDir(stat.mode)) return;
-        if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) return;
-        const raw = FS.readFile(fullPath, { encoding: 'binary' });
-        if (raw && typeof raw.byteLength === 'number') {
-          const u8 = ArrayBuffer.isView(raw)
-            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-            : null;
-          if (u8) {
-            map.set(norm, new Uint8Array(u8));
-          }
-        }
+        exists = Boolean(FS.analyzePath(fullPath).exists);
       } catch {
-        // ignore missing or unreadable files during snapshot
+        complete = false;
+        return;
+      }
+      if (!exists) return;
+
+      try {
+        const stat = typeof FS.lstat === 'function' ? FS.lstat(fullPath) : FS.stat(fullPath);
+        if (!stat) {
+          complete = false;
+          return;
+        }
+        if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
+          complete = false;
+          return;
+        }
+        if (FS.isDir(stat.mode)) return;
+        if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
+          complete = false;
+          return;
+        }
+        const raw = FS.readFile(fullPath, { encoding: 'binary' });
+        if (!raw || typeof raw.byteLength !== 'number') {
+          complete = false;
+          return;
+        }
+        const u8 = ArrayBuffer.isView(raw)
+          ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+          : null;
+        if (!u8) {
+          complete = false;
+          return;
+        }
+        map.set(norm, new Uint8Array(u8));
+      } catch {
+        complete = false;
       }
     };
 
@@ -607,6 +1505,7 @@
         rootInfo = FS.analyzePath(root);
       } catch {
         rootInfo = null;
+        complete = false;
       }
       const rootMount =
         rootInfo && rootInfo.object && rootInfo.object.mount ? rootInfo.object.mount : null;
@@ -614,24 +1513,78 @@
         const node = derefEntry(entry);
         if (!node) continue;
         const resolved = resolveNodeRelPath(FS, node, root, rootMount);
-        if (resolved.tooDeep || !resolved.path || !CONV_AUX_RE.test(resolved.path)) {
+        if (resolved.tooDeep) {
+          complete = false;
+          continue;
+        }
+        if (!resolved.path || !CONV_AUX_RE.test(resolved.path)) {
           continue;
         }
         tryAdd(PATH.join(root, resolved.path), resolved.path);
       }
-    } else if (typeof FS.readdir === 'function') {
-      try {
-        for (const name of FS.readdir(sourceDir)) {
-          if (name === '.' || name === '..' || !CONV_AUX_RE.test(name)) continue;
-          const rel = cleanDir ? `${cleanDir}/${name}` : name;
-          tryAdd(PATH.join(sourceDir, name), rel);
+    } else {
+      if (rec && rec.overflow) {
+        complete = false;
+      }
+      if (typeof FS.readdir === 'function') {
+        const rootPrefix = root === '/' ? '/' : `${root}/`;
+        let visits = 0;
+
+        function walkAux(dir, depth) {
+          if (depth > MAX_DEPTH || visits >= DEFAULT_MAX_VISITS) {
+            complete = false;
+            return;
+          }
+          let entries;
+          try {
+            entries = FS.readdir(dir);
+          } catch {
+            complete = false;
+            return;
+          }
+          for (const name of entries) {
+            if (name === '.' || name === '..') continue;
+            if (visits >= DEFAULT_MAX_VISITS) {
+              complete = false;
+              return;
+            }
+            visits += 1;
+            const full = PATH.join(dir, name);
+            let stat;
+            try {
+              stat = typeof FS.lstat === 'function' ? FS.lstat(full) : FS.stat(full);
+            } catch {
+              complete = false;
+              continue;
+            }
+            if (!stat) {
+              complete = false;
+              continue;
+            }
+            if (typeof FS.isLink === 'function' && FS.isLink(stat.mode)) {
+              complete = false;
+              continue;
+            }
+            if (FS.isDir(stat.mode)) {
+              walkAux(full, depth + 1);
+              continue;
+            }
+            if (typeof FS.isFile === 'function' && !FS.isFile(stat.mode)) {
+              continue;
+            }
+            if (!CONV_AUX_RE.test(name)) continue;
+            const rel = full.startsWith(rootPrefix) ? full.slice(rootPrefix.length) : full;
+            tryAdd(full, rel);
+          }
         }
-      } catch {
-        // ignore readdir failures
+
+        walkAux(root, 0);
+      } else {
+        complete = false;
       }
     }
 
-    return map;
+    return { map, complete };
   }
 
   function auxSnapshotsEqual(a, b) {
@@ -647,45 +1600,10 @@
 
   function needsRerunFromLog(pipeline, logText) {
     if (!logText) return false;
-    if (pipeline.rerun_patterns.some((p) => logText.includes(p))) {
+    if (pipeline.rerun_patterns.some((p) => p !== 'rerunfilecheck' && logText.includes(p))) {
       return true;
     }
     return EXTRA_RERUN_PATTERNS.some((re) => re.test(logText));
-  }
-
-  function firstPassAuxRequiresRerun(beforeMap, afterMap, mainAuxRel, fullMainSourceText) {
-    if (beforeMap.size > 0) {
-      return !auxSnapshotsEqual(beforeMap, afterMap);
-    }
-    if (afterMap.size === 0) {
-      return false;
-    }
-    for (const [rel] of afterMap) {
-      if (rel !== mainAuxRel) {
-        return true;
-      }
-    }
-    const allowWritefileToc = !/\\tableofcontents\b/.test(fullMainSourceText);
-    const allowWritefileLof = !/\\listoffigures\b/.test(fullMainSourceText);
-    const allowWritefileLot = !/\\listoftables\b/.test(fullMainSourceText);
-
-    const bytes = afterMap.get(mainAuxRel);
-    if (bytes) {
-      const text = decodeUtf8(bytes);
-      for (const rawLine of text.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
-        if (TRIVIAL_AUX_LINE_RE.test(trimmed)) continue;
-        if (allowWritefileToc && trimmed.startsWith('\\@writefile{toc}')) continue;
-        if (allowWritefileLof && trimmed.startsWith('\\@writefile{lof}')) continue;
-        if (allowWritefileLot && trimmed.startsWith('\\@writefile{lot}')) continue;
-        return true;
-      }
-    }
-    if (/\\PreviousTotalPages\b|\\@abspage@last\b/.test(fullMainSourceText)) {
-      return true;
-    }
-    return false;
   }
 
   function isLikelyFormatError(logs, texPath, mainTexPath, missingPdf = false) {
@@ -722,6 +1640,19 @@
     return false;
   }
 
+  function validateCachedEntryDependencies(entry, fileMap) {
+    if (!entry || !Array.isArray(entry.recordedInputs)) return false;
+    for (const dep of entry.recordedInputs) {
+      const cur = fileMap.get(dep.relPath);
+      if (!cur || cur.contents == null) return false;
+      const curBytes = contentToBytes(cur.contents);
+      if (curBytes.byteLength !== dep.byteLength || fnv1a64HexBytes(curBytes) !== dep.hash) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function buildPrecompiledFmt(
     pipeline,
     Module,
@@ -729,65 +1660,118 @@
     PATH,
     memHeader,
     fmtState,
+    cacheKey,
     plan,
-    files,
+    sortedFiles,
+    fileMap,
+    projectPathSetHash,
     sourceDir,
     mainTexPath,
+    texPath,
   ) {
     const baseFmtNoExt = String(pipeline.fmt.pdftex).replace(/\.fmt$/, '');
     const buildDirs = new Set(['/']);
-    pipeline.mkdir_p(FS, PATH, FMT_BUILD_DIR, buildDirs);
+    const buildSeq = ++fmtState.buildSeq;
+    const buildSubDir = `${FMT_BUILD_DIR}/b_${buildSeq}`;
+    pipeline.mkdir_p(FS, PATH, buildSubDir, buildDirs);
     pipeline.mkdir_p(FS, PATH, FMT_CACHE_DIR, buildDirs);
 
-    const preFile = `${FMT_BUILD_DIR}/pre_${++fmtState.buildSeq}.tex`;
-    const builtFmtPath = `${FMT_BUILD_DIR}/${plan.jobStem}.fmt`;
-    const builtLogPath = `${FMT_BUILD_DIR}/${plan.jobStem}.log`;
-    const builtAuxPath = `${FMT_BUILD_DIR}/${plan.jobStem}.aux`;
-    const builtFlsPath = `${FMT_BUILD_DIR}/${plan.jobStem}.fls`;
+    const preFile = `${buildSubDir}/pre.tex`;
+    const builtFmtPath = `${buildSubDir}/${plan.jobStem}.fmt`;
+    const builtLogPath = `${buildSubDir}/${plan.jobStem}.log`;
+    const builtFlsPath = `${buildSubDir}/${plan.jobStem}.fls`;
 
     try {
-      stageProjectFiles(pipeline, FS, PATH, files, sourceDir, mainTexPath, null);
-      unlinkSafe(FS, builtFmtPath);
-      unlinkSafe(FS, builtLogPath);
-      unlinkSafe(FS, builtAuxPath);
-      unlinkSafe(FS, builtFlsPath);
+      stageProjectFiles(pipeline, FS, PATH, sortedFiles, sourceDir, mainTexPath, null);
       FS.writeFile(preFile, `${plan.preambleText}\n\\dump\n`);
 
       const iniCmd = [
         'pdftex',
         '-ini',
+        '-recorder',
         '--no-shell-escape',
         '--interaction=nonstopmode',
         '--halt-on-error',
-        `--output-directory=${FMT_BUILD_DIR}`,
+        `--output-directory=${buildSubDir}`,
         `--jobname=${plan.jobStem}`,
         `&${baseFmtNoExt}`,
         preFile,
       ];
-      const iniRes = Module.callMainWithRedirects(iniCmd, false);
-      resetWasmHeapFast(Module, memHeader);
+      const iniRes = callAppletSafe(pipeline, Module, memHeader, iniCmd, false);
 
-      if (iniRes.exit_code !== 0 || !FS.analyzePath(builtFmtPath).exists) {
-        addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
+      const builtLog = pipeline.read_all_text(FS, builtLogPath);
+      const builtStdout = iniRes.stdout || '';
+      const hasIncompleteDump =
+        INCOMPLETE_DUMP_RE.test(builtLog) || INCOMPLETE_DUMP_RE.test(builtStdout);
+      if (iniRes.exit_code !== 0 || hasIncompleteDump || !FS.analyzePath(builtFmtPath).exists) {
+        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
         fmtState.stats.buildFailures += 1;
-        return null;
+        return { fmtPath: null, entry: null, modulePoisoned: false };
+      }
+
+      if (!FS.analyzePath(builtFlsPath).exists) {
+        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+        fmtState.stats.buildFailures += 1;
+        return { fmtPath: null, entry: null, modulePoisoned: false };
+      }
+
+      const flsText = pipeline.read_all_text(FS, builtFlsPath);
+      const parsedFls = parseFlsRecorder(
+        flsText,
+        pipeline.project_dir,
+        sourceDir,
+        buildSubDir,
+        preFile,
+        plan.jobStem,
+      );
+      if (!parsedFls.ok) {
+        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+        fmtState.stats.buildFailures += 1;
+        return { fmtPath: null, entry: null, modulePoisoned: false };
+      }
+
+      const recordedInputs = [];
+      for (const relPath of parsedFls.projectInputs) {
+        if (relPath === plan.normMain) {
+          addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+          fmtState.stats.buildFailures += 1;
+          return { fmtPath: null, entry: null, modulePoisoned: false };
+        }
+        const depFile = fileMap.get(relPath);
+        if (!depFile || depFile.contents == null) {
+          addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+          fmtState.stats.buildFailures += 1;
+          return { fmtPath: null, entry: null, modulePoisoned: false };
+        }
+        const depText = contentToString(depFile.contents);
+        if (isUnsafeLoadedDependencyContent(depText)) {
+          addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+          fmtState.stats.buildFailures += 1;
+          return { fmtPath: null, entry: null, modulePoisoned: false };
+        }
+        const depBytes = contentToBytes(depFile.contents);
+        recordedInputs.push({
+          relPath,
+          byteLength: depBytes.byteLength,
+          hash: fnv1a64HexBytes(depBytes),
+        });
       }
 
       const stat = FS.stat(builtFmtPath);
       const size = stat && typeof stat.size === 'number' ? stat.size : 0;
       if (size <= 0 || size > MAX_CACHED_FMT_TOTAL_BYTES) {
-        addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
+        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
         fmtState.stats.buildFailures += 1;
-        return null;
+        return { fmtPath: null, entry: null, modulePoisoned: false };
       }
 
-      const existing = fmtState.cache.get(plan.key);
+      const existing = fmtState.cache.get(cacheKey);
       if (existing) {
-        evictFmtKey(FS, fmtState, plan.key);
+        evictFmtKey(FS, fmtState, cacheKey);
       }
       evictFmtForCapacity(FS, fmtState, size);
 
-      const targetFmtPath = `${FMT_CACHE_DIR}/${plan.key}.fmt`;
+      const targetFmtPath = `${FMT_CACHE_DIR}/${cacheKey}.fmt`;
       unlinkSafe(FS, targetFmtPath);
       if (typeof FS.rename === 'function') {
         try {
@@ -803,24 +1787,32 @@
         unlinkSafe(FS, builtFmtPath);
       }
 
-      fmtState.cache.set(plan.key, { fmtPath: targetFmtPath, size });
+      const preambleWarningLog = extractPreambleWarningLog(builtLog, preFile, texPath);
+      const entry = {
+        fmtPath: targetFmtPath,
+        size,
+        projectPathSetHash,
+        recordedInputs,
+        preambleWarningLog,
+      };
+      fmtState.cache.set(cacheKey, entry);
       fmtState.totalBytes += size;
       fmtState.stats.builds += 1;
-      return targetFmtPath;
-    } catch {
-      addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
-      fmtState.stats.buildFailures += 1;
-      return null;
+      return { fmtPath: targetFmtPath, entry, modulePoisoned: false };
+    } catch (err) {
+      const isRecoverable = Boolean(err && typeof err === 'object' && err.name === 'ExitStatus');
+      if (isRecoverable) {
+        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+        fmtState.stats.buildFailures += 1;
+        return { fmtPath: null, entry: null, modulePoisoned: false };
+      }
+      return { fmtPath: null, entry: null, modulePoisoned: true, error: err };
     } finally {
-      unlinkSafe(FS, preFile);
-      unlinkSafe(FS, builtFmtPath);
-      unlinkSafe(FS, builtLogPath);
-      unlinkSafe(FS, builtAuxPath);
-      unlinkSafe(FS, builtFlsPath);
+      removeRecursive(FS, PATH, buildSubDir);
     }
   }
 
-  async function runAcceleratedCompile(pipeline, rec, args, plan, origCompile) {
+  async function runAcceleratedCompile(pipeline, rec, args, controlPlan, origCompile) {
     let [
       files,
       main_tex_path,
@@ -892,7 +1884,7 @@
       pipeline.project_dir,
       data_packages_js,
     );
-    const Module = await pipeline.Module;
+    let Module = await pipeline.Module;
     installMemfsRecorder(Module);
     rec.usedRecorder = Boolean(Module && hookedModules.has(Module));
 
@@ -900,13 +1892,13 @@
       Module.ENV.TEXLIVE_REMOTE_ENDPOINT = remote_endpoint;
     }
 
-    const { FS, PATH } = Module;
+    let { FS, PATH } = Module;
     const hadHeader = pristineMemHeaders.has(Module);
-    const memHeader = getPristineMemHeader(pipeline, Module);
+    let memHeader = getPristineMemHeader(pipeline, Module);
     if (!memHeader) {
       return await origCompile(...args);
     }
-    const fmtState = getModuleFmtState(Module);
+    let fmtState = getModuleFmtState(Module);
     if (!hadHeader) {
       fmtState.stats.headerCaptures += 1;
     }
@@ -926,61 +1918,93 @@
     const bblPath = `${stem}.bbl`;
     const idxPath = `${stem}.idx`;
     const indPath = `${stem}.ind`;
-    const mainAuxRel =
-      normalizeAuxRelPath(cleanDir ? `${cleanDir}/${auxPath}` : auxPath) ||
-      normalizeAuxRelPath(auxPath) ||
-      auxPath;
 
+    const { sortedFiles, fileMap } = buildProjectFileLookup(files);
     const mainEntry = files.find((f) => f && f.path === main_tex_path) || null;
     const fullMainSourceText = mainEntry ? contentToString(mainEntry.contents) : '';
-    const canUsePlan = Boolean(
-      driver === 'pdftex_bibtex8' &&
-        plan &&
-        typeof plan === 'object' &&
-        typeof plan.key === 'string' &&
-        VALID_FMT_KEY_RE.test(plan.key) &&
-        typeof plan.jobStem === 'string' &&
-        SAFE_JOB_STEM_RE.test(plan.jobStem) &&
-        typeof plan.preambleText === 'string' &&
-        typeof plan.paddedBody === 'string' &&
-        plan.expectedDriver === driver &&
-        plan.expectedMainTexPath === main_tex_path &&
-        mainEntry &&
-        plan.expectedSourceHash === computeContentHash(mainEntry.contents),
+
+    const controlMatches = Boolean(
+      controlPlan &&
+        typeof controlPlan === 'object' &&
+        controlPlan.accelerate === true &&
+        (!controlPlan.expectedDriver || controlPlan.expectedDriver === driver) &&
+        (!controlPlan.expectedMainTexPath || controlPlan.expectedMainTexPath === main_tex_path),
     );
+    const plan =
+      controlMatches && driver === 'pdftex_bibtex8'
+        ? extractPrecompiledPreamblePlan(fullMainSourceText, main_tex_path, driver)
+        : null;
+    const projectPathSetHash = plan ? computeProjectPathSetHash(sortedFiles, plan.normMain) : '';
+    const cacheKey = plan ? `v2_${fnv1a64Hex(`${plan.preambleHash}\0${projectPathSetHash}`)}` : null;
 
     let activeFmtPath = null;
-    if (canUsePlan) {
-      const cached = fmtState.cache.get(plan.key);
+    let activeFmtEntry = null;
+    if (plan && cacheKey) {
+      const cached = fmtState.cache.get(cacheKey);
       if (cached) {
-        if (FS.analyzePath(cached.fmtPath).exists) {
-          fmtState.cache.delete(plan.key);
-          fmtState.cache.set(plan.key, cached);
+        if (
+          FS.analyzePath(cached.fmtPath).exists &&
+          cached.projectPathSetHash === projectPathSetHash &&
+          validateCachedEntryDependencies(cached, fileMap)
+        ) {
+          fmtState.cache.delete(cacheKey);
+          fmtState.cache.set(cacheKey, cached);
           fmtState.stats.hits += 1;
           activeFmtPath = cached.fmtPath;
+          activeFmtEntry = cached;
         } else {
-          evictFmtKey(FS, fmtState, plan.key);
+          evictFmtKey(FS, fmtState, cacheKey);
         }
       }
 
-      if (!activeFmtPath && !fmtState.blacklist.has(plan.key)) {
+      if (!activeFmtPath && !fmtState.blacklist.has(cacheKey)) {
         fmtState.stats.misses += 1;
-        const shouldBuild = Boolean(plan.allowBuildFmt || bibtex || fmtState.seen.has(plan.key));
-        addBoundedKey(fmtState.seen, plan.key, MAX_SEEN_KEYS);
+        const shouldBuild = Boolean(
+          controlPlan.allowBuildFmt || bibtex || fmtState.seen.has(cacheKey),
+        );
+        addBoundedKey(fmtState.seen, cacheKey, MAX_SEEN_KEYS);
         if (shouldBuild) {
           rec.active = false;
-          activeFmtPath = buildPrecompiledFmt(
+          const buildRes = buildPrecompiledFmt(
             pipeline,
             Module,
             FS,
             PATH,
             memHeader,
             fmtState,
+            cacheKey,
             plan,
-            files,
+            sortedFiles,
+            fileMap,
+            projectPathSetHash,
             sourceDir,
             main_tex_path,
+            texPath,
           );
+          if (buildRes.modulePoisoned) {
+            pipeline.Module = pipeline.reload_module_if_needed(
+              true,
+              pipeline.env,
+              pipeline.project_dir,
+              data_packages_js,
+            );
+            Module = await pipeline.Module;
+            installMemfsRecorder(Module);
+            rec.usedRecorder = Boolean(Module && hookedModules.has(Module));
+            if (remote_endpoint) {
+              Module.ENV.TEXLIVE_REMOTE_ENDPOINT = remote_endpoint;
+            }
+            ({ FS, PATH } = Module);
+            memHeader = getPristineMemHeader(pipeline, Module);
+            if (!memHeader) {
+              return await origCompile(...args);
+            }
+            fmtState = getModuleFmtState(Module);
+            fmtState.stats.headerCaptures += 1;
+          } else if (buildRes.fmtPath) {
+            activeFmtPath = buildRes.fmtPath;
+            activeFmtEntry = buildRes.entry;
+          }
         }
       }
     }
@@ -995,7 +2019,6 @@
       aux: auxPath,
       bbl: bblPath,
     };
-    const rootPrefix = rec.root === '/' ? '/' : `${rec.root}/`;
     const rerunEnabled = rerun === null ? true : rerun;
     const makeindexEnabled = makeindex === null ? true : makeindex;
     const maxPasses =
@@ -1014,13 +2037,15 @@
         pipeline,
         FS,
         PATH,
-        files,
+        sortedFiles,
         sourceDir,
         main_tex_path,
         useFmtPath ? plan.paddedBody : null,
       );
 
-      const auxBefore1 = rerunEnabled ? collectInitialConvAuxMap(files) : new Map();
+      const auxBefore1 = rerunEnabled
+        ? { map: collectInitialConvAuxMap(files), complete: true }
+        : { map: new Map(), complete: true };
 
       const texCmd =
         driver === 'xetex_bibtex8_dvipdfmx'
@@ -1059,7 +2084,6 @@
       let lastLog = '';
       let bibActive = bibtex;
       let bibtexRan = false;
-      let texPassesRun = 0;
 
       const pass1 = runFastCmd(
         pipeline,
@@ -1074,12 +2098,11 @@
       );
       exitCode = pass1.exit_code;
       lastLog = pass1.log;
-      texPassesRun += 1;
 
       const auxAfter1 =
         exitCode === 0 && rerunEnabled
-          ? snapshotConvergenceAux(FS, PATH, rec.root, rootPrefix, sourceDir, cleanDir, rec, stem)
-          : new Map();
+          ? snapshotConvergenceAux(FS, PATH, rec.root, sourceDir, cleanDir, rec, stem)
+          : { map: new Map(), complete: true };
 
       if (exitCode == 0 && bibActive) {
         if (bib_backend == 'biber' && pipeline.biber != null) {
@@ -1142,7 +2165,8 @@
           bibtexRan ||
           makeindexActive ||
           needsRerunFromLog(pipeline, lastLog) ||
-          firstPassAuxRequiresRerun(auxBefore1, auxAfter1, mainAuxRel, fullMainSourceText);
+          !auxAfter1.complete ||
+          !auxSnapshotsEqual(auxBefore1.map, auxAfter1.map);
         let prevAux = auxAfter1;
 
         for (let pass = 0; pass < maxPasses && needsAnother; pass++) {
@@ -1163,7 +2187,6 @@
           );
           exitCode = stepRes.exit_code;
           lastLog = stepRes.log;
-          texPassesRun += 1;
 
           if (exitCode != 0) break;
 
@@ -1171,13 +2194,16 @@
             FS,
             PATH,
             rec.root,
-            rootPrefix,
             sourceDir,
             cleanDir,
             rec,
             stem,
           );
-          needsAnother = needsRerunFromLog(pipeline, lastLog) || !auxSnapshotsEqual(prevAux, nextAux);
+          needsAnother =
+            needsRerunFromLog(pipeline, lastLog) ||
+            !prevAux.complete ||
+            !nextAux.complete ||
+            !auxSnapshotsEqual(prevAux.map, nextAux.map);
           prevAux = nextAux;
         }
       }
@@ -1223,7 +2249,7 @@
         ));
       }
 
-      return { exitCode, logs };
+      return { exitCode, logs, usedFmt: Boolean(useFmtPath) };
     };
 
     let attempt = await runCompileAttempt(activeFmtPath);
@@ -1231,19 +2257,26 @@
       attempt.exitCode === 0 &&
       driver === 'pdftex_bibtex8' &&
       (!FS.analyzePath(pdfPath).exists || pipeline.read_all_bytes(FS, pdfPath).byteLength === 0);
-    if (
-      activeFmtPath &&
-      canUsePlan &&
-      (attempt.exitCode !== 0 || missingPdf) &&
-      isLikelyFormatError(attempt.logs, texPath, main_tex_path, missingPdf)
-    ) {
-      evictFmtKey(FS, fmtState, plan.key);
-      addBoundedKey(fmtState.blacklist, plan.key, MAX_BLACKLISTED_KEYS);
-      fmtState.stats.fallbacks += 1;
-      attempt = await runCompileAttempt(null);
+
+    if (activeFmtPath && cacheKey && (attempt.exitCode !== 0 || missingPdf)) {
+      const fallback = await runCompileAttempt(null);
+      const fallbackMissingPdf =
+        fallback.exitCode === 0 &&
+        driver === 'pdftex_bibtex8' &&
+        (!FS.analyzePath(pdfPath).exists || pipeline.read_all_bytes(FS, pdfPath).byteLength === 0);
+
+      if (
+        (fallback.exitCode === 0 && !fallbackMissingPdf) ||
+        isLikelyFormatError(attempt.logs, texPath, main_tex_path, missingPdf)
+      ) {
+        evictFmtKey(FS, fmtState, cacheKey);
+        addBoundedKey(fmtState.blacklist, cacheKey, MAX_BLACKLISTED_KEYS);
+        fmtState.stats.fallbacks += 1;
+      }
+      attempt = fallback;
     }
 
-    const { exitCode, logs } = attempt;
+    const { exitCode, logs, usedFmt } = attempt;
     const isTexLog = (entry) =>
       !entry.cmd.startsWith('bibtex') &&
       !entry.cmd.startsWith('biber') &&
@@ -1255,6 +2288,13 @@
       if (isTexLog(logs[i]) && i !== lastTexIdx) {
         logs[i].log = '';
       }
+    }
+
+    if (usedFmt && activeFmtEntry && activeFmtEntry.preambleWarningLog && lastTexIdx !== -1) {
+      const warnPrefix = activeFmtEntry.preambleWarningLog;
+      logs[lastTexIdx].log = logs[lastTexIdx].log
+        ? `${warnPrefix}\n${logs[lastTexIdx].log}`
+        : warnPrefix;
     }
 
     const synctexPath = extMatch ? `${stem}.synctex.gz` : texPath.replace('.tex', '.synctex.gz');
@@ -1319,7 +2359,7 @@
     if (typeof pipeline.compile === 'function') {
       const origCompile = pipeline.compile.bind(pipeline);
       pipeline.compile = async (...args) => {
-        const plan = pendingCompilePlan;
+        const controlPlan = pendingCompilePlan;
         pendingCompilePlan = null;
         lastCompileRecord = null;
         const root = String(pipeline.project_dir || '').replace(/\/+$/, '') || '/';
@@ -1343,8 +2383,12 @@
         };
         activeRecord = rec;
         try {
-          if (canAcceleratePipeline(pipeline, args)) {
-            return await runAcceleratedCompile(pipeline, rec, args, plan, origCompile);
+          if (
+            controlPlan &&
+            controlPlan.accelerate === true &&
+            canAcceleratePipeline(pipeline, args)
+          ) {
+            return await runAcceleratedCompile(pipeline, rec, args, controlPlan, origCompile);
           }
           return await origCompile(...args);
         } finally {
@@ -1368,6 +2412,19 @@
       };
     }
   }
+
+  self.__difftexrPreambleTools = {
+    PRECOMPILED_FMT_DIR: FMT_CACHE_DIR,
+    MAX_PREAMBLE_BYTES,
+    fnv1a64Hex,
+    stripTexLineComments,
+    findDocumentBeginOffset,
+    hasUnsafePreambleConstruct,
+    isUnsafeLoadedDependencyContent,
+    parseFlsRecorder,
+    extractPreambleWarningLog,
+    extractPrecompiledPreamblePlan,
+  };
 
   installPipelineHooks();
 

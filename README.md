@@ -134,19 +134,24 @@ code:
   `Alt+Shift+J` to jump to the matching spot in the PDF. From the PDF,
   double-click, press `Ctrl/Cmd+Click`, or use **Sync → Source** (`Enter` or
   `Space` on a focused page) to jump back to the source line.
-- **Live Preview**: turn on **Live** in the toolbar for fast updates as you
-  type. When cached auxiliary files (`.aux`, `.bbl`, `.toc`) exist for the
-  current project, BusyTeX runs a single fast pass and swaps offscreen-rendered
-  canvases without clearing the page. For `pdflatex`, the worker also caches a
-  precompiled `.fmt` format dump of the preamble on edits when safe (falling back
-  to a standard compile automatically if the preamble cannot be dumped), reuses
-  the pristine WebAssembly heap snapshot across runs, and skips redundant rerun
-  passes once `.aux`/`.toc` files settle. If cross-references, sections, or
-  citations change, a full finalize build runs automatically after a short
-  pause. While **Live** is active, **Follow** keeps the preview near your
-  `New .tex` cursor via SyncTeX without jumping if the line is already in view. If
-  you introduce a TeX error while typing, the previous PDF stays visible with a
-  clickable status pill instead of opening the diagnostics drawer.
+- **Live Preview & Compilation Acceleration**: turn on **Live** in the toolbar
+  for fast updates as you type. Across both regular builds and Live Preview
+  (for `pdflatex` and `xelatex`), the worker reuses its initial WebAssembly
+  memory snapshot instead of copying the heap before every pass, and final
+  builds stop once auxiliary files (`.aux`, `.toc`, `.out`, etc.) stabilize and
+  no rerun warnings remain (running at least two passes when TeX writes `.aux`
+  state). During **Live** edits, when cached auxiliary files (`.aux`, `.bbl`,
+  `.toc`) exist for the current project, BusyTeX runs a single fast pass and
+  swaps offscreen-rendered canvases without clearing the page. For `pdflatex`,
+  the worker also builds a precompiled `.fmt` dump of safe, self-contained
+  preambles (verified against recorder-tracked project dependencies before
+  reuse, falling back to a standard compile automatically if needed). If
+  cross-references, sections, or citations change, a full finalize build runs
+  automatically after a short pause. While **Live** is active, **Follow** keeps
+  the preview near your `New .tex` cursor via SyncTeX without jumping if the
+  line is already in view. If you introduce a TeX error while typing, the
+  previous PDF stays visible with a clickable status pill instead of opening the
+  diagnostics drawer.
 
 Enforced project and archive limits:
 

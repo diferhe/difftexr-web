@@ -256,10 +256,10 @@
             class="pill"
             title={isDraftPdf
               ? usedPrecompiledPreamble
-                ? 'Time for BusyTeX single-pass draft update using a cached preamble .fmt (full build runs when typing pauses)'
+                ? 'Time for BusyTeX single-pass draft update using a precompiled preamble .fmt (full build runs when typing pauses)'
                 : 'Time for BusyTeX single-pass draft update (full build runs when typing pauses)'
               : usedPrecompiledPreamble
-                ? 'Time for BusyTeX PDF compilation using a cached preamble .fmt'
+                ? 'Time for BusyTeX PDF compilation using a precompiled preamble .fmt'
                 : 'Time for BusyTeX PDF compilation'}
           >
             pdf {formatTiming(compileMs)}{#if usedPrecompiledPreamble}<span class="fmt-tag" data-testid="pdf-fmt-tag"> · fmt</span>{/if}{#if isDraftPdf}<span class="draft-tag" data-testid="pdf-draft-tag"> · draft</span>{/if}

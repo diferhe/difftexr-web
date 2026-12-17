@@ -1177,12 +1177,12 @@
         return;
       }
 
-      compileMs = res.compileMs;
       rawLog = res.log;
       rewrittenLog = res.rewrittenLog;
       diagnostics = res.diagnostics;
 
       if (res.success && res.pdf) {
+        compileMs = res.compileMs;
         const sameCacheScope =
           startProjectGen === projectGeneration && startAuxGen === auxGeneration;
         let auxChanged = false;
@@ -1292,6 +1292,11 @@
           return;
         }
         compileError = res.errorMessage ?? 'LaTeX compilation failed';
+        const transient = Boolean(
+          (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
+            livePreview &&
+            latestPdfBytes !== null,
+        );
         if (latestPdfBytes === null) {
           isDraftPdf = false;
         }
@@ -1302,13 +1307,12 @@
           origin: effectiveOrigin,
           failureKind: res.failureKind,
         });
-        if (
-          (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
-          livePreview &&
-          latestPdfBytes !== null
-        ) {
+        if (transient) {
           isTransientLiveError = true;
         } else {
+          compileMs = res.compileMs;
+          usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
+          isDraftPdf = false;
           isTransientLiveError = false;
           diagnosticsOpen = true;
         }
@@ -1323,6 +1327,11 @@
         return;
       }
       compileError = err instanceof Error ? err.message : String(err);
+      const transient = Boolean(
+        (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
+          livePreview &&
+          latestPdfBytes !== null,
+      );
       if (latestPdfBytes === null) {
         isDraftPdf = false;
       }
@@ -1334,13 +1343,12 @@
         fromException: true,
         failureKind: 'worker',
       });
-      if (
-        (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
-        livePreview &&
-        latestPdfBytes !== null
-      ) {
+      if (transient) {
         isTransientLiveError = true;
       } else {
+        compileMs = null;
+        usedPrecompiledPreamble = false;
+        isDraftPdf = false;
         isTransientLiveError = false;
         diagnosticsOpen = true;
       }

@@ -15,18 +15,8 @@ import {
   mergeCachedAuxFiles,
   type CachedAuxFile,
 } from './live-preview.ts';
-import {
-  PRECOMPILED_FMT_DIR,
-  extractPrecompiledPreamblePlan,
-} from './preamble-cache.ts';
 export { decodeSyncTexPayload } from './synctex.ts';
-export {
-  PRECOMPILED_FMT_DIR,
-  collectPreambleDependencies,
-  extractPrecompiledPreamblePlan,
-  findDocumentBeginOffset,
-  hasUnsafePreambleConstruct,
-} from './preamble-cache.ts';
+export const PRECOMPILED_FMT_DIR = '/tmp/difftexr_fmt';
 import type { BibBackend, BusyTexStage, CompileResult, Diagnostic, EngineKind } from './types';
 
 export interface CompileTexOptions {
@@ -1973,28 +1963,12 @@ export class TexCompiler {
         const activeWorker =
           (this.runner as unknown as { worker?: Worker | null } | null)?.worker ?? null;
         if (activeWorker) {
-          let compilePlanPayload: Record<string, unknown> | null = null;
-          if (opts.accelerate) {
-            const preamblePlan = extractPrecompiledPreamblePlan(
-              texSource,
-              additionalFiles,
-              mainTexPath,
-              opts.engine,
-            );
-            if (preamblePlan) {
-              compilePlanPayload = {
-                key: preamblePlan.key,
-                preambleText: preamblePlan.preambleText,
-                paddedBody: preamblePlan.paddedBody,
-                jobStem: preamblePlan.jobStem,
-                allowBuildFmt: Boolean(isDraft || opts.captureAux || bibtex || biber),
-                expectedMainTexPath: mainTexPath,
-                expectedDriver:
-                  opts.engine === 'xelatex' ? 'xetex_bibtex8_dvipdfmx' : 'pdftex_bibtex8',
-                expectedSourceHash: preamblePlan.sourceHash,
-              };
-            }
-          }
+          const compilePlanPayload = {
+            accelerate: Boolean(opts.accelerate),
+            allowBuildFmt: Boolean(opts.accelerate && (isDraft || opts.captureAux || bibtex || biber)),
+            expectedMainTexPath: mainTexPath,
+            expectedDriver: opts.engine === 'xelatex' ? 'xetex_bibtex8_dvipdfmx' : 'pdftex_bibtex8',
+          };
           try {
             activeWorker.postMessage({ difftexr_compile_plan: compilePlanPayload });
           } catch {
