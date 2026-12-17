@@ -10140,3 +10140,281 @@ test('synctex-text: Round-17 review fixes (#1, #2, #3)', () => {
   assert.equal(invIncludedStylegap.line, 3);
   assert.notEqual(invIncludedStylegap.matchQuality, 'exact');
 });
+
+test('synctex-text: Round-18 review fixes (#1, #2, #3)', () => {
+  // #1: Short centered title / page number across the gutter never hides two-column tag isolation
+  const twoColTitleSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  A &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const shortTitleTwoColPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Short Title', left: 250, top: 60, width: 100, height: 12, baselineY: 70, hasEOL: true },
+      { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 260, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A = 2 + 3', left: 340, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+      { str: '1', left: 296, top: 740, width: 8, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  const invTitleTwoCol = refineInverseSyncTarget(shortTitleTwoColPage, 268, 105, twoColTitleSrc, 1);
+  assert.equal(invTitleTwoCol.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invTitleTwoCol.fromCol, invTitleTwoCol.toCol), 'x');
+  assert.equal(invTitleTwoCol.matchQuality, 'exact');
+
+  const opaqueTitleSrc = [
+    '\\begin{align}',
+    '  \\opaqueMacro \\tag{A} \\\\',
+    '  A &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const opaqueTitlePage = {
+    ...shortTitleTwoColPage,
+    spans: [
+      { str: 'Short Title', left: 250, top: 60, width: 100, height: 12, baselineY: 70, hasEOL: true },
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 260, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A = 2 + 3', left: 340, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+      { str: '1', left: 296, top: 740, width: 8, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  const invOpaqueTitle = refineInverseSyncTarget(opaqueTitlePage, 268, 105, opaqueTitleSrc, 1);
+  assert.equal(invOpaqueTitle.line, 2);
+  assert.equal(invOpaqueTitle.matchQuality, 'context');
+
+  // Single-column page with wide spanning prose + centered math + multi-column flalign must stay unsplit
+  const singleColProseControlSrc = [
+    '\\begin{flalign}',
+    '  (2) \\quad a &= b & c &= d \\\\',
+    '  e &= f & g &= h',
+    '\\end{flalign}',
+  ].join('\n');
+  const singleColProseControlPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'This is a wide full-width paragraph line spanning across the whole column.',
+        left: 60,
+        top: 60,
+        width: 480,
+        height: 10,
+        baselineY: 68,
+        hasEOL: true,
+      },
+      {
+        str: 'And here is a second wide paragraph line introducing the equations.',
+        left: 60,
+        top: 76,
+        width: 470,
+        height: 10,
+        baselineY: 84,
+        hasEOL: true,
+      },
+      { str: '(2)', left: 72, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'a = b', left: 120, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = d', left: 420, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'e = f', left: 120, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: false },
+      { str: 'g = h', left: 420, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invSingleControl = refineInverseSyncTarget(
+    singleColProseControlPage,
+    444,
+    105,
+    singleColProseControlSrc,
+    2,
+  );
+  assert.equal(invSingleControl.line, 2);
+  assert.equal(
+    singleColProseControlSrc.split('\n')[1].slice(invSingleControl.fromCol, invSingleControl.toCol),
+    'd',
+  );
+  assert.equal(invSingleControl.matchQuality, 'exact');
+
+  // #2: Formula click cannot hijack repeated adjacent prose via math neighbors, while prose click stays exact
+  for (const repeatProseSrc of [
+    '\\[\\opaqueMacro\\] For n = 2 this holds.',
+    '\\[\\opaqueMacro\\] For $n = 2$ this holds.',
+  ]) {
+    const repeatProsePage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'n = 2', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+        {
+          str: 'For n = 2 this holds.',
+          left: 72,
+          top: 130,
+          width: 112,
+          height: 10,
+          baselineY: 138,
+          hasEOL: true,
+        },
+      ],
+    };
+    const invFormulaTwo = refineInverseSyncTarget(repeatProsePage, 265, 105, repeatProseSrc, 1);
+    assert.equal(invFormulaTwo.matchQuality, 'fallback');
+    assert.equal(invFormulaTwo.cursorCol, 0);
+
+    const invProseTwo = refineInverseSyncTarget(repeatProsePage, 117, 135, repeatProseSrc, 1);
+    assert.equal(invProseTwo.line, 1);
+    assert.equal(invProseTwo.fromCol, repeatProseSrc.indexOf('2'));
+    assert.equal(invProseTwo.matchQuality, 'exact');
+
+    const invProseHolds = refineInverseSyncTarget(repeatProsePage, 165, 135, repeatProseSrc, 1);
+    assert.equal(invProseHolds.line, 1);
+    assert.equal(repeatProseSrc.slice(invProseHolds.fromCol, invProseHolds.toCol), 'holds');
+    assert.equal(invProseHolds.matchQuality, 'exact');
+  }
+
+  const itemFormulaVsProseSrc = '\\[\\opaqueMacro\\] See item 2.';
+  const itemFormulaVsProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'item = 2', left: 240, top: 100, width: 44, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'See item 2.', left: 72, top: 130, width: 64, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invItemFormulaTwo = refineInverseSyncTarget(
+    itemFormulaVsProsePage,
+    280,
+    105,
+    itemFormulaVsProseSrc,
+    1,
+  );
+  assert.equal(invItemFormulaTwo.matchQuality, 'fallback');
+
+  const invItemProseWord = refineInverseSyncTarget(
+    itemFormulaVsProsePage,
+    102,
+    135,
+    itemFormulaVsProseSrc,
+    1,
+  );
+  assert.equal(invItemProseWord.line, 1);
+  assert.equal(itemFormulaVsProseSrc.slice(invItemProseWord.fromCol, invItemProseWord.toCol), 'item');
+  assert.equal(invItemProseWord.matchQuality, 'exact');
+
+  // Two-column same-baseline: left-col math `n = 2` does not block right-col prose `See item 2.`
+  const sameBaselineProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'n = 2', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'See item 2.', left: 320, top: 100, width: 64, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSameBaselineProse = refineInverseSyncTarget(
+    sameBaselineProsePage,
+    350,
+    105,
+    itemFormulaVsProseSrc,
+    1,
+  );
+  assert.equal(invSameBaselineProse.line, 1);
+  assert.equal(
+    itemFormulaVsProseSrc.slice(invSameBaselineProse.fromCol, invSameBaselineProse.toCol),
+    'item',
+  );
+  assert.equal(invSameBaselineProse.matchQuality, 'exact');
+
+  // #3: Multiline \input / \usepackage / \import arguments & \iffalse branch skipping
+  for (const multilineMainText of [
+    '\\input\n  {preamble}\n\\input\n  {sections/math}',
+    '\\input % comment\n  {preamble}\n\\input{sections/math}',
+    '\\input\n  preamble\n\\input{sections/math}',
+  ]) {
+    const mlFiles = [
+      { path: 'main.tex', text: multilineMainText },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      {
+        path: 'sections/math.tex',
+        text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '  y &= b', '\\end{align}'].join(
+          '\n',
+        ),
+      },
+    ];
+    const mlDeclared = extractProjectDeclaredLengthMacros(mlFiles, 'main.tex', 'sections/math.tex', 4);
+    assert.equal(mlDeclared.has('rowgap'), true);
+    const twoPage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+    };
+    const invMl = refineInverseSyncTarget(twoPage, 244, 105, mlFiles[2].text, 2, {
+      declaredLengthMacros: mlDeclared,
+    });
+    assert.equal(invMl.line, 2);
+    assert.notEqual(invMl.matchQuality, 'exact');
+  }
+
+  const mlPkgImportFiles = [
+    {
+      path: 'main.tex',
+      text: [
+        '\\usepackage[',
+        '  margin=1in',
+        ']',
+        '  {',
+        '  defs',
+        '}',
+        '\\import',
+        '  {sections/}',
+        '  {math}',
+      ].join('\n'),
+    },
+    { path: 'defs.sty', text: '\\newlength{\\stylegap}' },
+    {
+      path: 'sections/math.tex',
+      text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\stylegap]', '  y &= b', '\\end{align}'].join(
+        '\n',
+      ),
+    },
+  ];
+  const mlPkgDeclared = extractProjectDeclaredLengthMacros(
+    mlPkgImportFiles,
+    'main.tex',
+    'sections/math.tex',
+    4,
+  );
+  assert.equal(mlPkgDeclared.has('stylegap'), true);
+
+  const iffalseFiles = [
+    {
+      path: 'main.tex',
+      text: [
+        '\\iffalse',
+        '  \\input{sections/math}',
+        '  \\newlength{\\deadlen}',
+        '\\fi',
+        '\\newlength{\\rowgap}',
+        '\\input{sections/math}',
+      ].join('\n'),
+    },
+    {
+      path: 'sections/math.tex',
+      text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+    },
+  ];
+  const iffalseDeclared = extractProjectDeclaredLengthMacros(
+    iffalseFiles,
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(iffalseDeclared.has('rowgap'), true);
+  assert.equal(iffalseDeclared.has('deadlen'), false);
+});

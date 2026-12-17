@@ -1457,31 +1457,78 @@ function dirnameTexPath(normPath: string): string {
   return idx >= 0 ? normPath.slice(0, idx) : '';
 }
 
-function readTexBraceOrTokenArg(
-  line: string,
-  startPos: number,
-  end: number,
-): { value: string; nextPos: number } | null {
-  const pos = skipSpaces(line, startPos, end);
-  if (pos >= end) return null;
-  if (line[pos] === '{') {
-    const close = findMatchingDelim(line, pos, end, '{', '}');
-    if (close === -1) return null;
-    return { value: line.slice(pos + 1, close).trim(), nextPos: close + 1 };
+function isTexConditionalCmd(cmd: string): boolean {
+  return cmd !== 'iff' && cmd !== 'ifthenelse' && /^if[a-zA-Z]*$/.test(cmd);
+}
+
+interface PendingIncludeState {
+  cmd: string;
+  allowStar: boolean;
+  allowOptional: boolean;
+  allowUnbracedToken: boolean;
+  remainingRequired: number;
+  inDelim: { open: '[' | '{'; close: ']' | '}'; depth: number; capture: boolean } | null;
+  currentArgChars: string[];
+  capturedArgs: string[];
+}
+
+function makePendingIncludeState(cmd: string): PendingIncludeState | null {
+  if (cmd === 'input') {
+    return {
+      cmd,
+      allowStar: false,
+      allowOptional: false,
+      allowUnbracedToken: true,
+      remainingRequired: 1,
+      inDelim: null,
+      currentArgChars: [],
+      capturedArgs: [],
+    };
   }
-  let tokEnd = pos;
-  while (tokEnd < end && !/[ \t\r{}\\]/.test(line[tokEnd])) {
-    tokEnd++;
+  if (cmd === 'include' || cmd === 'subfile') {
+    return {
+      cmd,
+      allowStar: false,
+      allowOptional: false,
+      allowUnbracedToken: false,
+      remainingRequired: 1,
+      inDelim: null,
+      currentArgChars: [],
+      capturedArgs: [],
+    };
   }
-  if (tokEnd === pos) return null;
-  return { value: line.slice(pos, tokEnd).trim(), nextPos: tokEnd };
+  if (cmd === 'import' || cmd === 'subimport') {
+    return {
+      cmd,
+      allowStar: true,
+      allowOptional: false,
+      allowUnbracedToken: false,
+      remainingRequired: 2,
+      inDelim: null,
+      currentArgChars: [],
+      capturedArgs: [],
+    };
+  }
+  if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
+    return {
+      cmd,
+      allowStar: false,
+      allowOptional: true,
+      allowUnbracedToken: false,
+      remainingRequired: 1,
+      inDelim: null,
+      currentArgChars: [],
+      capturedArgs: [],
+    };
+  }
+  return null;
 }
 
 function scanLengthDeclarationsCore(
   linesOrText: string | ReadonlyArray<string>,
   maxLine: number | undefined,
   out: Set<string>,
-  onInclude?: (cmd: string, rawLine: string, cmdEnd: number, end: number) => boolean,
+  onIncludeResolved?: (cmd: string, args: string[]) => boolean,
 ): void {
   const lines = typeof linesOrText === 'string' ? linesOrText.split(/\r\n|\r|\n/) : linesOrText;
   const limit =
@@ -1490,7 +1537,10 @@ function scanLengthDeclarationsCore(
       : lines.length;
 
   let state: 'idle' | 'expectArg' | 'inBrace' = 'idle';
+  let pendingInclude: PendingIncludeState | null = null;
   let activeVerbatimEnv: string | null = null;
+  const condStack: Array<'true' | 'false' | 'unknown'> = [];
+  const isSkipping = (): boolean => condStack.includes('false');
 
   for (let idx = 0; idx < limit; idx++) {
     const rawLine = lines[idx] ?? '';
@@ -1505,15 +1555,16 @@ function scanLengthDeclarationsCore(
       pos = endIdx + endNeedle.length;
     }
 
-    if (state === 'idle') {
-      if (onInclude) {
+    if (state === 'idle' && pendingInclude === null && condStack.length === 0) {
+      if (onIncludeResolved) {
         if (!rawLine.includes('\\')) continue;
       } else if (
         !rawLine.includes('length') &&
         !rawLine.includes('skip') &&
         !rawLine.includes('dimen') &&
         !rawLine.includes('setto') &&
-        !rawLine.includes('\\begin')
+        !rawLine.includes('\\begin') &&
+        !rawLine.includes('\\if')
       ) {
         continue;
       }
@@ -1524,10 +1575,116 @@ function scanLengthDeclarationsCore(
       const verbEnd = skipInlineVerbatim(rawLine, pos, end);
       if (verbEnd !== null) {
         state = 'idle';
+        pendingInclude = null;
         pos = verbEnd;
         continue;
       }
       const ch = rawLine[pos];
+
+      if (pendingInclude !== null) {
+        const d = pendingInclude.inDelim;
+        if (d !== null) {
+          if (ch === '\\' && pos + 1 < end) {
+            if (d.capture) {
+              pendingInclude.currentArgChars.push(rawLine.slice(pos, pos + 2));
+            }
+            pos += 2;
+            continue;
+          }
+          if (ch === d.open) {
+            d.depth += 1;
+            if (d.capture) {
+              pendingInclude.currentArgChars.push(ch);
+            }
+            pos += 1;
+            continue;
+          }
+          if (ch === d.close) {
+            d.depth -= 1;
+            if (d.depth === 0) {
+              if (d.capture) {
+                pendingInclude.capturedArgs.push(
+                  pendingInclude.currentArgChars.join('').trim(),
+                );
+                pendingInclude.currentArgChars = [];
+                pendingInclude.remainingRequired -= 1;
+              }
+              pendingInclude.inDelim = null;
+              pos += 1;
+              if (pendingInclude.remainingRequired <= 0) {
+                const { cmd: incCmd, capturedArgs } = pendingInclude;
+                pendingInclude = null;
+                if (onIncludeResolved && onIncludeResolved(incCmd, capturedArgs)) {
+                  return;
+                }
+              }
+              continue;
+            }
+            if (d.capture) {
+              pendingInclude.currentArgChars.push(ch);
+            }
+            pos += 1;
+            continue;
+          }
+          if (d.capture) {
+            pendingInclude.currentArgChars.push(ch);
+          }
+          pos += 1;
+          continue;
+        }
+
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          pos += 1;
+          continue;
+        }
+        if (pendingInclude.allowStar && ch === '*' && pendingInclude.capturedArgs.length === 0) {
+          pendingInclude.allowStar = false;
+          pos += 1;
+          continue;
+        }
+        if (pendingInclude.allowOptional && ch === '[') {
+          pendingInclude.allowStar = false;
+          pendingInclude.inDelim = { open: '[', close: ']', depth: 1, capture: false };
+          pos += 1;
+          continue;
+        }
+        if (ch === '{') {
+          pendingInclude.allowStar = false;
+          pendingInclude.allowOptional = false;
+          pendingInclude.currentArgChars = [];
+          pendingInclude.inDelim = { open: '{', close: '}', depth: 1, capture: true };
+          pos += 1;
+          continue;
+        }
+        if (
+          pendingInclude.allowUnbracedToken &&
+          ch !== '\\' &&
+          ch !== '[' &&
+          ch !== ']' &&
+          ch !== '}'
+        ) {
+          let tokEnd = pos;
+          while (tokEnd < end && !/[ \t\r{}\\]/.test(rawLine[tokEnd])) {
+            tokEnd++;
+          }
+          pendingInclude.capturedArgs.push(rawLine.slice(pos, tokEnd).trim());
+          pendingInclude.remainingRequired -= 1;
+          pos = tokEnd;
+          if (pendingInclude.remainingRequired <= 0) {
+            const { cmd: incCmd, capturedArgs } = pendingInclude;
+            pendingInclude = null;
+            if (onIncludeResolved && onIncludeResolved(incCmd, capturedArgs)) {
+              return;
+            }
+          }
+          continue;
+        }
+        pendingInclude = null;
+        if (ch !== '\\') {
+          pos += 1;
+        }
+        continue;
+      }
 
       if (state === 'expectArg' || state === 'inBrace') {
         if (ch === ' ' || ch === '\t' || ch === '\r') {
@@ -1549,7 +1706,7 @@ function scanLengthDeclarationsCore(
             cmdEnd++;
           }
           const macroName = rawLine.slice(pos + 1, cmdEnd);
-          if (macroName) {
+          if (macroName && !isSkipping()) {
             out.add(macroName);
           }
           state = 'idle';
@@ -1580,6 +1737,63 @@ function scanLengthDeclarationsCore(
         cmdEnd++;
       }
       const cmd = rawLine.slice(pos + 1, cmdEnd);
+      if (cmd === 'iffalse') {
+        state = 'idle';
+        pendingInclude = null;
+        condStack.push('false');
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'iftrue') {
+        state = 'idle';
+        pendingInclude = null;
+        condStack.push('true');
+        pos = cmdEnd;
+        continue;
+      }
+      if (isTexConditionalCmd(cmd)) {
+        condStack.push('unknown');
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'else') {
+        state = 'idle';
+        pendingInclude = null;
+        if (condStack.length > 0) {
+          const top = condStack[condStack.length - 1];
+          if (top === 'false') condStack[condStack.length - 1] = 'true';
+          else if (top === 'true') condStack[condStack.length - 1] = 'false';
+        }
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'fi') {
+        state = 'idle';
+        pendingInclude = null;
+        if (condStack.length > 0) {
+          condStack.pop();
+        }
+        pos = cmdEnd;
+        continue;
+      }
+
+      if (isSkipping()) {
+        pos = cmdEnd;
+        continue;
+      }
+
+      if (cmd === 'newif') {
+        const nextCs = skipSpaces(rawLine, cmdEnd, end);
+        if (nextCs + 1 < end && rawLine[nextCs] === '\\') {
+          let csEnd = nextCs + 1;
+          while (csEnd < end && (isAsciiLetter(rawLine[csEnd]) || rawLine[csEnd] === '@')) {
+            csEnd++;
+          }
+          pos = csEnd;
+          continue;
+        }
+      }
+
       if (cmd === 'begin') {
         const parsed = readBracedEnvName(rawLine, cmdEnd, end);
         if (parsed && VERBATIM_ENVS.has(parsed.envName)) {
@@ -1597,8 +1811,8 @@ function scanLengthDeclarationsCore(
       }
       if (LENGTH_DECL_CMDS.has(cmd)) {
         state = 'expectArg';
-      } else if (onInclude && onInclude(cmd, rawLine, cmdEnd, end)) {
-        return;
+      } else if (onIncludeResolved) {
+        pendingInclude = makePendingIncludeState(cmd);
       }
       pos = cmdEnd;
     }
@@ -1676,43 +1890,25 @@ export function extractProjectDeclaredLengthMacros(
     const curDir = dirnameTexPath(normPath);
     const limit = isTarget ? targetMaxLine : undefined;
 
-    scanLengthDeclarationsCore(text, limit, out, (cmd, rawLine, cmdEnd, end) => {
-      let argPos = cmdEnd;
-      if (argPos < end && rawLine[argPos] === '*') argPos += 1;
-
+    scanLengthDeclarationsCore(text, limit, out, (cmd, args) => {
       if (cmd === 'input' || cmd === 'include' || cmd === 'subfile') {
-        const arg = readTexBraceOrTokenArg(rawLine, argPos, end);
-        if (arg) {
-          const child = resolveProjectTarget(arg.value, curDir, TEX_INCLUDE_EXTS);
-          if (child) scanFile(child);
-        }
+        const spec = args[0] ?? '';
+        const child = resolveProjectTarget(spec, curDir, TEX_INCLUDE_EXTS);
+        if (child) scanFile(child);
       } else if (cmd === 'import' || cmd === 'subimport') {
-        const dirArg = readTexBraceOrTokenArg(rawLine, argPos, end);
-        if (dirArg) {
-          const fileArg = readTexBraceOrTokenArg(rawLine, dirArg.nextPos, end);
-          if (fileArg) {
-            const dirPart = dirArg.value.replace(/\/+$/, '');
-            const filePart = fileArg.value.replace(/^\/+/, '');
-            const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
-            const child = resolveProjectTarget(joined, curDir, TEX_INCLUDE_EXTS);
-            if (child) scanFile(child);
-          }
-        }
+        const dirPart = (args[0] ?? '').replace(/\/+$/, '');
+        const filePart = (args[1] ?? '').replace(/^\/+/, '');
+        const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
+        const child = resolveProjectTarget(joined, curDir, TEX_INCLUDE_EXTS);
+        if (child) scanFile(child);
       } else if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
-        let p = skipSpaces(rawLine, argPos, end);
-        if (p < end && rawLine[p] === '[') {
-          const closeOpt = findMatchingDelim(rawLine, p, end, '[', ']');
-          if (closeOpt !== -1) p = closeOpt + 1;
-        }
-        const arg = readTexBraceOrTokenArg(rawLine, p, end);
-        if (arg) {
-          const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
-          for (const entry of arg.value.split(',')) {
-            const child = resolveProjectTarget(entry, curDir, exts);
-            if (child) {
-              scanFile(child);
-              if (reachedTarget) break;
-            }
+        const rawPkgs = args[0] ?? '';
+        const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
+        for (const entry of rawPkgs.split(',')) {
+          const child = resolveProjectTarget(entry, curDir, exts);
+          if (child) {
+            scanFile(child);
+            if (reachedTarget) break;
           }
         }
       }
@@ -5021,6 +5217,7 @@ function detectPageColumnSplitX(
     right: number;
     center: number;
     isPureTag: boolean;
+    hasMathRel: boolean;
     prevGap: number;
     nextGap: number;
   }
@@ -5036,9 +5233,17 @@ function detectPageColumnSplitX(
     );
   };
 
-  let spanningLines = 0;
-  const nonSpanningLines: HorizBar[][] = [];
+  const hasRelationSymbol = (raw: string): boolean => {
+    for (const ch of raw) {
+      const folded = foldMathChar(ch);
+      if (RELATION_SYMBOLS.has(folded) || RELATION_SYMBOLS.has(ch)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
+  const allLinesBars: HorizBar[][] = [];
   for (const lineItems of linesSpans) {
     const sorted = lineItems
       .filter((it) => it.text.trim().length > 0 && Number.isFinite(it.left) && Number.isFinite(it.right))
@@ -5062,100 +5267,80 @@ function detectPageColumnSplitX(
       right: m.right,
       center: (m.left + m.right) * 0.5,
       isPureTag: isPureTagText(m.text),
+      hasMathRel: hasRelationSymbol(m.text),
       prevGap: idx > 0 ? m.left - merged[idx - 1].right : Number.POSITIVE_INFINITY,
       nextGap: idx + 1 < merged.length ? merged[idx + 1].left - m.right : Number.POSITIVE_INFINITY,
     }));
-
-    const hasSpanning = bars.some(
-      (b) =>
-        b.left < viewportWidth * 0.35 &&
-        b.right > viewportWidth * 0.65 &&
-        b.right - b.left > viewportWidth * 0.4,
-    );
-    if (hasSpanning) {
-      spanningLines += 1;
-    } else {
-      nonSpanningLines.push(bars);
-    }
+    allLinesBars.push(bars);
   }
 
-  if (nonSpanningLines.length === 0) {
+  if (allLinesBars.length === 0) {
     return null;
-  }
-
-  const allIntervals: Array<{ left: number; right: number }> = [];
-  for (const bars of nonSpanningLines) {
-    for (const b of bars) {
-      allIntervals.push({ left: b.left, right: b.right });
-    }
-  }
-  allIntervals.sort((a, b) => a.left - b.left);
-
-  const unionIntervals: Array<{ left: number; right: number }> = [];
-  for (const iv of allIntervals) {
-    const prev = unionIntervals[unionIntervals.length - 1];
-    if (prev && iv.left <= prev.right) {
-      prev.right = Math.max(prev.right, iv.right);
-    } else {
-      unionIntervals.push({ left: iv.left, right: iv.right });
-    }
   }
 
   const mid = viewportWidth * 0.5;
   const bandLo = viewportWidth * 0.36;
   const bandHi = viewportWidth * 0.64;
-  let bestGap: { start: number; end: number; dist: number; width: number } | null = null;
-  for (let i = 1; i < unionIntervals.length; i++) {
-    const gapStart = unionIntervals[i - 1].right;
-    const gapEnd = unionIntervals[i].left;
-    const width = gapEnd - gapStart;
-    if (width < 10) continue;
-    if (gapEnd < bandLo || gapStart > bandHi) continue;
-    const dist =
-      mid >= gapStart && mid <= gapEnd ? 0 : Math.min(Math.abs(mid - gapStart), Math.abs(gapEnd - mid));
-    if (
-      bestGap === null ||
-      dist < bestGap.dist - 1e-6 ||
-      (Math.abs(dist - bestGap.dist) <= 1e-6 && width > bestGap.width)
-    ) {
-      bestGap = { start: gapStart, end: gapEnd, dist, width };
+  const candXs: number[] = [];
+  const addCandidateX = (x: number): void => {
+    if (!Number.isFinite(x) || x < bandLo || x > bandHi) return;
+    if (candXs.some((existing) => Math.abs(existing - x) < 0.5)) return;
+    candXs.push(x);
+  };
+  addCandidateX(mid);
+
+  const lineCrossesX = (bars: ReadonlyArray<HorizBar>, x: number): boolean => {
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      if (b.left < x && b.right > x) return true;
+      if (i > 0 && bars[i - 1].right <= x && b.left >= x && b.left - bars[i - 1].right < 10) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const bars of allLinesBars) {
+    for (let i = 1; i < bars.length; i++) {
+      const gStart = bars[i - 1].right;
+      const gEnd = bars[i].left;
+      const w = gEnd - gStart;
+      if (w >= 10 && gEnd >= bandLo && gStart <= bandHi) {
+        addCandidateX(
+          w >= 20 ? Math.max(gStart + 10, Math.min(gEnd - 10, mid)) : (gStart + gEnd) * 0.5,
+        );
+      }
     }
   }
 
-  if (!bestGap) {
-    return null;
-  }
-
-  const pageMinLeft = unionIntervals[0]?.left ?? 0;
-  const pageMaxRight = unionIntervals[unionIntervals.length - 1]?.right ?? 0;
-  if (
-    bestGap.width < 14 &&
-    nonSpanningLines.length < 2 &&
-    pageMaxRight - pageMinLeft < viewportWidth * 0.4
-  ) {
-    return null;
-  }
-
-  const splitX =
-    bestGap.width >= 20
-      ? Math.max(bestGap.start + 10, Math.min(bestGap.end - 10, mid))
-      : (bestGap.start + bestGap.end) * 0.5;
-
-  let hasLeftBody = false;
-  let hasRightBody = false;
-  for (const bars of nonSpanningLines) {
+  const nonMidIntervals: Array<{ left: number; right: number }> = [];
+  for (const bars of allLinesBars) {
+    if (lineCrossesX(bars, mid)) continue;
     for (const b of bars) {
-      if (b.isPureTag) continue;
-      if (b.center < splitX && b.left < viewportWidth * 0.45) hasLeftBody = true;
-      if (b.center >= splitX && b.right > viewportWidth * 0.55) hasRightBody = true;
+      nonMidIntervals.push({ left: b.left, right: b.right });
     }
   }
-  if (!hasLeftBody || !hasRightBody) {
-    return null;
+  nonMidIntervals.sort((a, b) => a.left - b.left);
+  const mergedNonMid: Array<{ left: number; right: number }> = [];
+  for (const iv of nonMidIntervals) {
+    const prev = mergedNonMid[mergedNonMid.length - 1];
+    if (prev && iv.left <= prev.right) {
+      prev.right = Math.max(prev.right, iv.right);
+    } else {
+      mergedNonMid.push({ left: iv.left, right: iv.right });
+    }
+  }
+  for (let i = 1; i < mergedNonMid.length; i++) {
+    const gStart = mergedNonMid[i - 1].right;
+    const gEnd = mergedNonMid[i].left;
+    const w = gEnd - gStart;
+    if (w >= 10 && gEnd >= bandLo && gStart <= bandHi) {
+      addCandidateX(
+        w >= 20 ? Math.max(gStart + 10, Math.min(gEnd - 10, mid)) : (gStart + gEnd) * 0.5,
+      );
+    }
   }
 
-  let twoSidedLines = 0;
-  let hasInnerMarginTag = false;
   const isNearInnerSplit = (b: HorizBar): boolean =>
     b.isPureTag &&
     b.prevGap >= 20 &&
@@ -5163,39 +5348,151 @@ function detectPageColumnSplitX(
     b.left >= viewportWidth * 0.32 &&
     b.right <= viewportWidth * 0.68;
 
-  for (const bars of nonSpanningLines) {
-    const leftBars = bars.filter((b) => b.center < splitX);
-    const rightBars = bars.filter((b) => b.center >= splitX);
-    const leftHasBody = leftBars.some((b) => !b.isPureTag);
-    const rightHasBody = rightBars.some((b) => !b.isPureTag);
+  const isCenteredNonMathHeader = (bars: ReadonlyArray<HorizBar>): boolean => {
+    if (bars.length !== 1) return false;
+    const b = bars[0];
+    return (
+      !b.hasMathRel &&
+      b.right - b.left <= viewportWidth * 0.4 &&
+      Math.abs(b.center - mid) <= viewportWidth * 0.08
+    );
+  };
 
-    if (
-      (leftHasBody && (rightHasBody || rightBars.some(isNearInnerSplit))) ||
-      (rightHasBody && (leftHasBody || leftBars.some(isNearInnerSplit)))
-    ) {
-      twoSidedLines += 1;
-    }
+  let bestWinner: {
+    x: number;
+    bodyCrossingLines: number;
+    crossingLines: number;
+    twoSidedLines: number;
+    midDist: number;
+    effGap: number;
+  } | null = null;
 
-    for (let i = 0; i < bars.length; i++) {
-      const b = bars[i];
-      if (!b.isPureTag || b.prevGap < 20 || b.nextGap < 20) continue;
-      const bodyBefore = bars.slice(0, i).some((o) => !o.isPureTag);
-      const bodyAfter = bars.slice(i + 1).some((o) => !o.isPureTag);
-      const oppositeHasBody = b.center < splitX ? hasRightBody : hasLeftBody;
-      if (
-        (bodyBefore && bodyAfter) ||
-        (b.left >= viewportWidth * 0.32 && b.right <= viewportWidth * 0.68 && oppositeHasBody)
-      ) {
-        hasInnerMarginTag = true;
+  for (const candX of candXs) {
+    let bodyCrossingLines = 0;
+    let crossingLines = 0;
+    let wideSpanningCrossings = 0;
+    let crossingHasMathRel = false;
+    let cleanLines = 0;
+    let cleanMinLeft = Number.POSITIVE_INFINITY;
+    let cleanMaxRight = Number.NEGATIVE_INFINITY;
+    let minCleanGap = Number.POSITIVE_INFINITY;
+    let hasLeftBody = false;
+    let hasRightBody = false;
+    const cleanBarsList: HorizBar[][] = [];
+
+    for (const bars of allLinesBars) {
+      if (lineCrossesX(bars, candX)) {
+        crossingLines += 1;
+        if (!isCenteredNonMathHeader(bars)) {
+          bodyCrossingLines += 1;
+        }
+        for (let i = 0; i < bars.length; i++) {
+          const b = bars[i];
+          const spansDirectly = b.left < candX && b.right > candX;
+          const bridgesTightGap =
+            (i > 0 && bars[i - 1].right <= candX && b.left >= candX && b.left - bars[i - 1].right < 10) ||
+            (i + 1 < bars.length &&
+              b.right <= candX &&
+              bars[i + 1].left >= candX &&
+              bars[i + 1].left - b.right < 10);
+          if (
+            spansDirectly &&
+            b.left < viewportWidth * 0.35 &&
+            b.right > viewportWidth * 0.65 &&
+            b.right - b.left > viewportWidth * 0.4
+          ) {
+            wideSpanningCrossings += 1;
+          }
+          if ((spansDirectly || bridgesTightGap) && b.hasMathRel) {
+            crossingHasMathRel = true;
+          }
+        }
+        continue;
+      }
+
+      cleanLines += 1;
+      cleanBarsList.push(bars);
+      for (const b of bars) {
+        cleanMinLeft = Math.min(cleanMinLeft, b.left);
+        cleanMaxRight = Math.max(cleanMaxRight, b.right);
+        if (b.isPureTag) continue;
+        if (b.center < candX && b.left < viewportWidth * 0.45) hasLeftBody = true;
+        if (b.center >= candX && b.right > viewportWidth * 0.55) hasRightBody = true;
+      }
+      const leftBars = bars.filter((b) => b.right <= candX);
+      const rightBars = bars.filter((b) => b.left >= candX);
+      if (leftBars.length > 0 && rightBars.length > 0) {
+        minCleanGap = Math.min(minCleanGap, rightBars[0].left - leftBars[leftBars.length - 1].right);
       }
     }
+
+    if (cleanLines === 0 || !hasLeftBody || !hasRightBody) {
+      continue;
+    }
+    if (
+      cleanLines < 2 &&
+      minCleanGap < 14 &&
+      cleanMaxRight - cleanMinLeft < viewportWidth * 0.4
+    ) {
+      continue;
+    }
+
+    let twoSidedLines = 0;
+    let hasInnerMarginTag = false;
+    for (const bars of cleanBarsList) {
+      const leftBars = bars.filter((b) => b.center < candX);
+      const rightBars = bars.filter((b) => b.center >= candX);
+      const leftHasBody = leftBars.some((b) => !b.isPureTag);
+      const rightHasBody = rightBars.some((b) => !b.isPureTag);
+      if (
+        (leftHasBody && (rightHasBody || rightBars.some(isNearInnerSplit))) ||
+        (rightHasBody && (leftHasBody || leftBars.some(isNearInnerSplit)))
+      ) {
+        twoSidedLines += 1;
+      }
+      for (let i = 0; i < bars.length; i++) {
+        const b = bars[i];
+        if (!b.isPureTag || b.prevGap < 20 || b.nextGap < 20) continue;
+        const bodyBefore = bars.slice(0, i).some((o) => !o.isPureTag);
+        const bodyAfter = bars.slice(i + 1).some((o) => !o.isPureTag);
+        const oppositeHasBody = b.center < candX ? rightHasBody || hasRightBody : leftHasBody || hasLeftBody;
+        if (
+          (bodyBefore && bodyAfter) ||
+          (b.left >= viewportWidth * 0.32 && b.right <= viewportWidth * 0.68 && oppositeHasBody)
+        ) {
+          hasInnerMarginTag = true;
+        }
+      }
+    }
+
+    const accepted =
+      (hasInnerMarginTag && (wideSpanningCrossings === 0 || twoSidedLines >= 1)) ||
+      (twoSidedLines > wideSpanningCrossings &&
+        (twoSidedLines >= 2 ||
+          crossingLines === 0 ||
+          (wideSpanningCrossings === 0 && cleanLines > crossingLines && !crossingHasMathRel)));
+    if (!accepted) {
+      continue;
+    }
+
+    const midDist = Math.abs(candX - mid);
+    const effGap = Number.isFinite(minCleanGap) ? minCleanGap : 0;
+    const isBetter =
+      bestWinner === null ||
+      bodyCrossingLines < bestWinner.bodyCrossingLines ||
+      (bodyCrossingLines === bestWinner.bodyCrossingLines &&
+        (twoSidedLines > bestWinner.twoSidedLines ||
+          (twoSidedLines === bestWinner.twoSidedLines &&
+            (midDist < bestWinner.midDist - 1e-6 ||
+              (Math.abs(midDist - bestWinner.midDist) <= 1e-6 &&
+                (crossingLines < bestWinner.crossingLines ||
+                  (crossingLines === bestWinner.crossingLines && effGap > bestWinner.effGap)))))));
+    if (isBetter) {
+      bestWinner = { x: candX, bodyCrossingLines, crossingLines, twoSidedLines, midDist, effGap };
+    }
   }
 
-  if (spanningLines > 0 && !hasInnerMarginTag && twoSidedLines <= spanningLines) {
-    return null;
-  }
-
-  return splitX;
+  return bestWinner ? bestWinner.x : null;
 }
 
 /**
@@ -8796,6 +9093,31 @@ export function refineInverseSyncTarget(
         )
         .sort((a, b) => a.left - b.left);
       const pIdx = sameLineProseWords.indexOf(clickedProseWord);
+      let runStart = pIdx;
+      let runEnd = pIdx;
+      if (pIdx >= 0) {
+        while (
+          runStart > 0 &&
+          !sameLineProseWords[runStart].gutterBefore &&
+          sameLineProseWords[runStart].left -
+            (sameLineProseWords[runStart - 1].left + sameLineProseWords[runStart - 1].width) <=
+            28
+        ) {
+          runStart--;
+        }
+        while (
+          runEnd + 1 < sameLineProseWords.length &&
+          !sameLineProseWords[runEnd + 1].gutterBefore &&
+          sameLineProseWords[runEnd + 1].left -
+            (sameLineProseWords[runEnd].left + sameLineProseWords[runEnd].width) <=
+            28
+        ) {
+          runEnd++;
+        }
+      }
+      const clickedProseRun =
+        pIdx >= 0 ? sameLineProseWords.slice(runStart, runEnd + 1) : [clickedProseWord];
+
       const proseLeftNorms: string[] = [];
       if (pIdx > 0 && !clickedProseWord.gutterBefore) {
         for (let i = pIdx - 1; i >= 0 && proseLeftNorms.length < 3; i--) {
@@ -8818,14 +9140,36 @@ export function refineInverseSyncTarget(
       const proseEvalTokens = [...adjacentProseTokens, ...nonDisplayProseTokens].sort(
         (a, b) => (a.line ?? 0) - (b.line ?? 0) || a.startCol - b.startCol,
       );
-      const collectSameRegionProseNeighbors = (idx: number, direction: -1 | 1): string[] => {
-        const originTok = proseEvalTokens[idx];
+      const isSameProseRegion = (originTok: SourceToken, candTok: SourceToken): boolean => {
         const originLine = originTok.line ?? baseLine;
+        const candLine = candTok.line ?? originLine;
         const originRanges = displayBlockAnalysis?.byLine.get(originLine)?.proseRanges;
         const originSplitRange =
           originRanges && originRanges.length >= 2
             ? originRanges.find((r) => originTok.startCol >= r.startCol && originTok.startCol < r.endCol)
             : undefined;
+        if (originSplitRange) {
+          if (candLine === originLine) {
+            return (
+              candTok.startCol >= originSplitRange.startCol &&
+              candTok.startCol < originSplitRange.endCol
+            );
+          }
+          return originSplitRange.startCol === 0 ? candLine < originLine : candLine > originLine;
+        }
+        return (
+          candLine === originLine ||
+          (originLine >= displayBlock.endLine &&
+            candLine >= displayBlock.endLine &&
+            candLine !== displayBlock.startLine) ||
+          (originLine <= displayBlock.startLine &&
+            candLine <= displayBlock.startLine &&
+            candLine !== displayBlock.endLine)
+        );
+      };
+
+      const collectSameRegionProseNeighbors = (idx: number, direction: -1 | 1): string[] => {
+        const originTok = proseEvalTokens[idx];
         const norms: string[] = [];
         for (
           let i = idx + direction, steps = 0;
@@ -8833,25 +9177,7 @@ export function refineInverseSyncTarget(
           i += direction, steps++
         ) {
           const candTok = proseEvalTokens[i];
-          const candLine = candTok.line ?? originLine;
-          if (originSplitRange) {
-            if (candLine === originLine) {
-              if (candTok.startCol < originSplitRange.startCol || candTok.startCol >= originSplitRange.endCol) {
-                break;
-              }
-            } else if (originSplitRange.startCol === 0 ? candLine > originLine : candLine < originLine) {
-              break;
-            }
-          }
-          const sameLineOrPostDisplayContinuation =
-            candLine === originLine ||
-            (originLine >= displayBlock.endLine &&
-              candLine >= displayBlock.endLine &&
-              candLine !== displayBlock.startLine) ||
-            (originLine <= displayBlock.startLine &&
-              candLine <= displayBlock.startLine &&
-              candLine !== displayBlock.endLine);
-          if (!sameLineOrPostDisplayContinuation) break;
+          if (!isSameProseRegion(originTok, candTok)) break;
           if (candTok.kind !== 'macro' && candTok.norm.length > 0) {
             norms.push(candTok.norm);
           }
@@ -8889,24 +9215,84 @@ export function refineInverseSyncTarget(
         }
       }
 
-      const clickedLineLooksLikeMath = (words as PdfMathToken[]).some(
+      const runMinLeft = Math.min(...clickedProseRun.map((w) => w.left));
+      const runMaxRight = Math.max(...clickedProseRun.map((w) => w.left + w.width));
+      const clickedRegionHasMathSym = (words as PdfMathToken[]).some(
         (t) =>
           !t.isEquationTag &&
           Math.abs(t.baselineY - clickedProseWord.baselineY) <= 6 &&
           (pageColSplitX === null ||
             (t.left + t.width * 0.5 < pageColSplitX) === (proseCenter < pageColSplitX)) &&
+          t.left + t.width >= runMinLeft - 14 &&
+          t.left <= runMaxRight + 14 &&
           (STRONG_MATH_LINE_SYMBOLS.has(t.rawSym ?? '') ||
             STRONG_MATH_LINE_SYMBOLS.has(t.text)),
       );
-      const isUnambiguousProseWord =
-        clickedProseWord.norm.length >= 2 &&
-        /^[a-z]+$/i.test(clickedProseWord.norm) &&
-        !MATH_WORD_OPERATORS.has(clickedProseWord.norm);
+      const isUnambiguousProseNorm = (norm: string): boolean =>
+        norm.length >= 2 && /^[a-z]+$/i.test(norm) && !MATH_WORD_OPERATORS.has(norm);
+
+      let regionPassesMathGuard = false;
+      if (bestProseTok !== null) {
+        const matchedLine = bestProseTok.line ?? baseLine;
+        const matchedRanges = displayBlockAnalysis?.byLine.get(matchedLine)?.proseRanges;
+        const matchedSplitRange =
+          matchedRanges && matchedRanges.length >= 2
+            ? matchedRanges.find(
+                (r) => bestProseTok!.startCol >= r.startCol && bestProseTok!.startCol < r.endCol,
+              )
+            : undefined;
+        const matchedLineEndsSentence = (lines[matchedLine - 1] ?? '').trim().endsWith('.');
+        const proseSourceWordNorms = new Set<string>();
+        const includedRawLines = new Set<number>([matchedLine]);
+        for (const t of proseEvalTokens) {
+          if (!isSameProseRegion(bestProseTok, t)) continue;
+          const tLine = t.line ?? matchedLine;
+          if (tLine !== matchedLine) {
+            if (Math.abs(tLine - matchedLine) > 1) continue;
+            if (tLine > matchedLine && matchedLineEndsSentence) continue;
+            if (tLine < matchedLine && (lines[tLine - 1] ?? '').trim().endsWith('.')) continue;
+            includedRawLines.add(tLine);
+          }
+          if (t.kind !== 'macro' && isUnambiguousProseNorm(t.norm)) {
+            proseSourceWordNorms.add(t.norm);
+          }
+        }
+        const rawSlices: string[] = [];
+        for (const ln of includedRawLines) {
+          const lineRaw = lines[ln - 1] ?? '';
+          const lnRanges = displayBlockAnalysis?.byLine.get(ln)?.proseRanges;
+          if (ln === matchedLine && matchedSplitRange) {
+            rawSlices.push(lineRaw.slice(matchedSplitRange.startCol, matchedSplitRange.endCol));
+          } else if (lnRanges && lnRanges.length > 0) {
+            for (const r of lnRanges) {
+              rawSlices.push(lineRaw.slice(r.startCol, r.endCol));
+            }
+          } else {
+            rawSlices.push(lineRaw);
+          }
+        }
+        const proseRegionRawText = rawSlices.join(' ');
+        const proseRegionHasMathSym =
+          hasInlineMathSyntax(proseRegionRawText) ||
+          Array.from(proseRegionRawText).some((ch) => STRONG_MATH_LINE_SYMBOLS.has(ch));
+        const clickedRegionHasMatchedProseWord = clickedProseRun.some(
+          (w) => isUnambiguousProseNorm(w.norm) && proseSourceWordNorms.has(w.norm),
+        );
+        if (clickedRegionHasMathSym) {
+          regionPassesMathGuard = clickedRegionHasMatchedProseWord && proseRegionHasMathSym;
+        } else if (proseSourceWordNorms.size > 0) {
+          regionPassesMathGuard = clickedRegionHasMatchedProseWord;
+        } else {
+          regionPassesMathGuard = true;
+        }
+      }
+
       const proseRegionValid =
         bestProseTok !== null &&
         bestProseScore >= 65 &&
+        regionPassesMathGuard &&
         (bestProseContextScore >= 20 ||
-          (bestProseBaseScore >= 70 && isUnambiguousProseWord && !clickedLineLooksLikeMath));
+          (bestProseBaseScore >= 70 && isUnambiguousProseNorm(clickedProseWord.norm)));
       const formulaHasLexical =
         chosenEval.bestTok !== null &&
         chosenEval.bestScore >= 65 &&
