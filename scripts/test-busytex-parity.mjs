@@ -950,6 +950,146 @@ test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache
     assert.equal(auxText.includes('sec:aux-probe'), true);
   });
 
+  await t.test('18. Round 3: \\ExplSyntaxOn + \\file_if_exist:nTF{\\jobname.aux} renders WARM matching reference and bypasses .fmt', async () => {
+    const explAuxDoc = [
+      '\\documentclass{article}',
+      '\\ExplSyntaxOn',
+      '\\file_if_exist:nTF { \\jobname.aux } { \\gdef\\auxstatus{WARM} } { \\gdef\\auxstatus{COLD} }',
+      '\\ExplSyntaxOff',
+      '\\begin{document}',
+      '\\typeout{EXPLAUX=\\auxstatus}',
+      'Expl3 status: \\auxstatus.',
+      '\\end{document}',
+    ].join('\n');
+
+    const refRes = await h.compile([{ path: 'diff.tex', contents: explAuxDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: true,
+    });
+    const accRes = await h.compile([{ path: 'diff.tex', contents: explAuxDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(refRes.exit_code, 0);
+    assert.equal(accRes.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accRes), false);
+    assert.ok(refRes.pdf && refRes.pdf.byteLength > 500);
+    assert.ok(accRes.pdf && accRes.pdf.byteLength > 500);
+    assert.equal(refRes.logs.at(-1).stdout.includes('EXPLAUX=WARM'), true);
+    assert.equal(accRes.logs.at(-1).stdout.includes('EXPLAUX=WARM'), true);
+  });
+
+  await t.test('19. Round 3: Computed metadata via \\exp_args:Nc and \\ExpandArgs{c} preserves /Subject(KeepMe)', async () => {
+    const explMetaDoc = [
+      '\\documentclass{article}',
+      '\\ExplSyntaxOn',
+      '\\exp_args:Nc \\use:n {pdfinfo} {/Subject(KeepMe)}',
+      '\\ExplSyntaxOff',
+      '\\begin{document}',
+      'Expl3 computed pdfinfo.',
+      '\\end{document}',
+    ].join('\n');
+    const expandArgsDoc = [
+      '\\documentclass{article}',
+      '\\makeatletter',
+      '\\ExpandArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}',
+      '\\makeatother',
+      '\\begin{document}',
+      'LaTeX2e ExpandArgs pdfinfo.',
+      '\\end{document}',
+    ].join('\n');
+
+    for (const [label, src] of [
+      ['exp_args:Nc', explMetaDoc],
+      ['ExpandArgs{c}', expandArgsDoc],
+    ]) {
+      const refRes = await h.compile([{ path: 'diff.tex', contents: src }], 'diff.tex', {
+        accelerate: false,
+        rerun: false,
+      });
+      const accRes = await h.compile([{ path: 'diff.tex', contents: src }], 'diff.tex', {
+        accelerate: true,
+        allowBuildFmt: true,
+        rerun: false,
+      });
+      assert.equal(refRes.exit_code, 0, `${label} ref exit`);
+      assert.equal(accRes.exit_code, 0, `${label} acc exit`);
+      assert.equal(usedPrecompiledFmt(accRes), false, `${label} skips fmt`);
+      const refStr = Buffer.from(refRes.pdf).toString('latin1');
+      const accStr = Buffer.from(accRes.pdf).toString('latin1');
+      assert.match(refStr, /\/Subject\s*\(KeepMe\)/, `${label} ref preserves KeepMe`);
+      assert.match(accStr, /\/Subject\s*\(KeepMe\)/, `${label} acc preserves KeepMe`);
+    }
+  });
+
+  await t.test('20. Round 3: \\pdffilesize{\\jobname.aux} matches reference and difftexr linkcolor+hyperref still uses --fmt', async () => {
+    const sizeDoc = [
+      '\\documentclass{article}',
+      '\\edef\\auxbytes{\\pdffilesize{\\jobname.aux}}',
+      '\\begin{document}',
+      '\\typeout{AUXBYTES=\\auxbytes}',
+      'Aux bytes: \\auxbytes.',
+      '\\end{document}',
+    ].join('\n');
+
+    const refSize = await h.compile([{ path: 'diff.tex', contents: sizeDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: true,
+    });
+    const accSize = await h.compile([{ path: 'diff.tex', contents: sizeDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(refSize.exit_code, 0);
+    assert.equal(accSize.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accSize), false);
+    const refMatch = /AUXBYTES=(\d+)/.exec(refSize.logs.at(-1).stdout || '');
+    const accMatch = /AUXBYTES=(\d+)/.exec(accSize.logs.at(-1).stdout || '');
+    assert.ok(refMatch && Number(refMatch[1]) > 0, `expected positive ref AUXBYTES, got: ${refSize.logs.at(-1).stdout}`);
+    assert.ok(accMatch && Number(accMatch[1]) > 0, `expected positive acc AUXBYTES, got: ${accSize.logs.at(-1).stdout}`);
+    assert.equal(accMatch[1], refMatch[1]);
+
+    const difftexrLinkDoc = [
+      '\\documentclass{article}',
+      '\\usepackage[colorlinks=true]{hyperref}',
+      '\\makeatletter',
+      '\\@ifundefined{ifDIF@linksnext}{\\newif\\ifDIF@linksnext}{}',
+      '\\providecommand\\DIFlinksnext{\\global\\DIF@linksnexttrue}',
+      '\\providecommand\\DIFlinkcolor[1]{\\ifDIF@linksnext\\global\\DIF@linksnextfalse\\DIF@linkcolor{#1}\\fi}',
+      '\\let\\DIF@linkcolor\\@gobble',
+      '\\def\\DIF@linkcolor@set#1{\\hypersetup{allcolors=#1}\\ifcsname color_if_exist:nT\\endcsname',
+      '  \\csname color_if_exist:nT\\endcsname{hyp/color/cite}{\\hypersetup{citecolor=#1}}\\fi}',
+      '\\def\\DIF@linkcolor@flag#1{\\@ifundefined{#1}{}{\\csname #1\\endcsname\\@tempswatrue\\fi}}',
+      '\\def\\DIF@linkcolor@bool#1{\\@ifundefined{#1}{}{\\ifnum\\csname #1\\endcsname=1 \\@tempswatrue\\fi}}',
+      '\\def\\DIF@linkcolor@generic#1{\\@tempswafalse',
+      '  \\@for\\DIF@type:=url,link,file,menu,run\\do{%',
+      '    \\DIF@linkcolor@bool{l_hyp_annot_color\\DIF@type _bool}%',
+      '    \\DIF@linkcolor@bool{l_hyp_annot_ocgcolor\\DIF@type _bool}}%',
+      '  \\if@tempswa\\DIF@linkcolor@set{#1}\\fi}',
+      '\\AtBeginDocument{\\ifdefined\\hypersetup',
+      '  \\@ifundefined{l_hyp_annot_colorlink_bool}{\\@tempswafalse',
+      '    \\DIF@linkcolor@flag{ifHy@colorlinks}\\DIF@linkcolor@flag{ifHy@ocgcolorlinks}%',
+      '    \\if@tempswa\\let\\DIF@linkcolor\\DIF@linkcolor@set\\fi}{%',
+      '    \\let\\DIF@linkcolor\\DIF@linkcolor@generic}\\fi}',
+      '\\makeatother',
+      '\\begin{document}',
+      '\\section{Intro}\\label{sec:intro}',
+      '\\DIFlinksnext\\DIFlinkcolor{blue}See Section~\\ref{sec:intro}.',
+      '\\end{document}',
+    ].join('\n');
+
+    const linkRes = await h.compile([{ path: 'diff.tex', contents: difftexrLinkDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(linkRes.exit_code, 0);
+    assert.ok(linkRes.pdf && linkRes.pdf.byteLength > 500);
+    assert.equal(usedPrecompiledFmt(linkRes), true, 'difftexr linkcolor+hyperref preamble must still use --fmt');
+  });
+
   const stats = await h.getFmtStats();
   assert.ok(stats && stats.builds >= 1);
 });

@@ -3726,15 +3726,20 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\makeatletter\\catcode`\\@=11\\makeatother',
     '\\usepackage[T1]{fontenc}',
     '\\usepackage{graphicx,xcolor,ulem}',
+    '\\usepackage[colorlinks=true]{hyperref}',
     '\\DeclareRobustCommand\\DIFgraphicsold[2][]{%',
     '  \\includegraphics[#1,totalheight=\\DIF@oldheight,keepaspectratio]{#2}}',
     '\\DeclareRobustCommand\\DIFgraphicspair[2]{\\begingroup\\sbox\\DIF@graphicsbox{#2}\\endgroup}',
+    '\\makeatletter',
+    '\\@ifundefined{ifDIF@linksnext}{\\newif\\ifDIF@linksnext}{}',
+    '\\providecommand\\DIFlinkcolor[1]{\\ifDIF@linksnext\\global\\DIF@linksnextfalse\\DIF@linkcolor{#1}\\fi}',
+    '\\let\\DIF@linkcolor\\@gobble',
     "\\def\\DIF@linkcolor@set#1{\\hypersetup{allcolors=#1}\\ifcsname color_if_exist:nT\\endcsname",
     "  \\csname color_if_exist:nT\\endcsname{hyp/color/cite}{\\hypersetup{citecolor=#1}}\\fi}",
     "\\def\\DIF@linkcolor@flag#1{\\@ifundefined{#1}{}{\\csname #1\\endcsname\\@tempswatrue\\fi}}",
     "\\def\\DIF@linkcolor@bool#1{\\@ifundefined{#1}{}{\\ifnum\\csname #1\\endcsname=1 \\@tempswatrue\\fi}}",
+    '\\makeatother',
     '\\AtBeginDocument{\\hypersetup{allcolors=blue}}',
-    '\\ExplSyntaxOn\\ExplSyntaxOff',
   ].join('\n');
   assert.equal(hasUnsafePreambleConstruct(safeDifftexrPreamble), false);
 
@@ -3748,6 +3753,15 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\IfFileExists{\\jobname.aux}{A}{B}',
     '\\documentclass{article}\n\\InputIfFileExists{\\jobname.aux}{}{}',
     '\\documentclass{article}\n\\newread\\r\\openin\\r=state.aux\\ifeof\\r\\fi\\closein\\r',
+    '\\documentclass{article}\n\\readline\\r to \\linebuf',
+    '\\documentclass{article}\n\\ExplSyntaxOn\\file_if_exist:nTF{\\jobname.aux}{A}{B}\\ExplSyntaxOff',
+    '\\documentclass{article}\n\\file_if_exist:nTF{\\jobname.aux}{A}{B}',
+    '\\documentclass{article}\n\\ExplSyntaxOn\\exp_args:Nc \\use:n {pdfinfo} {/Subject(KeepMe)}\\ExplSyntaxOff',
+    '\\documentclass{article}\n\\ExpandArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}',
+    '\\documentclass{article}\n\\ProvidesExplPackage{myhelper}{2026-01-01}{1.0}{desc}',
+    '\\documentclass{article}\n\\pdffilesize{\\jobname.aux}',
+    '\\documentclass{article}\n\\scantokens{\\def\\x{1}}',
+    '\\documentclass{article}\n\\ExplSyntaxOn\\ExplSyntaxOff',
     '\\documentclass{article}\n\\csname pdfinfo\\endcsname{/Subject (S)}',
     '\\documentclass{article}\n\\UseName{pdfinfo}{/Subject (S)}',
     '\\documentclass{article}\n\\dump',
@@ -3756,6 +3770,7 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\end{document}',
     '\\documentclass{article}\n\\pdfinfo{/Subject (Meta)}',
     '\\documentclass{article}\n\\pdfcatalog{/PageMode /UseOutlines}',
+    '\\documentclass{article}\n\\pdfpageresources{/ExtGState << >>}',
     '\\documentclass{article}\n\\makeindex',
     '\\documentclass{article}\n\\special{papersize=8.5in,11in}',
     '\\documentclass{article}\n\\catcode`\\%=12',
@@ -3774,16 +3789,31 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     assert.equal(hasUnsafePreambleConstruct(unsafe), true, `Expected unsafe preamble to be rejected: ${unsafe.slice(0, 80)}`);
   }
 
-  // Loaded dependency checks allow normal .sty \endinput and braced \sbox, but reject \pdfinfo / \makeindex / \csname / \IfFileExists / depth-0 \special
+  // Loaded dependency checks allow normal .sty \endinput and braced \sbox, but reject unsafe PDF/file/expl3/computed constructs
   assert.equal(
     isUnsafeLoadedDependencyContent('\\ProvidesPackage{ok}\n\\DeclareRobustCommand\\foo[1]{\\sbox0{#1}}\n\\endinput\n'),
     false,
   );
-  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad}\n\\pdfinfo{/Title (X)}\n\\endinput\n'), true);
-  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad2}\n\\makeindex\n'), true);
-  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad3}\n\\special{x}\n'), true);
-  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad4}\n\\csname pdfinfo\\endcsname{/T (1)}\n'), true);
-  assert.equal(isUnsafeLoadedDependencyContent('\\ProvidesPackage{bad5}\n\\IfFileExists{state.aux}{}{}\n'), true);
+  for (const unsafeDep of [
+    '\\ProvidesPackage{bad}\n\\pdfinfo{/Title (X)}\n\\endinput\n',
+    '\\ProvidesPackage{bad2}\n\\makeindex\n',
+    '\\ProvidesPackage{bad3}\n\\special{x}\n',
+    '\\ProvidesPackage{bad4}\n\\csname pdfinfo\\endcsname{/T (1)}\n',
+    '\\ProvidesPackage{bad5}\n\\IfFileExists{state.aux}{}{}\n',
+    '\\ProvidesPackage{bad6}\n\\ExplSyntaxOn\\file_if_exist:nTF{\\jobname.aux}{A}{B}\\ExplSyntaxOff\n',
+    '\\ProvidesPackage{bad7}\n\\file_if_exist:nTF{\\jobname.aux}{A}{B}\n',
+    '\\ProvidesPackage{bad8}\n\\ExplSyntaxOn\\exp_args:Nc \\use:n {pdfinfo} {/Subject(KeepMe)}\\ExplSyntaxOff\n',
+    '\\ProvidesPackage{bad9}\n\\ExpandArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}\n',
+    '\\ProvidesExplPackage{myhelper}{2026-01-01}{1.0}{desc}\n',
+    '\\ProvidesPackage{bad10}\n\\pdffilesize{\\jobname.aux}\n',
+    '\\ProvidesPackage{bad11}\n\\scantokens{\\def\\x{1}}\n',
+  ]) {
+    assert.equal(
+      isUnsafeLoadedDependencyContent(unsafeDep),
+      true,
+      `Expected unsafe loaded dep to be rejected: ${unsafeDep.slice(0, 80)}`,
+    );
+  }
 
   // Escaped % comment containing \dump is ignored
   assert.equal(
@@ -4263,7 +4293,7 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
   let iniExtraOutputs = [];
   let iniWarningLog = '';
   let iniIncompleteCond = false;
-  let iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:||0|0|0|';
+  let iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:|||0|0|0|0|';
   let loadedDepsSeen = [];
   let bodyErrorAlsoFailsOrig = true;
 
@@ -4690,7 +4720,7 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
   iniIncompleteCond = false;
 
   // Non-clean engine PDF state marker at -ini dump rejects caching!
-  iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:/Rotate 90||0|0|0|';
+  iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:/Rotate 90|||0|0|0|0|';
   await postPlan('diff.tex', 'pdftex_bibtex8');
   observedCmds = [];
   await env.pipeline.compile(
@@ -4704,7 +4734,7 @@ test('busytex-aux-capture accelerator & TexCompiler accelerate wiring', async ()
     'pdftex_bibtex8',
   );
   assert.equal(observedCmds[1].includes('/texlive/pdflatex.fmt'), true);
-  iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:||0|0|0|';
+  iniPdfStateLine = '__DIFFTEXR_PDFSTATE__:|||0|0|0|0|';
 
   // Adding a generated aux file (state.aux) between compiles changes projectPathSetHash -> rebuilds instead of stale hit!
   observedFlsDefs = './defs.tex';

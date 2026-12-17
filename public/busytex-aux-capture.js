@@ -95,14 +95,18 @@
     /\\begin\s*\{filecontents\*?\}/,
     /\\(?:openout|closeout|write18|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)\b/,
     /\\immediate\s*\\write\b/,
-    /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|@input|@input@)(?![A-Za-z])/,
-    /\\(?:file_if_exist|ior_open|ior_str_get|ior_get)(?![A-Za-z@:])/,
-    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdfpageattr|pdfpagesattr|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfoutline|pdfthread|pdfmapfile|pdfmapline|pdfcolorstackinit)\b/,
+    /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|readline|@input@?)(?![A-Za-z@])/,
+    /\\(?:file|ior|iow|sys|pdf)_[A-Za-z0-9_]+:[A-Za-z]*/,
+    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdfpageattr|pdfpagesattr|pdfpageresources|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfoutline|pdfthread|pdfmapfile|pdfmapline|pdfcolorstackinit|pdfextension|pdfvariable|pdfprimitive|pdffilesize|pdffilemoddate|pdffiledump|pdfmdfivesum)\b/,
   ];
-  const COMPUTED_CS_RE = /\\(?:csname|UseName|csuse|nameuse|@nameuse)(?![A-Za-z])/;
+  const UNSAFE_COMPUTED_PATTERNS = [
+    /\\(?:csname|UseName|ExpandArgs|csuse|csletcs|letcs|nameuse|@nameuse|scantokens|everyeof)(?![A-Za-z@])/,
+    /\\(?:ExplSyntaxOn|ProvidesExplPackage|ProvidesExplClass|ProvidesExplFile)(?![A-Za-z@])/,
+    /\\(?:exp_args|exp_not|cs_[A-Za-z0-9_]+|use(?:_[A-Za-z0-9_]+)?|tl_rescan|char_set_catcode[A-Za-z0-9_]*|cctab_[A-Za-z0-9_]+):[A-Za-z]*/,
+  ];
   const PDFSTATE_PROBE_CMD =
-    '\\immediate\\write-1{__DIFFTEXR_PDFSTATE__:\\the\\pdfpageattr|\\the\\pdfpagesattr|\\the\\pdflastobj|\\the\\pdflastxform|\\the\\pdflastximage|}';
-  const PDFSTATE_CLEAN_MARKER = '__DIFFTEXR_PDFSTATE__:||0|0|0|';
+    '\\immediate\\write-1{__DIFFTEXR_PDFSTATE__:\\the\\pdfpageattr|\\the\\pdfpagesattr|\\the\\pdfpageresources|\\the\\pdflastobj|\\the\\pdflastxform|\\the\\pdflastximage|\\the\\pdflastannot|}';
+  const PDFSTATE_CLEAN_MARKER = '__DIFFTEXR_PDFSTATE__:|||0|0|0|0|';
   const PDFSTATE_NONZERO_OBJ_RE =
     /[1-9]\d*\s+(?:indirect objects|PDF objects out of|named destinations out of)/;
   const UNSAFE_PREAMBLE_EXTRA_PATTERNS = [
@@ -924,8 +928,9 @@
     for (const re of UNSAFE_PREAMBLE_EXTRA_PATTERNS) {
       if (re.test(clean)) return true;
     }
-    if (COMPUTED_CS_RE.test(stripKnownDifftexrCsnameDefs(clean))) {
-      return true;
+    const cleanForComputed = stripKnownDifftexrCsnameDefs(clean);
+    for (const re of UNSAFE_COMPUTED_PATTERNS) {
+      if (re.test(cleanForComputed)) return true;
     }
     if (hasUnsafeCatcodeMutation(clean)) {
       return true;
@@ -940,8 +945,9 @@
     for (const re of UNSAFE_SHARED_PATTERNS) {
       if (re.test(clean)) return true;
     }
-    if (COMPUTED_CS_RE.test(stripKnownDifftexrCsnameDefs(clean))) {
-      return true;
+    const cleanForComputed = stripKnownDifftexrCsnameDefs(clean);
+    for (const re of UNSAFE_COMPUTED_PATTERNS) {
+      if (re.test(cleanForComputed)) return true;
     }
     if (hasUnsafeCatcodeMutation(clean)) {
       return true;
