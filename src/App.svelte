@@ -2200,6 +2200,7 @@
         lines,
         displayBlock.startLine,
         displayBlock.endLine,
+        { envName: displayBlock.envName },
       );
       const logicalRows = collectDisplayMathLogicalRows(
         lines,
@@ -2240,6 +2241,10 @@
             displayBlock.envName,
             blockAnalysis.hasExplicitTag,
           ),
+          explicitTagLabels:
+            blockAnalysis.explicitTagLabels.size > 0
+              ? blockAnalysis.explicitTagLabels
+              : undefined,
         },
       };
     }

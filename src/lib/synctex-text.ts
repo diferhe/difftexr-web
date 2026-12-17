@@ -60,12 +60,14 @@ export interface ForwardRefineOptions {
   blockLineIndex?: number;
   blockLineCount?: number;
   allowEquationTags?: boolean;
+  explicitTagLabels?: ReadonlySet<string>;
 }
 
 export interface BuildPdfMathTokenOptions {
   allowEquationTags?: boolean;
   allowIsolatedMarginTags?: boolean;
   literalParenTags?: ReadonlySet<string>;
+  explicitTagLabels?: ReadonlySet<string>;
 }
 
 export interface RefinedForwardTarget {
@@ -1416,7 +1418,62 @@ const ROW_SPACING_NUMERIC_DIMEN_RE =
   /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:true\s*)?(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)(?:\s+(?:plus|minus)\s+[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:true\s*)?(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu|fil{1,3}))*$/i;
 
 const ROW_SPACING_MACRO_DIMEN_RE =
-  /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*|[+-]\s*)?\\([a-zA-Z]+|z@)$/;
+  /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*|[+-]\s*)?\\([a-zA-Z@]+)$/;
+
+const SPACE_SKIPPING_ROW_BREAK_ENVS = new Set(['eqnarray', 'eqnarray*', 'array']);
+
+const LENGTH_DECL_CMD_RE =
+  /\\(?:newlength|newskip|newdimen|newmuskip|setlength|addtolength|settowidth|settoheight|settodepth|dimendef|skipdef)(?![a-zA-Z])\s*(?:\{\s*\\([a-zA-Z@]+)\s*\}|\\([a-zA-Z@]+))/g;
+
+export function extractDeclaredLengthMacros(
+  linesOrText: string | ReadonlyArray<string>,
+  maxLine?: number,
+): Set<string> {
+  const out = new Set<string>();
+  const lines = typeof linesOrText === 'string' ? linesOrText.split(/\r\n|\r|\n/) : linesOrText;
+  const limit =
+    maxLine !== undefined && Number.isFinite(maxLine)
+      ? Math.min(lines.length, Math.max(0, Math.floor(maxLine)))
+      : lines.length;
+
+  for (let idx = 0; idx < limit; idx++) {
+    const rawLine = lines[idx] ?? '';
+    if (
+      !rawLine.includes('length') &&
+      !rawLine.includes('skip') &&
+      !rawLine.includes('dimen') &&
+      !rawLine.includes('setto')
+    ) {
+      continue;
+    }
+    const end = findUnescapedCommentStart(rawLine);
+    const visible = rawLine.slice(0, end);
+    let pos = 0;
+    while (pos < end) {
+      if (visible[pos] !== '\\') {
+        pos += 1;
+        continue;
+      }
+      const verbEnd = skipInlineVerbatim(visible, pos, end);
+      if (verbEnd !== null) {
+        pos = verbEnd;
+        continue;
+      }
+      LENGTH_DECL_CMD_RE.lastIndex = pos;
+      const m = LENGTH_DECL_CMD_RE.exec(visible);
+      if (m && m.index === pos) {
+        const name = m[1] ?? m[2];
+        if (name) {
+          out.add(name);
+        }
+        pos += m[0].length;
+        continue;
+      }
+      pos += 1;
+    }
+  }
+  return out;
+}
 
 const TEX_ROW_SPACING_LENGTH_MACROS = new Set([
   'jot',
@@ -1465,7 +1522,7 @@ const TEX_ROW_SPACING_LENGTH_MACROS = new Set([
 const ETEX_DIMEN_EXPR_RE = /^[+-]?\s*\\(?:dimexpr|glueexpr|muexpr)(?![a-zA-Z])/;
 const REAL_UNIT_DIMEN_RE = /^(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)$/i;
 
-function isCompoundCalcDimen(s: string): boolean {
+function isCompoundCalcDimen(s: string, extraLengthMacros?: ReadonlySet<string>): boolean {
   let k = 0;
   const n = s.length;
   let parenDepth = 0;
@@ -1501,14 +1558,14 @@ function isCompoundCalcDimen(s: string): boolean {
         k += realMatch[0].length;
         continue;
       }
-      const macroMatch = /^\\(z@|[a-zA-Z]+)/.exec(s.slice(k));
+      const macroMatch = /^\\([a-zA-Z@]+)/.exec(s.slice(k));
       if (!macroMatch) return false;
       const cmd = macroMatch[1];
       k += macroMatch[0].length;
       if (cmd === 'relax') {
         continue;
       }
-      if (TEX_ROW_SPACING_LENGTH_MACROS.has(cmd)) {
+      if (TEX_ROW_SPACING_LENGTH_MACROS.has(cmd) || extraLengthMacros?.has(cmd)) {
         sawDimenAtom = true;
         continue;
       }
@@ -1542,11 +1599,17 @@ function isCompoundCalcDimen(s: string): boolean {
   return sawDimenAtom && parenDepth === 0;
 }
 
-function isRowSpacingDimen(dimText: string): boolean {
+function isRowSpacingDimen(
+  dimText: string,
+  extraLengthMacros?: ReadonlySet<string>,
+): boolean {
   if (!dimText) return false;
   if (ROW_SPACING_NUMERIC_DIMEN_RE.test(dimText)) return true;
   const macroMatch = ROW_SPACING_MACRO_DIMEN_RE.exec(dimText);
-  if (macroMatch !== null && TEX_ROW_SPACING_LENGTH_MACROS.has(macroMatch[1])) {
+  if (
+    macroMatch !== null &&
+    (TEX_ROW_SPACING_LENGTH_MACROS.has(macroMatch[1]) || extraLengthMacros?.has(macroMatch[1]))
+  ) {
     return true;
   }
   if (ETEX_DIMEN_EXPR_RE.test(dimText)) {
@@ -1575,7 +1638,7 @@ function isRowSpacingDimen(dimText: string): boolean {
     }
     return pDepth === 0 && bDepth === 0;
   }
-  return isCompoundCalcDimen(dimText);
+  return isCompoundCalcDimen(dimText, extraLengthMacros);
 }
 
 function extractLiteralParenTags(maskedText: string, out: Set<string>): void {
@@ -1688,11 +1751,141 @@ function extractStandaloneLiteralParenTags(maskedText: string, out: Set<string>)
   }
 }
 
+const TAG_TEXT_WRAPPER_CMDS = new Set([
+  'text',
+  'textrm',
+  'textbf',
+  'textit',
+  'mathrm',
+  'mathbf',
+  'mathsf',
+  'mathtt',
+  'mathit',
+  'operatorname',
+  'emph',
+  'mbox',
+  'hbox',
+  'scriptstyle',
+  'textstyle',
+  'displaystyle',
+]);
+
+const TAG_EXTRA_SYMBOL_MACROS: Record<string, string> = {
+  star: '⋆',
+  ast: '*',
+  dagger: '†',
+  ddagger: '‡',
+  prime: "'",
+};
+
+function normalizeEquationTagText(raw: string): string {
+  let out = '';
+  for (const ch of raw) {
+    if (WHITESPACE_CHAR_RE.test(ch)) continue;
+    out += foldMathChar(ch);
+  }
+  return out.toLowerCase();
+}
+
+function unwrapExplicitTagBody(rawTagBody: string): string {
+  let s = rawTagBody;
+  for (let pass = 0; pass < 4; pass++) {
+    let out = '';
+    let changed = false;
+    let i = 0;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '$') {
+        i += 1;
+        changed = true;
+        continue;
+      }
+      if (ch === '\\') {
+        if (i + 1 >= s.length) {
+          i += 1;
+          continue;
+        }
+        const nc = s[i + 1];
+        if (!isAsciiLetter(nc)) {
+          if (nc === ' ' || nc === ',' || nc === ';' || nc === ':' || nc === '!') {
+            changed = true;
+          } else {
+            out += nc;
+          }
+          i += 2;
+          continue;
+        }
+        let cmdEnd = i + 1;
+        while (cmdEnd < s.length && isAsciiLetter(s[cmdEnd])) {
+          cmdEnd++;
+        }
+        const cmd = s.slice(i + 1, cmdEnd);
+        if (cmd === 'quad' || cmd === 'qquad') {
+          changed = true;
+          i = cmdEnd;
+          continue;
+        }
+        if (TAG_TEXT_WRAPPER_CMDS.has(cmd)) {
+          const sp = skipSpaces(s, cmdEnd, s.length);
+          if (sp < s.length && s[sp] === '{') {
+            const close = findMatchingDelim(s, sp, s.length, '{', '}');
+            if (close !== -1) {
+              out += s.slice(sp + 1, close);
+              changed = true;
+              i = close + 1;
+              continue;
+            }
+          }
+          changed = true;
+          i = cmdEnd;
+          continue;
+        }
+        const sym = TAG_EXTRA_SYMBOL_MACROS[cmd] ?? MATH_COMMAND_TO_CANONICAL[cmd];
+        if (sym !== undefined) {
+          out += sym;
+          changed = true;
+          i = cmdEnd;
+          continue;
+        }
+        out += cmd;
+        i = cmdEnd;
+        continue;
+      }
+      if (ch === '{' || ch === '}') {
+        changed = true;
+        i += 1;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    s = out;
+    if (!changed) break;
+  }
+  return s;
+}
+
+function extractExplicitTagNormalizedLabels(
+  rawTagBody: string,
+  starred: boolean,
+  out: Set<string>,
+): void {
+  const cleaned = unwrapExplicitTagBody(rawTagBody);
+  const norm = normalizeEquationTagText(cleaned);
+  if (!norm) return;
+  const label = starred ? norm : `(${norm})`;
+  out.add(label);
+  if (label.includes('⋆')) {
+    out.add(label.replace(/⋆/g, '*'));
+  }
+}
+
 export interface DisplayMathLineSegment {
   startCol: number;
   endCol: number;
   hasBody: boolean;
   endedByBreak: boolean;
+  explicitTagLabels: Set<string>;
 }
 
 export interface DisplayMathRowSegment {
@@ -1708,6 +1901,7 @@ export interface AnalyzedDisplayMathLine {
   maskedText: string;
   endsRow: boolean;
   hasExplicitTag: boolean;
+  explicitTagLabels: Set<string>;
   literalParenTags: Set<string>;
   standaloneLiteralParenTags: Set<string>;
   segments: DisplayMathLineSegment[];
@@ -1716,6 +1910,7 @@ export interface AnalyzedDisplayMathLine {
 export interface AnalyzedDisplayMathBlock {
   byLine: Map<number, AnalyzedDisplayMathLine>;
   hasExplicitTag: boolean;
+  explicitTagLabels: Set<string>;
   literalParenTags: Set<string>;
   standaloneLiteralParenTags: Set<string>;
 }
@@ -1725,6 +1920,7 @@ export interface DisplayMathLogicalRow {
   lines: number[];
   segments: DisplayMathRowSegment[];
   representativeLine: number;
+  explicitTagLabels?: Set<string>;
 }
 
 /**
@@ -1737,8 +1933,11 @@ export function analyzeDisplayMathBlock(
   lines: ReadonlyArray<string>,
   startLine: number,
   endLine: number,
+  opts?: { envName?: string; declaredLengthMacros?: ReadonlySet<string> },
 ): AnalyzedDisplayMathBlock {
+  const declaredLengths = opts?.declaredLengthMacros ?? extractDeclaredLengthMacros(lines, endLine);
   const byLine = new Map<number, AnalyzedDisplayMathLine>();
+  const explicitTagLabels = new Set<string>();
   const literalParenTags = new Set<string>();
   const standaloneLiteralParenTags = new Set<string>();
   let blockHasExplicitTag = false;
@@ -1749,11 +1948,21 @@ export function analyzeDisplayMathBlock(
     remainingRequired: number;
     inDelim: { open: '[' | '{'; close: ']' | '}'; depth: number } | null;
     optionalDimenOnly?: boolean;
+    allowSpaceSkip?: boolean;
+    captureTag?: { starred: boolean; rawChars: string[] };
   }
 
   let pending: PendingMetaState | null = null;
-  let innerEnvDepth = 0;
+  const innerEnvStack: string[] = [];
   let braceDepth = 0;
+  let displayBaseBraceDepth = 0;
+  let sawDisplayOpener = false;
+  let activeDisplayEnv: string | null = opts?.envName ?? null;
+  const allowSpaceBeforeRowSpacing = (): boolean => {
+    const curEnv =
+      innerEnvStack.length > 0 ? innerEnvStack[innerEnvStack.length - 1] : activeDisplayEnv;
+    return Boolean(curEnv && SPACE_SKIPPING_ROW_BREAK_ENVS.has(curEnv));
+  };
 
   for (let ln = startLine; ln <= endLine; ln++) {
     const rawLine = lines[ln - 1] ?? '';
@@ -1771,10 +1980,13 @@ export function analyzeDisplayMathBlock(
     let sawDelimiter = false;
     let sawMetadata = false;
     let sawLineBreak = false;
+    let sawDisplayCloser = false;
     let endsRow = false;
     let lineHasExplicitTag = false;
+    const lineExplicitTagLabels = new Set<string>();
     let segStart = 0;
     let segSawBody = false;
+    let segExplicitTags = new Set<string>();
     const lineSegments: DisplayMathLineSegment[] = [];
     let justSetOptionalDimenPending = false;
     const tryMatchRowSpacingBracket = (openCol: number): number | null => {
@@ -1782,7 +1994,7 @@ export function analyzeDisplayMathBlock(
       const close = findMatchingDelim(rawLine, openCol, end, '[', ']');
       if (close !== -1) {
         const dimText = rawLine.slice(openCol + 1, close).trim();
-        if (!isRowSpacingDimen(dimText)) return null;
+        if (!isRowSpacingDimen(dimText, declaredLengths)) return null;
         sawMetadata = true;
         maskRange(openCol, close + 1);
         pending = null;
@@ -1825,7 +2037,7 @@ export function analyzeDisplayMathBlock(
         if (stepRes.closeIdx !== -1) {
           parts.push(lookRaw.slice(0, stepRes.closeIdx).trim());
           const joined = parts.filter(Boolean).join(' ').trim();
-          if (!isRowSpacingDimen(joined)) return null;
+          if (!isRowSpacingDimen(joined, declaredLengths)) return null;
           sawMetadata = true;
           maskRange(openCol, end);
           pending = {
@@ -1848,6 +2060,9 @@ export function analyzeDisplayMathBlock(
         if (pending.inDelim !== null) {
           sawMetadata = true;
           if (rawLine[i] === '\\' && i + 1 < end) {
+            if (pending.captureTag) {
+              pending.captureTag.rawChars.push(rawLine.slice(i, i + 2));
+            }
             maskRange(i, i + 2);
             i += 2;
             continue;
@@ -1856,9 +2071,25 @@ export function analyzeDisplayMathBlock(
           maskRange(i, i + 1);
           if (ch === pending.inDelim.open) {
             pending.inDelim.depth += 1;
+            if (pending.captureTag) {
+              pending.captureTag.rawChars.push(ch);
+            }
           } else if (ch === pending.inDelim.close) {
             pending.inDelim.depth -= 1;
             if (pending.inDelim.depth <= 0) {
+              if (pending.captureTag) {
+                const capturedTags = new Set<string>();
+                extractExplicitTagNormalizedLabels(
+                  pending.captureTag.rawChars.join(''),
+                  pending.captureTag.starred,
+                  capturedTags,
+                );
+                for (const label of capturedTags) {
+                  lineExplicitTagLabels.add(label);
+                  segExplicitTags.add(label);
+                  explicitTagLabels.add(label);
+                }
+              }
               if (pending.inDelim.open === '[') {
                 pending.remainingOptional = Math.max(0, pending.remainingOptional - 1);
               } else {
@@ -1872,7 +2103,11 @@ export function analyzeDisplayMathBlock(
               ) {
                 pending = null;
               }
+            } else if (pending.captureTag) {
+              pending.captureTag.rawChars.push(ch);
             }
+          } else if (pending.captureTag) {
+            pending.captureTag.rawChars.push(ch);
           }
           i += 1;
           continue;
@@ -1889,14 +2124,14 @@ export function analyzeDisplayMathBlock(
             sawMetadata = true;
             maskRange(i, i + 1);
             pending.allowStar = false;
-            i += 1;
+            i = pending.allowSpaceSkip ? skipSpaces(rawLine, i + 1, end) : i + 1;
             if (i < end && rawLine[i] === '[') {
               const nextCol = tryMatchRowSpacingBracket(i);
               if (nextCol !== null) {
                 i = nextCol;
                 continue;
               }
-            } else if (i === end && end < rawLine.length) {
+            } else if (i === end && (pending.allowSpaceSkip || end < rawLine.length)) {
               justSetOptionalDimenPending = true;
               continue;
             }
@@ -1917,6 +2152,9 @@ export function analyzeDisplayMathBlock(
           sawMetadata = true;
           maskRange(i, i + 1);
           pending.allowStar = false;
+          if (pending.captureTag) {
+            pending.captureTag.starred = true;
+          }
           if (pending.remainingOptional === 0 && pending.remainingRequired === 0) {
             pending = null;
           }
@@ -1970,6 +2208,33 @@ export function analyzeDisplayMathBlock(
 
       if (ch === '$' && i + 1 < end && rawLine[i + 1] === '$') {
         sawDelimiter = true;
+        if (!sawDisplayOpener) {
+          sawDisplayOpener = true;
+          activeDisplayEnv = '$$';
+          displayBaseBraceDepth = braceDepth;
+          sawBody = false;
+          segSawBody = false;
+          lineSegments.length = 0;
+          segExplicitTags = new Set();
+          segStart = i + 2;
+          i += 2;
+          continue;
+        }
+        if (innerEnvStack.length === 0 && activeDisplayEnv === '$$') {
+          sawDisplayCloser = true;
+          if (segSawBody || segExplicitTags.size > 0) {
+            lineSegments.push({
+              startCol: segStart,
+              endCol: i,
+              hasBody: segSawBody,
+              endedByBreak: false,
+              explicitTagLabels: segExplicitTags,
+            });
+            segSawBody = false;
+            segExplicitTags = new Set();
+          }
+          break;
+        }
         i += 2;
         continue;
       }
@@ -1994,8 +2259,42 @@ export function analyzeDisplayMathBlock(
       }
 
       const nextCh = rawLine[i + 1];
-      if (nextCh === '[' || nextCh === ']') {
+      if (nextCh === '[') {
         sawDelimiter = true;
+        if (!sawDisplayOpener) {
+          sawDisplayOpener = true;
+          activeDisplayEnv = '\\[';
+          displayBaseBraceDepth = braceDepth;
+          sawBody = false;
+          segSawBody = false;
+          lineSegments.length = 0;
+          segExplicitTags = new Set();
+          segStart = i + 2;
+        }
+        i += 2;
+        continue;
+      }
+      if (nextCh === ']') {
+        sawDelimiter = true;
+        if (
+          sawDisplayOpener &&
+          innerEnvStack.length === 0 &&
+          (activeDisplayEnv === '\\[' || activeDisplayEnv === null)
+        ) {
+          sawDisplayCloser = true;
+          if (segSawBody || segExplicitTags.size > 0) {
+            lineSegments.push({
+              startCol: segStart,
+              endCol: i,
+              hasBody: segSawBody,
+              endedByBreak: false,
+              explicitTagLabels: segExplicitTags,
+            });
+            segSawBody = false;
+            segExplicitTags = new Set();
+          }
+          break;
+        }
         i += 2;
         continue;
       }
@@ -2005,35 +2304,64 @@ export function analyzeDisplayMathBlock(
         sawLineBreak = true;
         let cur = i + 2;
         let sawStar = false;
-        if (cur < end && rawLine[cur] === '*') {
-          cur++;
-          sawStar = true;
-        }
-        if (cur < end && rawLine[cur] === '[') {
-          const matchedNext = tryMatchRowSpacingBracket(cur);
-          if (matchedNext !== null) {
-            cur = matchedNext;
+        const spaceSkip = allowSpaceBeforeRowSpacing();
+        if (spaceSkip) {
+          let scan = skipSpaces(rawLine, cur, end);
+          if (scan < end && rawLine[scan] === '*') {
+            sawStar = true;
+            cur = scan + 1;
+            scan = skipSpaces(rawLine, cur, end);
           }
-        } else if (cur === end && end < rawLine.length) {
-          pending = {
-            allowStar: !sawStar,
-            remainingOptional: 1,
-            remainingRequired: 0,
-            inDelim: null,
-            optionalDimenOnly: true,
-          };
-          justSetOptionalDimenPending = true;
+          if (scan < end && rawLine[scan] === '[') {
+            const matchedNext = tryMatchRowSpacingBracket(scan);
+            if (matchedNext !== null) {
+              cur = matchedNext;
+            }
+          } else if (scan >= end) {
+            pending = {
+              allowStar: !sawStar,
+              remainingOptional: 1,
+              remainingRequired: 0,
+              inDelim: null,
+              optionalDimenOnly: true,
+              allowSpaceSkip: true,
+            };
+            justSetOptionalDimenPending = true;
+            cur = scan;
+          }
+        } else {
+          if (cur < end && rawLine[cur] === '*') {
+            cur++;
+            sawStar = true;
+          }
+          if (cur < end && rawLine[cur] === '[') {
+            const matchedNext = tryMatchRowSpacingBracket(cur);
+            if (matchedNext !== null) {
+              cur = matchedNext;
+            }
+          } else if (cur === end && end < rawLine.length) {
+            pending = {
+              allowStar: !sawStar,
+              remainingOptional: 1,
+              remainingRequired: 0,
+              inDelim: null,
+              optionalDimenOnly: true,
+            };
+            justSetOptionalDimenPending = true;
+          }
         }
-        if (innerEnvDepth === 0 && braceDepth === 0) {
+        if (innerEnvStack.length === 0 && braceDepth <= displayBaseBraceDepth) {
           endsRow = true;
           lineSegments.push({
             startCol: segStart,
             endCol: breakStart,
             hasBody: segSawBody,
             endedByBreak: true,
+            explicitTagLabels: segExplicitTags,
           });
           segStart = cur;
           segSawBody = false;
+          segExplicitTags = new Set();
         }
         i = cur;
         continue;
@@ -2072,6 +2400,7 @@ export function analyzeDisplayMathBlock(
             remainingOptional: metaSpec.maxOptional,
             remainingRequired: metaSpec.required,
             inDelim: null,
+            captureTag: cmd === 'tag' ? { starred: false, rawChars: [] } : undefined,
           };
         }
         i = cmdEnd;
@@ -2093,6 +2422,16 @@ export function analyzeDisplayMathBlock(
               cur = argClose + 1;
               remainingReq -= 1;
             }
+            if (!sawDisplayOpener) {
+              sawDisplayOpener = true;
+              activeDisplayEnv = parsed.envName;
+              displayBaseBraceDepth = braceDepth;
+              sawBody = false;
+              segSawBody = false;
+              lineSegments.length = 0;
+              segExplicitTags = new Set();
+              segStart = cur;
+            }
             if (remainingReq > 0) {
               pending = {
                 allowStar: false,
@@ -2101,15 +2440,32 @@ export function analyzeDisplayMathBlock(
                 inDelim: null,
               };
             }
+            i = cur;
+            continue;
+          }
+          if (sawDisplayOpener && innerEnvStack.length === 0) {
+            sawDisplayCloser = true;
+            if (segSawBody || segExplicitTags.size > 0) {
+              lineSegments.push({
+                startCol: segStart,
+                endCol: i,
+                hasBody: segSawBody,
+                endedByBreak: false,
+                explicitTagLabels: segExplicitTags,
+              });
+              segSawBody = false;
+              segExplicitTags = new Set();
+            }
+            break;
           }
           i = cur;
           continue;
         }
         if (parsed) {
           if (cmd === 'begin') {
-            innerEnvDepth += 1;
-          } else if (innerEnvDepth > 0) {
-            innerEnvDepth -= 1;
+            innerEnvStack.push(parsed.envName);
+          } else if (innerEnvStack.length > 0) {
+            innerEnvStack.pop();
           }
           sawBody = true;
           segSawBody = true;
@@ -2128,15 +2484,22 @@ export function analyzeDisplayMathBlock(
       i = cmdEnd;
     }
 
+    if (pending?.inDelim !== null && pending?.captureTag) {
+      pending.captureTag.rawChars.push(' ');
+    }
     if (pending?.optionalDimenOnly && !justSetOptionalDimenPending && end === rawLine.length) {
       pending = null;
     }
-    if (segStart < end || segSawBody || lineSegments.length === 0) {
+    if (
+      (!sawDisplayCloser && (segStart < end || segSawBody || segExplicitTags.size > 0)) ||
+      lineSegments.length === 0
+    ) {
       lineSegments.push({
         startCol: segStart,
         endCol: end,
         hasBody: segSawBody,
         endedByBreak: false,
+        explicitTagLabels: segExplicitTags,
       });
     }
 
@@ -2173,6 +2536,7 @@ export function analyzeDisplayMathBlock(
       maskedText,
       endsRow,
       hasExplicitTag: lineHasExplicitTag,
+      explicitTagLabels: lineExplicitTagLabels,
       literalParenTags: lineLiteralTags,
       standaloneLiteralParenTags: lineStandaloneTags,
       segments: lineSegments,
@@ -2182,6 +2546,7 @@ export function analyzeDisplayMathBlock(
   return {
     byLine,
     hasExplicitTag: blockHasExplicitTag,
+    explicitTagLabels,
     literalParenTags,
     standaloneLiteralParenTags,
   };
@@ -2201,9 +2566,15 @@ export function collectDisplayMathLogicalRows(
     bodyLines: number[];
     tokenizedLines: number[];
     segments: DisplayMathRowSegment[];
+    explicitTagLabels: Set<string>;
   }
   const rows: RowAccum[] = [];
-  let currentRow: RowAccum = { bodyLines: [], tokenizedLines: [], segments: [] };
+  let currentRow: RowAccum = {
+    bodyLines: [],
+    tokenizedLines: [],
+    segments: [],
+    explicitTagLabels: new Set(),
+  };
 
   for (let ln = startLine; ln <= endLine; ln++) {
     const info = block.byLine.get(ln);
@@ -2218,6 +2589,7 @@ export function collectDisplayMathLogicalRows(
               endCol: masked.length,
               hasBody: !isNonBody,
               endedByBreak: Boolean(info?.endsRow),
+              explicitTagLabels: new Set(info?.explicitTagLabels),
             },
           ];
     const lineTokens = segments.some((s) => s.hasBody)
@@ -2228,7 +2600,17 @@ export function collectDisplayMathLogicalRows(
         })
       : [];
 
-    for (const seg of segments) {
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const seg = segments[sIdx];
+      if (seg.explicitTagLabels) {
+        for (const label of seg.explicitTagLabels) {
+          currentRow.explicitTagLabels.add(label);
+        }
+      } else if (sIdx === 0 && info?.explicitTagLabels) {
+        for (const label of info.explicitTagLabels) {
+          currentRow.explicitTagLabels.add(label);
+        }
+      }
       if (seg.hasBody) {
         currentRow.segments.push({
           line: ln,
@@ -2249,7 +2631,12 @@ export function collectDisplayMathLogicalRows(
         if (currentRow.segments.length > 0) {
           rows.push(currentRow);
         }
-        currentRow = { bodyLines: [], tokenizedLines: [], segments: [] };
+        currentRow = {
+          bodyLines: [],
+          tokenizedLines: [],
+          segments: [],
+          explicitTagLabels: new Set(),
+        };
       }
     }
   }
@@ -2263,16 +2650,19 @@ export function collectDisplayMathLogicalRows(
       lines: r.bodyLines,
       segments: r.segments,
       representativeLine: r.tokenizedLines[0] ?? r.bodyLines[0],
+      explicitTagLabels: r.explicitTagLabels,
     }));
   }
 
   const fallback: DisplayMathLogicalRow[] = [];
   for (let ln = startLine; ln <= endLine; ln++) {
+    const info = block.byLine.get(ln);
     fallback.push({
       rowIndex: fallback.length,
       lines: [ln],
       segments: [{ line: ln, startCol: 0, endCol: (lines[ln - 1] ?? '').length }],
       representativeLine: ln,
+      explicitTagLabels: new Set(info?.explicitTagLabels),
     });
   }
   return fallback;
@@ -2380,7 +2770,13 @@ function splitGraphemes(s: string): string[] {
 export function tokenizeLatexLine(
   lineText: string,
   lineNumber?: number,
-  opts?: { includeMathSymbols?: boolean; mathMode?: boolean; initialInMath?: boolean },
+  opts?: {
+    includeMathSymbols?: boolean;
+    mathMode?: boolean;
+    initialInMath?: boolean;
+    allowSpaceBeforeRowSpacing?: boolean;
+    declaredLengthMacros?: ReadonlySet<string>;
+  },
 ): SourceToken[] {
   const tokens: SourceToken[] = [];
   const visibleEnd = findUnescapedCommentStart(lineText);
@@ -2716,12 +3112,15 @@ export function tokenizeLatexLine(
           flushToken();
           i += 2;
           if (i < end && lineText[i] === '*') i++;
-          const bracketPos = includeMath && inMath ? i : skipSpaces(lineText, i, end);
+          const bracketPos =
+            includeMath && inMath && !opts?.allowSpaceBeforeRowSpacing
+              ? i
+              : skipSpaces(lineText, i, end);
           if (bracketPos < end && lineText[bracketPos] === '[') {
             const close = findMatchingDelim(lineText, bracketPos, end, '[', ']');
             if (close !== -1) {
               const dimText = lineText.slice(bracketPos + 1, close).trim();
-              if (isRowSpacingDimen(dimText)) {
+              if (isRowSpacingDimen(dimText, opts?.declaredLengthMacros)) {
                 i = close + 1;
               }
             }
@@ -4234,6 +4633,122 @@ function appendChunkChars(
   prevChunk.spanCount += 1;
 }
 
+function buildMergedTagGroupChunk(group: ReadonlyArray<MathRunChunk>): MathRunChunk {
+  const first = group[0];
+  const last = group[group.length - 1];
+  const mergedChars: ExpandedSpanChar[] = [...first.chars];
+  const mergedCharXs: number[] = [...first.charXs];
+  let top = first.top;
+  let bottom = first.bottom;
+  let right = first.right;
+  let heightSum = first.heightSum;
+  let spanCount = first.spanCount;
+
+  for (let i = 1; i < group.length; i++) {
+    const ch = group[i];
+    const prevRight = mergedCharXs[mergedCharXs.length - 1];
+    const nextLeft = ch.charXs[0];
+    const joinX =
+      nextLeft >= prevRight
+        ? 0.5 * (prevRight + nextLeft)
+        : Math.max(mergedCharXs[Math.max(0, mergedCharXs.length - 2)], nextLeft);
+    mergedCharXs[mergedCharXs.length - 1] = joinX;
+    for (let ci = 1; ci < ch.charXs.length; ci++) {
+      mergedCharXs.push(Math.max(mergedCharXs[mergedCharXs.length - 1], ch.charXs[ci]));
+    }
+    mergedChars.push(...ch.chars);
+    top = Math.min(top, ch.top);
+    bottom = Math.max(bottom, ch.bottom);
+    right = Math.max(right, ch.right);
+    heightSum += ch.heightSum;
+    spanCount += ch.spanCount;
+  }
+
+  return {
+    chars: mergedChars,
+    charXs: mergedCharXs,
+    top,
+    bottom,
+    right,
+    heightSum,
+    spanCount,
+    gutterBefore: first.gutterBefore,
+    lastSpanHeight: last.lastSpanHeight,
+    lastSpanBaselineY: last.lastSpanBaselineY,
+    lastSpanAsciiLettersOnly: last.lastSpanAsciiLettersOnly,
+  };
+}
+
+function mergeExplicitMarginTagChunks(
+  chunks: MathRunChunk[],
+  explicitTagLabels: ReadonlySet<string>,
+  viewportWidth: number,
+): MathRunChunk[] {
+  if (chunks.length < 2 || explicitTagLabels.size === 0) return chunks;
+  const hasW = Number.isFinite(viewportWidth) && viewportWidth > 0;
+  let curChunks = chunks;
+
+  const isContiguous = (arr: ReadonlyArray<MathRunChunk>, lo: number, hi: number): boolean => {
+    for (let k = lo + 1; k <= hi; k++) {
+      const gap = arr[k].charXs[0] - arr[k - 1].right;
+      if (gap > 14 || gap < -6) return false;
+    }
+    return true;
+  };
+
+  const joinNorm = (arr: ReadonlyArray<MathRunChunk>, lo: number, hi: number): string => {
+    let raw = '';
+    for (let k = lo; k <= hi; k++) {
+      raw += arr[k].chars.map((c) => c.char).join('').trim();
+    }
+    return normalizeEquationTagText(raw);
+  };
+
+  const minRightStart = Math.max(0, curChunks.length - 6);
+  for (let gStart = minRightStart; gStart <= curChunks.length - 2; gStart++) {
+    if (!isContiguous(curChunks, gStart, curChunks.length - 1)) continue;
+    const groupLeft = curChunks[gStart].charXs[0];
+    const groupRight = curChunks[curChunks.length - 1].right;
+    const marginOk =
+      gStart === 0
+        ? !hasW || groupLeft > viewportWidth * 0.5 || groupRight < viewportWidth * 0.5
+        : groupLeft - curChunks[gStart - 1].right >= 32 &&
+          (!hasW || groupLeft > viewportWidth * 0.5);
+    if (!marginOk) continue;
+    if (explicitTagLabels.has(joinNorm(curChunks, gStart, curChunks.length - 1))) {
+      curChunks = [
+        ...curChunks.slice(0, gStart),
+        buildMergedTagGroupChunk(curChunks.slice(gStart)),
+      ];
+      break;
+    }
+  }
+
+  if (curChunks.length >= 2) {
+    const maxLeftEnd = Math.min(curChunks.length - 1, 5);
+    for (let gEnd = maxLeftEnd; gEnd >= 1; gEnd--) {
+      if (!isContiguous(curChunks, 0, gEnd)) continue;
+      const groupLeft = curChunks[0].charXs[0];
+      const groupRight = curChunks[gEnd].right;
+      const marginOk =
+        gEnd === curChunks.length - 1
+          ? !hasW || groupLeft > viewportWidth * 0.5 || groupRight < viewportWidth * 0.5
+          : curChunks[gEnd + 1].charXs[0] - groupRight >= 32 &&
+            (!hasW || groupRight < viewportWidth * 0.5);
+      if (!marginOk) continue;
+      if (explicitTagLabels.has(joinNorm(curChunks, 0, gEnd))) {
+        curChunks = [
+          buildMergedTagGroupChunk(curChunks.slice(0, gEnd + 1)),
+          ...curChunks.slice(gEnd + 1),
+        ];
+        break;
+      }
+    }
+  }
+
+  return curChunks;
+}
+
 /**
  * Tokenize PDF text spans for mathematical formulas, preserving atomic variables,
  * Greek letters, math operators/relations, and right/left equation tags without
@@ -4259,6 +4774,7 @@ export function buildPdfMathTokens(
   const allowIsolatedTags =
     (opts?.allowIsolatedMarginTags ?? allowTags) && allowTags && displayMathContext;
   const literalParenTags = opts?.literalParenTags;
+  const explicitTagLabels = opts?.explicitTagLabels;
   const tokens: PdfMathToken[] = [];
   const chunksByLine: MathRunChunk[][] = [];
   const confirmedTagMargins: Array<{ left: number; right: number }> = [];
@@ -4285,7 +4801,15 @@ export function buildPdfMathTokens(
       .slice(trimStart, trimEnd)
       .map((c) => c.char)
       .join('');
-    if (!/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(rawTrimmed)) {
+    const isNumericTag = /^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(rawTrimmed);
+    const isCustomTag =
+      !isNumericTag &&
+      Boolean(
+        explicitTagLabels &&
+          explicitTagLabels.size > 0 &&
+          explicitTagLabels.has(normalizeEquationTagText(rawTrimmed)),
+      );
+    if (!isNumericTag && !isCustomTag) {
       return null;
     }
     const chunkLeft = chunk.charXs[trimStart] ?? chunk.charXs[0];
@@ -4293,15 +4817,24 @@ export function buildPdfMathTokens(
     const leftGap = cIdx > 0 ? chunkLeft - chunks[cIdx - 1].right : Number.POSITIVE_INFINITY;
     const rightGap =
       cIdx + 1 < chunks.length ? chunks[cIdx + 1].charXs[0] - chunkRight : Number.POSITIVE_INFINITY;
-    const multiChunkSeparated =
-      chunks.length >= 2 &&
-      ((cIdx === chunks.length - 1 && leftGap >= 32) ||
-        (cIdx === 0 && rightGap >= 32) ||
-        (leftGap >= 32 && rightGap >= 32));
+    const hasW = Number.isFinite(unrot.viewportWidth) && unrot.viewportWidth > 0;
+    const multiChunkSeparated = isCustomTag
+      ? chunks.length >= 2 &&
+        ((cIdx === chunks.length - 1 &&
+          leftGap >= 32 &&
+          (!hasW || chunkLeft > unrot.viewportWidth * 0.5)) ||
+          (cIdx === 0 &&
+            rightGap >= 32 &&
+            (!hasW || chunkRight < unrot.viewportWidth * 0.5)))
+      : chunks.length >= 2 &&
+        ((cIdx === chunks.length - 1 && leftGap >= 32) ||
+          (cIdx === 0 && rightGap >= 32) ||
+          (leftGap >= 32 && rightGap >= 32));
     return {
       trimStart,
       trimEnd,
       rawTrimmed,
+      isCustomTag,
       chunkLeft,
       chunkRight,
       multiChunkSeparated,
@@ -4315,7 +4848,7 @@ export function buildPdfMathTokens(
       return a.top - b.top;
     });
 
-    const chunks: MathRunChunk[] = [];
+    const rawChunks: MathRunChunk[] = [];
     let current: MathRunChunk | null = null;
     let sawWhitespaceSpan = false;
 
@@ -4371,7 +4904,7 @@ export function buildPdfMathTokens(
         }
 
         const gutterThreshold = Math.max(24, 3.8 * avgH);
-        chunks.push(prevChunk);
+        rawChunks.push(prevChunk);
         current = {
           chars,
           charXs,
@@ -4407,8 +4940,12 @@ export function buildPdfMathTokens(
     }
 
     if (current !== null) {
-      chunks.push(current);
+      rawChunks.push(current);
     }
+    const chunks =
+      allowTags && explicitTagLabels && explicitTagLabels.size > 0 && rawChunks.length >= 2
+        ? mergeExplicitMarginTagChunks(rawChunks, explicitTagLabels, unrot.viewportWidth)
+        : rawChunks;
     chunksByLine.push(chunks);
 
     const tagInfos = chunks.map((ch, cIdx) => getTagCandidateInfo(ch, chunks, cIdx));
@@ -4426,7 +4963,7 @@ export function buildPdfMathTokens(
         if (
           cIdx === 0 &&
           hasRightOuterTagCandidate &&
-          literalParenTags?.has(ti.rawTrimmed.toLowerCase())
+          (ti.isCustomTag || literalParenTags?.has(ti.rawTrimmed.toLowerCase()))
         ) {
           continue;
         }
@@ -4493,7 +5030,7 @@ export function buildPdfMathTokens(
       const len = chunk.chars.length;
       const chunkHeight = Math.max(0, chunk.bottom - chunk.top);
 
-      // Equation number tags like (1), (2), (3a), (2.1) horizontally separated from formula body
+      // Equation number tags like (1), (2), (3a), (2.1), or explicit \tag labels horizontally separated from formula body
       const tagInfo = getTagCandidateInfo(chunk, chunks, cIdx);
       if (tagInfo && allowTags) {
         let separatedOnLine = false;
@@ -4538,7 +5075,9 @@ export function buildPdfMathTokens(
           const width = Math.max(0, tagCharXs[tagCharXs.length - 1] - left);
           tokens.push({
             text: tagInfo.rawTrimmed,
-            norm: tagInfo.rawTrimmed.replace(/[()]/g, '').toLowerCase(),
+            norm: tagInfo.isCustomTag
+              ? normalizeEquationTagText(tagInfo.rawTrimmed)
+              : tagInfo.rawTrimmed.replace(/[()]/g, '').toLowerCase(),
             rawSym: tagInfo.rawTrimmed,
             isEquationTag: true,
             left,
@@ -5695,13 +6234,22 @@ export function refineForwardSyncTarget(
     }
   }
 
-  const forwardLiteralTags = useMath
-    ? analyzeDisplayMathBlock([sourceLineText], 1, 1).standaloneLiteralParenTags
-    : undefined;
+  const lineBlockAnalysis = useMath ? analyzeDisplayMathBlock([sourceLineText], 1, 1) : null;
+  const forwardLiteralTags = lineBlockAnalysis?.standaloneLiteralParenTags;
+  let forwardExplicitTags: ReadonlySet<string> | undefined = opts?.explicitTagLabels;
+  if (lineBlockAnalysis && lineBlockAnalysis.explicitTagLabels.size > 0) {
+    const merged = new Set<string>(opts?.explicitTagLabels);
+    for (const label of lineBlockAnalysis.explicitTagLabels) {
+      merged.add(label);
+    }
+    forwardExplicitTags = merged;
+  }
   const mathAllTokens = useMath
     ? buildPdfMathTokens(unrotPageData, Boolean(opts?.mathMode), {
         allowEquationTags: opts?.allowEquationTags,
         literalParenTags: forwardLiteralTags,
+        explicitTagLabels:
+          forwardExplicitTags && forwardExplicitTags.size > 0 ? forwardExplicitTags : undefined,
       })
     : null;
   const basePdfTokens = mathAllTokens
@@ -6333,7 +6881,9 @@ export function refineInverseSyncTarget(
 
   const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
   const displayBlockAnalysis = displayBlock
-    ? analyzeDisplayMathBlock(lines, displayBlock.startLine, displayBlock.endLine)
+    ? analyzeDisplayMathBlock(lines, displayBlock.startLine, displayBlock.endLine, {
+        envName: displayBlock.envName,
+      })
     : null;
   const isLineNonBody = (ln: number): boolean =>
     displayBlockAnalysis?.byLine.get(ln)?.isNonBody ?? isNonBodyDisplayLine(lines[ln - 1] ?? '');
@@ -6463,6 +7013,10 @@ export function refineInverseSyncTarget(
             )
           : true,
         literalParenTags: scopedLiteralParenTags,
+        explicitTagLabels:
+          displayBlockAnalysis && displayBlockAnalysis.explicitTagLabels.size > 0
+            ? displayBlockAnalysis.explicitTagLabels
+            : undefined,
       })
     : buildPdfTextWords(unrotPageData);
 
@@ -6660,6 +7214,7 @@ export function refineInverseSyncTarget(
           }
           return singleRows;
         })();
+    const clickedTagNorm = normalizeEquationTagText(clickedMathTok.text);
     const scanTagRange = (
       limitSet: ReadonlySet<number> | null,
     ): {
@@ -6667,6 +7222,8 @@ export function refineInverseSyncTarget(
       rawRowScore: number;
       maxRawRowScore: number;
       tiedCount: number;
+      pickedHasExplicitTagMatch: boolean;
+      explicitTagMatchCount: number;
     } => {
       let picked: DisplayMathLogicalRow | null = null;
       let pickedRawRowScore = 0;
@@ -6674,6 +7231,8 @@ export function refineInverseSyncTarget(
       let bestRowScore = -1;
       let bestDist = Number.POSITIVE_INFINITY;
       let tiedCount = 0;
+      let pickedHasExplicitTagMatch = false;
+      let explicitTagMatchCount = 0;
       for (const row of tagCandidateRows) {
         if (limitSet && !row.lines.some((ln) => limitSet.has(ln))) continue;
         const rowToks = collectDisplayRowTokens(row, tokensByLine);
@@ -6687,7 +7246,17 @@ export function refineInverseSyncTarget(
         const ordWeight =
           ordinalResult?.ordinalByRowIndex?.get(row.rowIndex) ??
           (ordinalMap ? Math.max(...row.lines.map((ln) => ordinalMap.get(ln) ?? 0)) : 0);
-        const rowScore = rawRowScore + (inEffective ? 0.3 : 0) + ordWeight * 0.15;
+        const hasExplicitTagMatch = Boolean(
+          clickedTagNorm && row.explicitTagLabels?.has(clickedTagNorm),
+        );
+        if (hasExplicitTagMatch) {
+          explicitTagMatchCount += 1;
+        }
+        const rowScore =
+          rawRowScore +
+          (inEffective ? 0.3 : 0) +
+          ordWeight * 0.15 +
+          (hasExplicitTagMatch ? 0.5 : 0);
         const dist = Math.min(...row.lines.map((ln) => Math.abs(ln - baseLine)));
         if (picked === null || rowScore > bestRowScore + 1e-6) {
           picked = row;
@@ -6695,22 +7264,38 @@ export function refineInverseSyncTarget(
           bestRowScore = rowScore;
           bestDist = dist;
           tiedCount = 1;
+          pickedHasExplicitTagMatch = hasExplicitTagMatch;
         } else if (Math.abs(rowScore - bestRowScore) <= 1e-6) {
           tiedCount += 1;
           if (dist < bestDist) {
             picked = row;
             pickedRawRowScore = rawRowScore;
             bestDist = dist;
+            pickedHasExplicitTagMatch = hasExplicitTagMatch;
           }
         }
       }
-      return { row: picked, rawRowScore: pickedRawRowScore, maxRawRowScore, tiedCount };
+      return {
+        row: picked,
+        rawRowScore: pickedRawRowScore,
+        maxRawRowScore,
+        tiedCount,
+        pickedHasExplicitTagMatch,
+        explicitTagMatchCount,
+      };
     };
 
     let tagScan =
       effectiveTagLines && effectiveTagLines.size > 0
         ? scanTagRange(effectiveTagLines)
-        : { row: null, rawRowScore: 0, maxRawRowScore: 0, tiedCount: 0 };
+        : {
+            row: null,
+            rawRowScore: 0,
+            maxRawRowScore: 0,
+            tiedCount: 0,
+            pickedHasExplicitTagMatch: false,
+            explicitTagMatchCount: 0,
+          };
     let usedOutsideConstraint = false;
     if (tagScan.row === null) {
       tagScan = scanTagRange(null);
@@ -6743,17 +7328,21 @@ export function refineInverseSyncTarget(
         evidence.rowActiveLen + evidence.lineActiveLen > 0
           ? (2 * evidence.matchedCount) / (evidence.rowActiveLen + evidence.lineActiveLen)
           : 0;
-      const hasRowEvidence =
+      const uniqueExplicitTagMatch =
+        tagScan.pickedHasExplicitTagMatch && tagScan.explicitTagMatchCount === 1;
+      const lexicalRowEvidence =
         rowTokens.length > 0 &&
         tagScan.rawRowScore >= 0.45 &&
         f1Score >= 0.45 &&
         evidence.matchedNonGenericCount >= 1 &&
         (Math.max(evidence.rowActiveLen, evidence.lineActiveLen) < 2 ||
           evidence.matchedCount >= 2);
-      const tagRowAmbiguous =
-        Boolean(ordinalResult?.ambiguousRow) ||
-        tagScan.tiedCount >= 2 ||
-        tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6;
+      const hasRowEvidence = lexicalRowEvidence;
+      const tagRowAmbiguous = uniqueExplicitTagMatch
+        ? tagScan.tiedCount >= 2 || tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6
+        : Boolean(ordinalResult?.ambiguousRow) ||
+          tagScan.tiedCount >= 2 ||
+          tagScan.rawRowScore < tagScan.maxRawRowScore - 1e-6;
       const tagExact = hasRowEvidence && !tagRowAmbiguous && !usedOutsideConstraint;
       return {
         line: bestLn,

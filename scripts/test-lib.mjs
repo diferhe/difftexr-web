@@ -69,6 +69,7 @@ import {
   collectDisplayMathBodyLines,
   collectDisplayMathLogicalRows,
   displayBlockCanHaveTags,
+  extractDeclaredLengthMacros,
   filterDecorativePdfSpans,
   findEnclosingDisplayMathBlock,
   isNonBodyDisplayLine,
@@ -9327,4 +9328,229 @@ test('synctex-text: Round-14 review fixes (#1, #2, #3)', () => {
   assert.equal(invSameLogicalSplit.matchedWord, false);
   assert.equal(invSameLogicalSplit.line, 3);
   assert.equal(invSameLogicalSplit.cursorCol, sameLogicalSplitLines[2].indexOf('b'));
+});
+
+test('synctex-text: Round-15 review fixes (#1, #2, #3)', () => {
+  // #1: Grouping brace / \bgroup around entire display does not suppress inner top-level row breaks
+  for (const [openGroup, closeGroup] of [
+    ['{\\small\\begin{align}', '\\end{align}}'],
+    ['\\bgroup\\small\\begin{align}', '\\end{align}\\egroup'],
+  ]) {
+    const groupedLines = [
+      openGroup,
+      '  x &= y \\\\',
+      '  x &= y \\\\',
+      '  x &= y',
+      closeGroup,
+    ];
+    const groupedRows = collectDisplayMathLogicalRows(groupedLines, 1, groupedLines.length);
+    assert.deepEqual(
+      groupedRows.map((r) => r.lines),
+      [[2], [3], [4]],
+    );
+    const ordRow2 = resolveDisplayMathRowOrdinal(groupedRows, 3);
+    assert.deepEqual(ordRow2, { blockLineIndex: 1, blockLineCount: 3 });
+
+    const groupedPage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = y', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+        { str: 'x = y', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+        { str: 'x = y', left: 240, top: 160, width: 28, height: 10, baselineY: 168, hasEOL: true },
+      ],
+    };
+    const groupedRects = [
+      { left: 235, top: 96, width: 40, height: 18 },
+      { left: 235, top: 126, width: 40, height: 18 },
+      { left: 235, top: 156, width: 40, height: 18 },
+    ];
+    const fwdGrouped = refineForwardSyncTarget(
+      groupedRects,
+      groupedPage,
+      groupedLines[2],
+      groupedLines[2].indexOf('x'),
+      { mathMode: true, initialInMath: true, ...ordRow2 },
+    );
+    assert.ok(fwdGrouped && fwdGrouped.matchedWord);
+    assert.ok(fwdGrouped.viewportRect.top > 120 && fwdGrouped.viewportRect.top < 145);
+  }
+
+  const groupedWithSubstack = [
+    '{\\small\\begin{align}',
+    '  \\sum_{\\substack{i \\ge 0 \\\\ j \\ge 0}} x_{ij} &= y \\\\',
+    '  u &= y',
+    '\\end{align}}',
+  ];
+  const subGroupedRows = collectDisplayMathLogicalRows(
+    groupedWithSubstack,
+    1,
+    groupedWithSubstack.length,
+  );
+  assert.deepEqual(
+    subGroupedRows.map((r) => r.lines),
+    [[2], [3]],
+  );
+
+  // #2: Custom \tag{A}, \tag*{A}, multi-span ( A ), and \tag{H1}
+  const customTagSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  A &= 2',
+    '\\end{align}',
+  ].join('\n');
+  const customParenPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 220, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(A)', left: 500, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 220, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invCustomParenTag = refineInverseSyncTarget(customParenPage, 508, 105, customTagSrc, 1);
+  assert.equal(invCustomParenTag.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invCustomParenTag.fromCol, invCustomParenTag.toCol), 'x');
+  assert.equal(invCustomParenTag.matchQuality, 'exact');
+
+  const multiSpanTagPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 220, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(', left: 500, top: 100, width: 4, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A', left: 504, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: false },
+      { str: ')', left: 512, top: 100, width: 4, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 220, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invMultiSpanTag = refineInverseSyncTarget(multiSpanTagPage, 508, 105, customTagSrc, 1);
+  assert.equal(invMultiSpanTag.line, 2);
+  assert.equal('  x &= 1 \\tag{A} \\\\'.slice(invMultiSpanTag.fromCol, invMultiSpanTag.toCol), 'x');
+  assert.equal(invMultiSpanTag.matchQuality, 'exact');
+
+  const customStarTagSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag*{A} \\\\',
+    '  A &= 2',
+    '\\end{align}',
+  ].join('\n');
+  const customBarePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 220, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'A', left: 500, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'A = 2', left: 220, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invCustomStarTag = refineInverseSyncTarget(customBarePage, 504, 105, customStarTagSrc, 1);
+  assert.equal(invCustomStarTag.line, 2);
+  assert.equal('  x &= 1 \\tag*{A} \\\\'.slice(invCustomStarTag.fromCol, invCustomStarTag.toCol), 'x');
+  assert.equal(invCustomStarTag.matchQuality, 'exact');
+
+  const invFormulaBodyA = refineInverseSyncTarget(customBarePage, 223, 135, customStarTagSrc, 3);
+  assert.equal(invFormulaBodyA.line, 3);
+  assert.equal('  A &= 2'.slice(invFormulaBodyA.fromCol, invFormulaBodyA.toCol), 'A');
+  assert.equal(invFormulaBodyA.matchQuality, 'exact');
+
+  const fwdBodyA = refineForwardSyncTarget(
+    [
+      { left: 215, top: 96, width: 300, height: 18 },
+      { left: 215, top: 126, width: 40, height: 18 },
+    ],
+    customBarePage,
+    '  A &= 2',
+    2,
+    {
+      mathMode: true,
+      initialInMath: true,
+      blockLineIndex: 1,
+      blockLineCount: 2,
+      allowEquationTags: true,
+      explicitTagLabels: new Set(['a']),
+    },
+  );
+  assert.ok(fwdBodyA && fwdBodyA.matchedWord);
+  assert.ok(fwdBodyA.viewportRect.left < 300 && fwdBodyA.viewportRect.top > 120);
+
+  // #3: eqnarray space-skipping + \newlength declared lengths
+  for (const eqnBreakCase of [
+    ['\\begin{eqnarray}', '  \\macroProducesTwo \\\\ [2pt]', '  y &=& b', '\\end{eqnarray}'],
+    ['\\begin{eqnarray}', '  \\macroProducesTwo \\\\', '  [2pt]', '  y &=& b', '\\end{eqnarray}'],
+    ['\\begin{eqnarray}', '  \\macroProducesTwo \\\\ * [2pt]', '  y &=& b', '\\end{eqnarray}'],
+  ]) {
+    const src = eqnBreakCase.join('\n');
+    const twoPage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+      ],
+    };
+    const invEqnTwo = refineInverseSyncTarget(twoPage, 244, 105, src, 2);
+    assert.equal(invEqnTwo.line, 2);
+    assert.notEqual(invEqnTwo.matchQuality, 'exact');
+  }
+
+  // AMSMath align still preserves \[2pt] and \[\alpha] after ordinary newline / space
+  const alignOrdSpace = analyzeDisplayMathBlock(
+    ['\\begin{align}', '  x &= y \\\\', '  [2pt] y &= z', '\\end{align}'],
+    1,
+    4,
+    { envName: 'align' },
+  );
+  assert.equal(alignOrdSpace.byLine.get(3)?.maskedText.includes('[2pt]'), true);
+
+  for (const newlenSrcLines of [
+    [
+      '\\newlength{\\rowgap}',
+      '\\setlength{\\rowgap}{4pt}',
+      '\\begin{align}',
+      '  \\macroProducesTwo \\\\[2\\rowgap]',
+      '  y &= b',
+      '\\end{align}',
+    ],
+    [
+      '\\newlength{\\rowgap}',
+      '\\begin{align}',
+      '  \\macroProducesTwo \\\\%',
+      '  [2\\rowgap]',
+      '  y &= b',
+      '\\end{align}',
+    ],
+  ]) {
+    const src = newlenSrcLines.join('\n');
+    const decls = extractDeclaredLengthMacros(src);
+    assert.equal(decls.has('rowgap'), true);
+    const twoPage = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+      ],
+    };
+    const macroLn = newlenSrcLines.findIndex((l) => l.includes('\\macroProducesTwo')) + 1;
+    const invNewLen = refineInverseSyncTarget(twoPage, 244, 105, src, macroLn);
+    assert.equal(invNewLen.line, macroLn);
+    assert.notEqual(invNewLen.matchQuality, 'exact');
+  }
+
+  const commentedDeclLines = [
+    '% \\newlength{\\alpha}',
+    '\\begin{align}',
+    '  x &= y \\\\[\\alpha] &= z',
+    '\\end{align}',
+  ];
+  assert.equal(extractDeclaredLengthMacros(commentedDeclLines).has('alpha'), false);
+  const commentedDeclAnalysis = analyzeDisplayMathBlock(commentedDeclLines, 2, 4, {
+    envName: 'align',
+  });
+  assert.equal(commentedDeclAnalysis.byLine.get(3)?.maskedText.includes('[\\alpha]'), true);
 });
