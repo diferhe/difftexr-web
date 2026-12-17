@@ -92,12 +92,13 @@
     'special',
   ]);
   const UNSAFE_SHARED_PATTERNS = [
+    /\^\^/,
     /\\begin\s*\{filecontents\*?\}/,
     /\\(?:openout|closeout|write18|dump|DocumentMetadata|nofiles|makeindex|makeglossary|makenomenclature)\b/,
     /\\immediate\s*\\write\b/,
     /\\(?:IfFileExists|InputIfFileExists|openin|closein|ifeof|read|readline|@input@?)(?![A-Za-z@])/,
     /\\(?:file|ior|iow|sys|pdf)_[A-Za-z0-9_]+:[A-Za-z]*/,
-    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdfpageattr|pdfpagesattr|pdfpageresources|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfoutline|pdfthread|pdfmapfile|pdfmapline|pdfcolorstackinit|pdfextension|pdfvariable|pdfprimitive|pdffilesize|pdffilemoddate|pdffiledump|pdfmdfivesum)\b/,
+    /\\(?:pdfinfo|pdfcatalog|pdfnames|pdftrailer|pdftrailerid|pdfoutput|pdfpageattr|pdfpagesattr|pdfpageresources|pdfobj|pdfxform|pdfximage|pdfliteral|pdfdest|pdfannot|pdfstartlink|pdfendlink|pdfoutline|pdfthread|pdfstartthread|pdfendthread|pdfmapfile|pdfmapline|pdfglyphtounicode|pdfgentounicode|pdffontattr|pdfincludechars|pdfnoligatures|pdfcopyfont|pdfpkmode|pdfcolorstackinit|pdfcolorstack|pdfsetmatrix|pdfsave|pdfrestore|pdfextension|pdfvariable|pdfprimitive|pdffilesize|pdffilemoddate|pdffiledump|pdfmdfivesum|pdfsetrandomseed|pdfrandomseed|pdfuniformdeviate|pdfnormaldeviate|pdfcreationdate|pdfelapsedtime|pdfresettimer)\b/,
   ];
   const UNSAFE_COMPUTED_PATTERNS = [
     /\\(?:csname|UseName|ExpandArgs|csuse|csletcs|letcs|nameuse|@nameuse|scantokens|everyeof)(?![A-Za-z@])/,

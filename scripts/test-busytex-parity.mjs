@@ -1090,6 +1090,110 @@ test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache
     assert.equal(usedPrecompiledFmt(linkRes), true, 'difftexr linkcolor+hyperref preamble must still use --fmt');
   });
 
+  await t.test('21. Round 4: TeX ^^ notation (\\Expl^^53yntaxOn, \\f^^69le_if_exist:nTF, \\Exp^^61ndArgs{c}) matches reference', async () => {
+    const caretAuxDoc = [
+      '\\documentclass{article}',
+      '\\Expl^^53yntaxOn',
+      '\\f^^69le_if_exist:nTF { \\jobname.aux } { \\gdef\\auxstatus{WARM} } { \\gdef\\auxstatus{COLD} }',
+      '\\ExplSyntaxOff',
+      '\\begin{document}',
+      '\\typeout{CARETAUX=\\auxstatus}',
+      'Caret status: \\auxstatus.',
+      '\\end{document}',
+    ].join('\n');
+
+    const refAux = await h.compile([{ path: 'diff.tex', contents: caretAuxDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: true,
+    });
+    const accAux = await h.compile([{ path: 'diff.tex', contents: caretAuxDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: true,
+    });
+    assert.equal(refAux.exit_code, 0);
+    assert.equal(accAux.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accAux), false);
+    assert.ok(refAux.pdf && refAux.pdf.byteLength > 500);
+    assert.ok(accAux.pdf && accAux.pdf.byteLength > 500);
+    assert.equal(refAux.logs.at(-1).stdout.includes('CARETAUX=WARM'), true);
+    assert.equal(accAux.logs.at(-1).stdout.includes('CARETAUX=WARM'), true);
+
+    const caretExpandDoc = [
+      '\\documentclass{article}',
+      '\\makeatletter',
+      '\\Exp^^61ndArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}',
+      '\\makeatother',
+      '\\begin{document}',
+      'Caret ExpandArgs metadata.',
+      '\\end{document}',
+    ].join('\n');
+    const refMeta = await h.compile([{ path: 'diff.tex', contents: caretExpandDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accMeta = await h.compile([{ path: 'diff.tex', contents: caretExpandDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refMeta.exit_code, 0);
+    assert.equal(accMeta.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accMeta), false);
+    assert.match(Buffer.from(refMeta.pdf).toString('latin1'), /\/Subject\s*\(KeepMe\)/);
+    assert.match(Buffer.from(accMeta.pdf).toString('latin1'), /\/Subject\s*\(KeepMe\)/);
+  });
+
+  await t.test('22. Round 4: \\pdftrailerid{} omits /ID and \\pdftrailerid{DeterministicSeed} matches reference /ID', async () => {
+    const emptyIdDoc = [
+      '\\documentclass{article}',
+      '\\pdftrailerid{}',
+      '\\begin{document}',
+      'Trailer omitted.',
+      '\\end{document}',
+    ].join('\n');
+    const refEmpty = await h.compile([{ path: 'diff.tex', contents: emptyIdDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accEmpty = await h.compile([{ path: 'diff.tex', contents: emptyIdDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refEmpty.exit_code, 0);
+    assert.equal(accEmpty.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accEmpty), false);
+    assert.ok(refEmpty.pdf && refEmpty.pdf.byteLength > 500);
+    assert.ok(accEmpty.pdf && accEmpty.pdf.byteLength > 500);
+    assert.equal(Buffer.from(refEmpty.pdf).toString('latin1').includes('/ID ['), false);
+    assert.equal(Buffer.from(accEmpty.pdf).toString('latin1').includes('/ID ['), false);
+
+    const seedIdDoc = [
+      '\\documentclass{article}',
+      '\\pdftrailerid{DeterministicSeed}',
+      '\\begin{document}',
+      'Trailer seeded.',
+      '\\end{document}',
+    ].join('\n');
+    const refSeed = await h.compile([{ path: 'diff.tex', contents: seedIdDoc }], 'diff.tex', {
+      accelerate: false,
+      rerun: false,
+    });
+    const accSeed = await h.compile([{ path: 'diff.tex', contents: seedIdDoc }], 'diff.tex', {
+      accelerate: true,
+      allowBuildFmt: true,
+      rerun: false,
+    });
+    assert.equal(refSeed.exit_code, 0);
+    assert.equal(accSeed.exit_code, 0);
+    assert.equal(usedPrecompiledFmt(accSeed), false);
+    const refIdMatch = /\/ID\s*\[[^\]]+\]/.exec(Buffer.from(refSeed.pdf).toString('latin1'));
+    const accIdMatch = /\/ID\s*\[[^\]]+\]/.exec(Buffer.from(accSeed.pdf).toString('latin1'));
+    assert.ok(refIdMatch && accIdMatch, 'expected deterministic /ID array in both PDFs');
+    assert.equal(accIdMatch[0], refIdMatch[0]);
+  });
+
   const stats = await h.getFmtStats();
   assert.ok(stats && stats.builds >= 1);
 });

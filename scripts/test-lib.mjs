@@ -3740,6 +3740,7 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     "\\def\\DIF@linkcolor@bool#1{\\@ifundefined{#1}{}{\\ifnum\\csname #1\\endcsname=1 \\@tempswatrue\\fi}}",
     '\\makeatother',
     '\\AtBeginDocument{\\hypersetup{allcolors=blue}}',
+    '\\AtBeginDocument{\\@ifpackageloaded{hyperref}{\\pdfstringdefDisableCommands{\\def\\DIFadd#1{#1}}}}',
   ].join('\n');
   assert.equal(hasUnsafePreambleConstruct(safeDifftexrPreamble), false);
 
@@ -3756,6 +3757,8 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\readline\\r to \\linebuf',
     '\\documentclass{article}\n\\ExplSyntaxOn\\file_if_exist:nTF{\\jobname.aux}{A}{B}\\ExplSyntaxOff',
     '\\documentclass{article}\n\\file_if_exist:nTF{\\jobname.aux}{A}{B}',
+    '\\documentclass{article}\n\\Expl^^53yntaxOn\\f^^69le_if_exist:nTF{\\jobname.aux}{A}{B}\\ExplSyntaxOff',
+    '\\documentclass{article}\n\\Exp^^61ndArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}',
     '\\documentclass{article}\n\\ExplSyntaxOn\\exp_args:Nc \\use:n {pdfinfo} {/Subject(KeepMe)}\\ExplSyntaxOff',
     '\\documentclass{article}\n\\ExpandArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}',
     '\\documentclass{article}\n\\ProvidesExplPackage{myhelper}{2026-01-01}{1.0}{desc}',
@@ -3771,6 +3774,9 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\documentclass{article}\n\\pdfinfo{/Subject (Meta)}',
     '\\documentclass{article}\n\\pdfcatalog{/PageMode /UseOutlines}',
     '\\documentclass{article}\n\\pdfpageresources{/ExtGState << >>}',
+    '\\documentclass{article}\n\\pdftrailerid{}',
+    '\\documentclass{article}\n\\pdftrailerid{CustomSeed}',
+    '\\documentclass{article}\n\\pdfoutput=0',
     '\\documentclass{article}\n\\makeindex',
     '\\documentclass{article}\n\\special{papersize=8.5in,11in}',
     '\\documentclass{article}\n\\catcode`\\%=12',
@@ -3807,6 +3813,11 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     '\\ProvidesExplPackage{myhelper}{2026-01-01}{1.0}{desc}\n',
     '\\ProvidesPackage{bad10}\n\\pdffilesize{\\jobname.aux}\n',
     '\\ProvidesPackage{bad11}\n\\scantokens{\\def\\x{1}}\n',
+    '\\ProvidesPackage{bad12}\n\\Expl^^53yntaxOn\\f^^69le_if_exist:nTF{\\jobname.aux}{A}{B}\\ExplSyntaxOff\n',
+    '\\ProvidesPackage{bad13}\n\\Exp^^61ndArgs{c}\\@firstofone{pdfinfo}{/Subject(KeepMe)}\n',
+    '\\ProvidesPackage{bad14}\n\\pdftrailerid{}\n',
+    '\\ProvidesPackage{bad15}\n\\pdftrailerid{CustomSeed}\n',
+    '\\ProvidesPackage{bad16}\n\\pdfoutput=0\n',
   ]) {
     assert.equal(
       isUnsafeLoadedDependencyContent(unsafeDep),
@@ -3815,9 +3826,9 @@ test('Precompiled preamble planning: TeX-aware split, safety checks, recorder pa
     );
   }
 
-  // Escaped % comment containing \dump is ignored
+  // Escaped % comment containing \dump or ^^ is ignored
   assert.equal(
-    hasUnsafePreambleConstruct('\\documentclass{article}\n% \\dump \\write18{x}\n\\usepackage{xcolor}\n'),
+    hasUnsafePreambleConstruct('\\documentclass{article}\n% \\dump \\write18{x} ^^53\n\\usepackage{xcolor}\n'),
     false,
   );
 
