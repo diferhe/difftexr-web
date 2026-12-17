@@ -1407,12 +1407,119 @@ export function isNonBodyDisplayLine(lineText: string): boolean {
 const LITERAL_PAREN_TAG_RE =
   /(?:\\(?:left|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\(\s*(\d+(?:\.\d+)*[a-z]?)\s*(?:\\(?:right|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\)/gi;
 
+const STANDALONE_PAREN_TAG_RE =
+  /^(?:\\(?:left|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\(\s*(\d+(?:\.\d+)*[a-z]?)\s*(?:\\(?:right|big[lr]?|Big[lr]?|bigg[lr]?|Bigg[lr]?)\s*)?\)$/i;
+
+const ROW_SPACING_DIMEN_RE =
+  /^(?:|[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)|(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*)?\\[a-zA-Z]+)$/i;
+
 function extractLiteralParenTags(maskedText: string, out: Set<string>): void {
   if (!maskedText || !maskedText.includes('(')) return;
   LITERAL_PAREN_TAG_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = LITERAL_PAREN_TAG_RE.exec(maskedText)) !== null) {
     out.add(`(${m[1].toLowerCase()})`);
+  }
+}
+
+function stripDisplayWrappersForStandaloneCell(cell: string): string {
+  let s = cell.trim();
+  let changed = true;
+  while (changed && s.length > 0) {
+    changed = false;
+    if (s.startsWith('\\[') || s.startsWith('\\]') || s.startsWith('$$')) {
+      s = s.slice(2).trim();
+      changed = true;
+      continue;
+    }
+    if (s.endsWith('\\[') || s.endsWith('\\]') || s.endsWith('$$')) {
+      s = s.slice(0, -2).trim();
+      changed = true;
+      continue;
+    }
+    if (s.endsWith('\\\\*')) {
+      s = s.slice(0, -3).trim();
+      changed = true;
+      continue;
+    }
+    if (s.endsWith('\\\\')) {
+      s = s.slice(0, -2).trim();
+      changed = true;
+      continue;
+    }
+    if (s.startsWith('\\begin') || s.startsWith('\\end')) {
+      const cmdLen = s.startsWith('\\begin') ? 6 : 4;
+      const parsed = readBracedEnvName(s, cmdLen, s.length);
+      if (parsed && DISPLAY_MATH_ENVS.has(parsed.envName)) {
+        let cur = parsed.nextPos;
+        if (cmdLen === 6) {
+          let req = DISPLAY_MATH_ENV_REQUIRED_ARGS.get(parsed.envName) ?? 0;
+          while (req > 0) {
+            const sp = skipSpaces(s, cur, s.length);
+            if (sp >= s.length || s[sp] !== '{') break;
+            const close = findMatchingDelim(s, sp, s.length, '{', '}');
+            if (close === -1) break;
+            cur = close + 1;
+            req -= 1;
+          }
+        }
+        s = s.slice(cur).trim();
+        changed = true;
+        continue;
+      }
+    }
+    const endIdx = s.lastIndexOf('\\end');
+    if (endIdx !== -1 && endIdx > 0) {
+      const parsed = readBracedEnvName(s, endIdx + 4, s.length);
+      if (
+        parsed &&
+        DISPLAY_MATH_ENVS.has(parsed.envName) &&
+        s.slice(parsed.nextPos).trim().length === 0
+      ) {
+        s = s.slice(0, endIdx).trim();
+        changed = true;
+      }
+    }
+  }
+  return s;
+}
+
+function extractStandaloneLiteralParenTags(maskedText: string, out: Set<string>): void {
+  if (!maskedText || !maskedText.includes('(')) return;
+  const cells: string[] = [];
+  let cellStart = 0;
+  let braceDepth = 0;
+  let i = 0;
+  while (i < maskedText.length) {
+    const verbEnd = skipInlineVerbatim(maskedText, i, maskedText.length);
+    if (verbEnd !== null) {
+      i = verbEnd;
+      continue;
+    }
+    const ch = maskedText[i];
+    if (ch === '\\' && i + 1 < maskedText.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+    } else if (ch === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (ch === '&' && braceDepth === 0) {
+      cells.push(maskedText.slice(cellStart, i));
+      cellStart = i + 1;
+    }
+    i += 1;
+  }
+  cells.push(maskedText.slice(cellStart));
+
+  for (const rawCell of cells) {
+    const stripped = stripDisplayWrappersForStandaloneCell(rawCell);
+    if (!stripped) continue;
+    const m = STANDALONE_PAREN_TAG_RE.exec(stripped);
+    if (m) {
+      out.add(`(${m[1].toLowerCase()})`);
+    }
   }
 }
 
@@ -1423,18 +1530,28 @@ export interface AnalyzedDisplayMathLine {
   maskedText: string;
   endsRow: boolean;
   hasExplicitTag: boolean;
+  literalParenTags: Set<string>;
+  standaloneLiteralParenTags: Set<string>;
 }
 
 export interface AnalyzedDisplayMathBlock {
   byLine: Map<number, AnalyzedDisplayMathLine>;
   hasExplicitTag: boolean;
   literalParenTags: Set<string>;
+  standaloneLiteralParenTags: Set<string>;
+}
+
+export interface DisplayMathLogicalRow {
+  rowIndex: number;
+  lines: number[];
+  representativeLine: number;
 }
 
 /**
  * Analyze a display-math block across lines, tracking multi-line metadata continuations,
- * explicit `\tag`, row terminators (`\\` outside nested sub-environments), and literal `(n)`
- * body expressions while preserving character column offsets in `maskedText`.
+ * explicit `\tag`, row terminators (`\\` outside nested sub-environments), multi-line
+ * row spacing dimensions (`\\%\n[2pt]`), and literal `(n)` body expressions while
+ * preserving exact character column offsets in `maskedText`.
  */
 export function analyzeDisplayMathBlock(
   lines: ReadonlyArray<string>,
@@ -1443,6 +1560,7 @@ export function analyzeDisplayMathBlock(
 ): AnalyzedDisplayMathBlock {
   const byLine = new Map<number, AnalyzedDisplayMathLine>();
   const literalParenTags = new Set<string>();
+  const standaloneLiteralParenTags = new Set<string>();
   let blockHasExplicitTag = false;
 
   interface PendingMetaState {
@@ -1450,6 +1568,7 @@ export function analyzeDisplayMathBlock(
     remainingOptional: number;
     remainingRequired: number;
     inDelim: { open: '[' | '{'; close: ']' | '}'; depth: number } | null;
+    optionalDimenOnly?: boolean;
   }
 
   let pending: PendingMetaState | null = null;
@@ -1515,6 +1634,34 @@ export function analyzeDisplayMathBlock(
           i += 1;
           continue;
         }
+
+        if (pending.optionalDimenOnly) {
+          if (pending.allowStar && ch === '*') {
+            const sp = skipSpaces(rawLine, i + 1, end);
+            if (sp < end && rawLine[sp] === '[') {
+              const close = findMatchingDelim(rawLine, sp, end, '[', ']');
+              if (close !== -1 && ROW_SPACING_DIMEN_RE.test(rawLine.slice(sp + 1, close).trim())) {
+                sawMetadata = true;
+                maskRange(i, close + 1);
+                pending = null;
+                i = close + 1;
+                continue;
+              }
+            }
+          } else if (ch === '[') {
+            const close = findMatchingDelim(rawLine, i, end, '[', ']');
+            if (close !== -1 && ROW_SPACING_DIMEN_RE.test(rawLine.slice(i + 1, close).trim())) {
+              sawMetadata = true;
+              maskRange(i, close + 1);
+              pending = null;
+              i = close + 1;
+              continue;
+            }
+          }
+          pending = null;
+          continue;
+        }
+
         if (pending.allowStar && ch === '*') {
           sawMetadata = true;
           maskRange(i, i + 1);
@@ -1600,22 +1747,30 @@ export function analyzeDisplayMathBlock(
           endsRow = true;
         }
         let cur = i + 2;
-        if (cur < end && rawLine[cur] === '*') cur++;
+        let sawStar = false;
+        if (cur < end && rawLine[cur] === '*') {
+          cur++;
+          sawStar = true;
+        }
         const sp = skipSpaces(rawLine, cur, end);
         if (sp < end && rawLine[sp] === '[') {
           const close = findMatchingDelim(rawLine, sp, end, '[', ']');
           if (close !== -1) {
             const dimText = rawLine.slice(sp + 1, close).trim();
-            if (
-              dimText === '' ||
-              /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)$/i.test(
-                dimText,
-              ) ||
-              /^[+-]?\\[a-zA-Z]+$/.test(dimText)
-            ) {
+            if (ROW_SPACING_DIMEN_RE.test(dimText)) {
+              maskRange(sp, close + 1);
               cur = close + 1;
             }
           }
+        } else if (sp >= end) {
+          pending = {
+            allowStar: !sawStar,
+            remainingOptional: 1,
+            remainingRequired: 0,
+            inDelim: null,
+            optionalDimenOnly: true,
+          };
+          cur = sp;
         }
         i = cur;
         continue;
@@ -1711,8 +1866,13 @@ export function analyzeDisplayMathBlock(
           : 'blank';
     const isNonBody = kind !== 'body';
     const maskedText = maskedChars.join('');
+    const lineLiteralTags = new Set<string>();
+    const lineStandaloneTags = new Set<string>();
     if (!isNonBody) {
-      extractLiteralParenTags(maskedText, literalParenTags);
+      extractLiteralParenTags(maskedText, lineLiteralTags);
+      extractStandaloneLiteralParenTags(maskedText, lineStandaloneTags);
+      for (const t of lineLiteralTags) literalParenTags.add(t);
+      for (const t of lineStandaloneTags) standaloneLiteralParenTags.add(t);
     }
     if (lineHasExplicitTag) {
       blockHasExplicitTag = true;
@@ -1724,6 +1884,8 @@ export function analyzeDisplayMathBlock(
       maskedText,
       endsRow,
       hasExplicitTag: lineHasExplicitTag,
+      literalParenTags: lineLiteralTags,
+      standaloneLiteralParenTags: lineStandaloneTags,
     });
   }
 
@@ -1731,22 +1893,26 @@ export function analyzeDisplayMathBlock(
     byLine,
     hasExplicitTag: blockHasExplicitTag,
     literalParenTags,
+    standaloneLiteralParenTags,
   };
 }
 
-export function collectDisplayMathBodyLines(
+/**
+ * Group non-metadata lines in a display-math block into `\\`-delimited logical equation rows.
+ */
+export function collectDisplayMathLogicalRows(
   lines: ReadonlyArray<string>,
   startLine: number,
   endLine: number,
   analysis?: AnalyzedDisplayMathBlock,
-): number[] {
+): DisplayMathLogicalRow[] {
   const block = analysis ?? analyzeDisplayMathBlock(lines, startLine, endLine);
-  interface LogicalRow {
+  interface RowAccum {
     bodyLines: number[];
     tokenizedLines: number[];
   }
-  const rows: LogicalRow[] = [];
-  let currentRow: LogicalRow = { bodyLines: [], tokenizedLines: [] };
+  const rows: RowAccum[] = [];
+  let currentRow: RowAccum = { bodyLines: [], tokenizedLines: [] };
 
   for (let ln = startLine; ln <= endLine; ln++) {
     const info = block.byLine.get(ln);
@@ -1765,30 +1931,74 @@ export function collectDisplayMathBodyLines(
       }
     }
     if (info?.endsRow) {
-      if (currentRow.bodyLines.length > 0 || currentRow.tokenizedLines.length > 0) {
+      if (currentRow.bodyLines.length > 0) {
         rows.push(currentRow);
       }
       currentRow = { bodyLines: [], tokenizedLines: [] };
     }
   }
-  if (currentRow.bodyLines.length > 0 || currentRow.tokenizedLines.length > 0) {
+  if (currentRow.bodyLines.length > 0) {
     rows.push(currentRow);
   }
 
-  const bodyLines: number[] = [];
-  for (const row of rows) {
-    if (row.tokenizedLines.length > 0) {
-      bodyLines.push(...row.tokenizedLines);
-    } else if (row.bodyLines.length > 0) {
-      bodyLines.push(row.bodyLines[0]);
+  if (rows.length > 0) {
+    return rows.map((r, rowIndex) => ({
+      rowIndex,
+      lines: r.bodyLines,
+      representativeLine: r.tokenizedLines[0] ?? r.bodyLines[0],
+    }));
+  }
+
+  const fallback: DisplayMathLogicalRow[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    fallback.push({
+      rowIndex: fallback.length,
+      lines: [ln],
+      representativeLine: ln,
+    });
+  }
+  return fallback;
+}
+
+/**
+ * Resolve the 0-based logical row ordinal and total row count for `lineNumber` in a display block.
+ */
+export function resolveDisplayMathRowOrdinal(
+  rows: ReadonlyArray<DisplayMathLogicalRow>,
+  lineNumber: number,
+): { blockLineIndex: number; blockLineCount: number } {
+  const blockLineCount = Math.max(1, rows.length);
+  if (rows.length === 0) {
+    return { blockLineIndex: 0, blockLineCount: 1 };
+  }
+  const clamped = Math.max(1, Math.floor(lineNumber));
+  const exactRow = rows.find((r) => r.lines.includes(clamped));
+  if (exactRow) {
+    return { blockLineIndex: exactRow.rowIndex, blockLineCount };
+  }
+  let bestRowIndex = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const r of rows) {
+    for (const ln of r.lines) {
+      const d = Math.abs(ln - clamped);
+      if (d < bestDist) {
+        bestDist = d;
+        bestRowIndex = r.rowIndex;
+      }
     }
   }
-  if (bodyLines.length === 0) {
-    for (let ln = startLine; ln <= endLine; ln++) {
-      bodyLines.push(ln);
-    }
-  }
-  return bodyLines;
+  return { blockLineIndex: bestRowIndex, blockLineCount };
+}
+
+export function collectDisplayMathBodyLines(
+  lines: ReadonlyArray<string>,
+  startLine: number,
+  endLine: number,
+  analysis?: AnalyzedDisplayMathBlock,
+): number[] {
+  return collectDisplayMathLogicalRows(lines, startLine, endLine, analysis).map(
+    (r) => r.representativeLine,
+  );
 }
 
 const GRAPHEME_SEGMENTER =
@@ -3972,10 +4182,9 @@ export function buildPdfMathTokens(
                 b.minLeft <= tagInfo.chunkRight + 16,
             );
           separatedOnLine =
-            !isLiteralInSource &&
-            (matchesConfirmedMargin ||
-              inRightMargin ||
-              (inLeftMargin && !sharesLeftFormulaEdge));
+            matchesConfirmedMargin ||
+            (!isLiteralInSource &&
+              (inRightMargin || (inLeftMargin && !sharesLeftFormulaEdge)));
         }
 
         if (separatedOnLine) {
@@ -5144,7 +5353,7 @@ export function refineForwardSyncTarget(
   }
 
   const forwardLiteralTags = useMath
-    ? analyzeDisplayMathBlock([sourceLineText], 1, 1).literalParenTags
+    ? analyzeDisplayMathBlock([sourceLineText], 1, 1).standaloneLiteralParenTags
     : undefined;
   const mathAllTokens = useMath
     ? buildPdfMathTokens(unrotPageData, Boolean(opts?.mathMode), {
@@ -5546,10 +5755,27 @@ function findNormIndex(
   return -1;
 }
 
+function collectDisplayRowTokens(
+  row: DisplayMathLogicalRow,
+  tokByLine: Map<number, SourceToken[]>,
+): SourceToken[] {
+  if (row.lines.length === 1) {
+    return tokByLine.get(row.lines[0]) ?? [];
+  }
+  const combined: SourceToken[] = [];
+  for (const ln of row.lines) {
+    const lineToks = tokByLine.get(ln);
+    if (lineToks && lineToks.length > 0) {
+      combined.push(...lineToks);
+    }
+  }
+  return combined;
+}
+
 function computeDisplayBandOrdinalMap(
   bands: ReadonlyArray<MathRowBand>,
   targetBand: MathRowBand,
-  bodyLines: ReadonlyArray<number>,
+  logicalRows: ReadonlyArray<DisplayMathLogicalRow>,
   tokByLine: Map<number, SourceToken[]>,
   pageDisplayLines?: ReadonlyArray<number>,
 ): {
@@ -5560,33 +5786,37 @@ function computeDisplayBandOrdinalMap(
 } {
   const pageLineSet =
     pageDisplayLines && pageDisplayLines.length > 0 ? new Set(pageDisplayLines) : null;
-  const pageFiltered = pageLineSet ? bodyLines.filter((ln) => pageLineSet.has(ln)) : [];
+  const pageFilteredRows = pageLineSet
+    ? logicalRows.filter((r) => r.lines.some((ln) => pageLineSet.has(ln)))
+    : [];
   const pageLines =
-    pageFiltered.length > 0 && pageFiltered.length < bodyLines.length
-      ? new Set(pageFiltered)
+    pageFilteredRows.length > 0 && pageFilteredRows.length < logicalRows.length
+      ? new Set(pageFilteredRows.flatMap((r) => r.lines))
       : null;
   const maxAllScore = Math.max(
-    ...bodyLines.map((ln) => scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? [])),
+    ...logicalRows.map((r) =>
+      scoreMathRowAgainstLine(targetBand.tokens, collectDisplayRowTokens(r, tokByLine)),
+    ),
     0,
   );
   const maxPageScore =
-    pageFiltered.length > 0
+    pageFilteredRows.length > 0
       ? Math.max(
-          ...pageFiltered.map((ln) =>
-            scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? []),
+          ...pageFilteredRows.map((r) =>
+            scoreMathRowAgainstLine(targetBand.tokens, collectDisplayRowTokens(r, tokByLine)),
           ),
           0,
         )
       : -1;
   const pageFilteredAuthoritative =
-    pageFiltered.length > 0 && (maxPageScore >= maxAllScore - 1e-6 || maxPageScore >= 0.6);
-  const candidateBodyLines = pageFilteredAuthoritative ? pageFiltered : bodyLines;
+    pageFilteredRows.length > 0 && (maxPageScore >= maxAllScore - 1e-6 || maxPageScore >= 0.6);
+  const candidateRows = pageFilteredAuthoritative ? pageFilteredRows : logicalRows;
   const constrainedLines =
-    pageFilteredAuthoritative && pageFiltered.length < bodyLines.length
-      ? new Set(pageFiltered)
+    pageFilteredAuthoritative && pageFilteredRows.length < logicalRows.length
+      ? new Set(pageFilteredRows.flatMap((r) => r.lines))
       : null;
 
-  if (bodyLines.length < 2) {
+  if (logicalRows.length < 2) {
     return { ordinalMap: null, ambiguousRow: false, constrainedLines, pageLines };
   }
   const targetIdx = bands.indexOf(targetBand);
@@ -5596,8 +5826,8 @@ function computeDisplayBandOrdinalMap(
 
   const bandScore = (b: MathRowBand): number => {
     let best = 0;
-    for (const ln of candidateBodyLines) {
-      const s = scoreMathRowAgainstLine(b.tokens, tokByLine.get(ln) ?? []);
+    for (const r of candidateRows) {
+      const s = scoreMathRowAgainstLine(b.tokens, collectDisplayRowTokens(r, tokByLine));
       if (s > best) best = s;
     }
     return best;
@@ -5624,28 +5854,33 @@ function computeDisplayBandOrdinalMap(
   }
 
   const naturalBlockLen = hi - lo + 1;
-  if (naturalBlockLen === candidateBodyLines.length) {
+  if (naturalBlockLen === candidateRows.length) {
     const out = new Map<number, number>();
     if (naturalBlockLen === 1) {
-      out.set(candidateBodyLines[0], 1);
+      for (const ln of candidateRows[0].lines) {
+        out.set(ln, 1);
+      }
     } else {
       const bandFrac = (targetIdx - lo) / (naturalBlockLen - 1);
-      for (let i = 0; i < candidateBodyLines.length; i++) {
-        const lineFrac = i / (candidateBodyLines.length - 1);
-        out.set(candidateBodyLines[i], Math.max(0, 1 - Math.abs(bandFrac - lineFrac)));
+      for (let i = 0; i < candidateRows.length; i++) {
+        const lineFrac = i / (candidateRows.length - 1);
+        const weight = Math.max(0, 1 - Math.abs(bandFrac - lineFrac));
+        for (const ln of candidateRows[i].lines) {
+          out.set(ln, weight);
+        }
       }
     }
     return { ordinalMap: out, ambiguousRow: false, constrainedLines, pageLines };
   }
 
-  const lineScores = candidateBodyLines.map((ln) =>
-    scoreMathRowAgainstLine(targetBand.tokens, tokByLine.get(ln) ?? []),
+  const rowScores = candidateRows.map((r) =>
+    scoreMathRowAgainstLine(targetBand.tokens, collectDisplayRowTokens(r, tokByLine)),
   );
-  const maxScore = Math.max(...lineScores, 0);
+  const maxScore = Math.max(...rowScores, 0);
   const tiedCount =
     maxScore > 0
-      ? lineScores.filter((s) => Math.abs(s - maxScore) <= 1e-6).length
-      : lineScores.length;
+      ? rowScores.filter((s) => Math.abs(s - maxScore) <= 1e-6).length
+      : rowScores.length;
   return { ordinalMap: null, ambiguousRow: tiedCount >= 2, constrainedLines, pageLines };
 }
 
@@ -5702,6 +5937,14 @@ export function refineInverseSyncTarget(
     : null;
   const isLineNonBody = (ln: number): boolean =>
     displayBlockAnalysis?.byLine.get(ln)?.isNonBody ?? isNonBodyDisplayLine(lines[ln - 1] ?? '');
+  const displayLogicalRows = displayBlock
+    ? collectDisplayMathLogicalRows(
+        lines,
+        displayBlock.startLine,
+        displayBlock.endLine,
+        displayBlockAnalysis ?? undefined,
+      )
+    : [];
 
   let displayPageHintLines: ReadonlySet<number> | null = null;
   if (displayBlock && pageLineSet) {
@@ -5790,6 +6033,27 @@ export function refineInverseSyncTarget(
     }
   }
 
+  let scopedLiteralParenTags: ReadonlySet<string> | undefined;
+  if (displayBlock && displayBlockAnalysis) {
+    if (baseIsPureDelimiter) {
+      scopedLiteralParenTags = displayBlockAnalysis.standaloneLiteralParenTags;
+    } else {
+      const baseLogicalRow = displayLogicalRows.find((r) => r.lines.includes(baseLine));
+      const rowStandalone = new Set<string>();
+      if (baseLogicalRow) {
+        for (const ln of baseLogicalRow.lines) {
+          const lineTags = displayBlockAnalysis.byLine.get(ln)?.standaloneLiteralParenTags;
+          if (lineTags) {
+            for (const tag of lineTags) {
+              rowStandalone.add(tag);
+            }
+          }
+        }
+      }
+      scopedLiteralParenTags = rowStandalone;
+    }
+  }
+
   const words: PdfWord[] = hasMathInWindow
     ? buildPdfMathTokens(unrotPageData, displayBlock !== null, {
         allowEquationTags: displayBlock
@@ -5798,7 +6062,7 @@ export function refineInverseSyncTarget(
               Boolean(displayBlockAnalysis?.hasExplicitTag),
             )
           : true,
-        literalParenTags: displayBlockAnalysis?.literalParenTags,
+        literalParenTags: scopedLiteralParenTags,
       })
     : buildPdfTextWords(unrotPageData);
 
@@ -5905,15 +6169,6 @@ export function refineInverseSyncTarget(
     windowTokens.push(...lineTokens);
   }
 
-  const displayBodyLines = displayBlock
-    ? collectDisplayMathBodyLines(
-        lines,
-        displayBlock.startLine,
-        displayBlock.endLine,
-        displayBlockAnalysis ?? undefined,
-      )
-    : [];
-
   const rowBands = hasMathInWindow
     ? clusterMathRowBands(
         expandMathTokensForSource(words as PdfMathToken[], windowTokens, {
@@ -5978,7 +6233,7 @@ export function refineInverseSyncTarget(
         ? computeDisplayBandOrdinalMap(
             rowBands,
             tagBand,
-            displayBodyLines,
+            displayLogicalRows,
             tokensByLine,
             opts?.pageDisplayLines,
           )
@@ -6156,7 +6411,7 @@ export function refineInverseSyncTarget(
         ? computeDisplayBandOrdinalMap(
             candRowBands,
             clickedBand,
-            displayBodyLines,
+            displayLogicalRows,
             tokensByLine,
             opts?.pageDisplayLines,
           )
@@ -6165,14 +6420,20 @@ export function refineInverseSyncTarget(
       constrainedLines = ordinalResult?.constrainedLines ?? null;
       pageLines = ordinalResult?.pageLines ?? null;
       ambiguousDisplayRow = Boolean(ordinalResult?.ambiguousRow);
-      for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
-        if (isLineNonBody(ln)) continue;
-        rowScoreByLine.set(
-          ln,
-          scoreMathRowAgainstLine(clickedBand.tokens, tokensByLine.get(ln) ?? []) * 75 +
-            (constrainedLines?.has(ln) ? 30 : 0) +
-            (ordinalMap?.get(ln) ?? 0) * 32,
-        );
+      for (const row of displayLogicalRows) {
+        const combinedScore =
+          scoreMathRowAgainstLine(
+            clickedBand.tokens,
+            collectDisplayRowTokens(row, tokensByLine),
+          ) * 75;
+        for (const ln of row.lines) {
+          rowScoreByLine.set(
+            ln,
+            combinedScore +
+              (constrainedLines?.has(ln) ? 30 : 0) +
+              (ordinalMap?.get(ln) ?? 0) * 32,
+          );
+        }
       }
     }
 

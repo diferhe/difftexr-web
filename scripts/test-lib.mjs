@@ -67,6 +67,7 @@ import {
   buildPdfMathTokens,
   buildPdfTextWords,
   collectDisplayMathBodyLines,
+  collectDisplayMathLogicalRows,
   displayBlockCanHaveTags,
   filterDecorativePdfSpans,
   findEnclosingDisplayMathBlock,
@@ -75,6 +76,7 @@ import {
   normalizeMatchKey,
   refineForwardSyncTarget,
   refineInverseSyncTarget,
+  resolveDisplayMathRowOrdinal,
   tokenizeLatexLine,
 } from '../src/lib/synctex-text.ts';
 import { DEMO_PRESETS } from '../src/lib/examples.ts';
@@ -8601,5 +8603,221 @@ test('synctex-text: Round-11 review fixes (#1, #2, #3)', () => {
   assert.deepEqual(
     collectDisplayMathBodyLines(nonTermMacroLines, 1, nonTermMacroLines.length),
     [3, 4],
+  );
+});
+
+test('synctex-text: Round-12 review fixes (#1, #2, #3)', () => {
+  // #1: Genuine margin tag (2) on glyphless row with x &= (2) on another row (or standalone (2) on another row)
+  const crossRowLitSrc = [
+    '\\begin{align}',
+    '  \\glyphlessRow \\\\',
+    '  x &= (2)',
+    '\\end{align}',
+  ].join('\n');
+
+  const leqnoConfirmedCrossPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(2)', left: 64, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: '(3)', left: 64, top: 124, width: 16, height: 10, baselineY: 132, hasEOL: false },
+      { str: 'x = (2)', left: 240, top: 124, width: 34, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const invLeqnoCross = refineInverseSyncTarget(leqnoConfirmedCrossPage, 72, 105, crossRowLitSrc, 2);
+  assert.equal(invLeqnoCross.line, 2);
+  assert.equal(invLeqnoCross.matchQuality, 'context');
+
+  const reqnoUnconfirmedCrossPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '(2)', left: 520, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'x = (2)', left: 240, top: 124, width: 34, height: 10, baselineY: 132, hasEOL: true },
+    ],
+  };
+  const invReqnoCrossLine2 = refineInverseSyncTarget(
+    reqnoUnconfirmedCrossPage,
+    528,
+    105,
+    crossRowLitSrc,
+    2,
+  );
+  assert.equal(invReqnoCrossLine2.line, 2);
+  assert.equal(invReqnoCrossLine2.matchQuality, 'context');
+
+  const invReqnoCrossDelim = refineInverseSyncTarget(
+    reqnoUnconfirmedCrossPage,
+    528,
+    105,
+    crossRowLitSrc,
+    1,
+    { pageDisplayLines: [1, 2, 3] },
+  );
+  assert.equal(invReqnoCrossDelim.line, 2);
+  assert.equal(invReqnoCrossDelim.matchQuality, 'context');
+
+  // Row-scoped literal evidence: standalone (2) on row 2 does NOT disarm isolated (2) tag when coarse hit is row 1
+  const rowScopedStandaloneSrc = [
+    '\\begin{align}',
+    '  \\glyphlessRow \\\\',
+    '  (2) &',
+    '\\end{align}',
+  ].join('\n');
+  const invRowScopedMargin = refineInverseSyncTarget(
+    reqnoUnconfirmedCrossPage,
+    528,
+    105,
+    rowScopedStandaloneSrc,
+    2,
+  );
+  assert.equal(invRowScopedMargin.line, 2);
+  assert.equal(invRowScopedMargin.matchQuality, 'context');
+
+  // #2: Multi-line source equation gets 1 forward & inverse logical row ordinal across split lines
+  const splitRowLines = [
+    '\\begin{align}',
+    '  x &=',
+    '    y \\\\',
+    '  x &= y \\\\',
+    '  x &= y',
+    '\\end{align}',
+  ];
+  const logicalRows = collectDisplayMathLogicalRows(splitRowLines, 1, splitRowLines.length);
+  assert.equal(logicalRows.length, 3);
+  assert.deepEqual(
+    logicalRows.map((r) => r.lines),
+    [[2, 3], [4], [5]],
+  );
+  assert.deepEqual(resolveDisplayMathRowOrdinal(logicalRows, 2), {
+    blockLineIndex: 0,
+    blockLineCount: 3,
+  });
+  assert.deepEqual(resolveDisplayMathRowOrdinal(logicalRows, 3), {
+    blockLineIndex: 0,
+    blockLineCount: 3,
+  });
+  assert.deepEqual(resolveDisplayMathRowOrdinal(logicalRows, 4), {
+    blockLineIndex: 1,
+    blockLineCount: 3,
+  });
+  assert.deepEqual(resolveDisplayMathRowOrdinal(logicalRows, 5), {
+    blockLineIndex: 2,
+    blockLineCount: 3,
+  });
+
+  const threeSplitPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = y', left: 240, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'x = y', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'x = y', left: 240, top: 160, width: 28, height: 10, baselineY: 168, hasEOL: true },
+    ],
+  };
+  const threeSplitRects = [
+    { left: 235, top: 96, width: 40, height: 18 },
+    { left: 235, top: 126, width: 40, height: 18 },
+    { left: 235, top: 156, width: 40, height: 18 },
+  ];
+  const splitOrd = resolveDisplayMathRowOrdinal(logicalRows, 3);
+  const fwdSplitY = refineForwardSyncTarget(
+    threeSplitRects,
+    threeSplitPage,
+    splitRowLines[2],
+    splitRowLines[2].indexOf('y'),
+    {
+      mathMode: true,
+      initialInMath: true,
+      blockLineIndex: splitOrd.blockLineIndex,
+      blockLineCount: splitOrd.blockLineCount,
+    },
+  );
+  assert.ok(fwdSplitY && fwdSplitY.matchedWord);
+  assert.ok(fwdSplitY.viewportRect.top < 115);
+
+  const invSplitY = refineInverseSyncTarget(
+    threeSplitPage,
+    264,
+    105,
+    splitRowLines.join('\n'),
+    1,
+  );
+  assert.equal(invSplitY.line, 3);
+  assert.equal(splitRowLines[2].slice(invSplitY.fromCol, invSplitY.toCol), 'y');
+  assert.equal(invSplitY.matchQuality, 'exact');
+
+  // #3: Row-spacing [2pt] carried across \\% and \\\n newline without swallowing non-dimen [a, b]
+  const rowSpaceMetaSrc = [
+    '\\begin{align}',
+    '  \\macroProducesTwo \\\\% keep comment',
+    '  [2pt]',
+    '  y &= b',
+    '\\end{align}',
+  ].join('\n');
+  const rowSpacePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invRowSpaceTwo = refineInverseSyncTarget(rowSpacePage, 244, 105, rowSpaceMetaSrc, 2);
+  assert.equal(invRowSpaceTwo.line, 2);
+  assert.notEqual(invRowSpaceTwo.matchQuality, 'exact');
+
+  const rowSpaceInlineLines = [
+    '\\begin{align}',
+    '  \\macroProducesTwo \\\\%',
+    '  [2pt] y &= b',
+    '\\end{align}',
+  ];
+  const rowSpaceInlineAnalysis = analyzeDisplayMathBlock(
+    rowSpaceInlineLines,
+    1,
+    rowSpaceInlineLines.length,
+  );
+  assert.equal(rowSpaceInlineAnalysis.byLine.get(3)?.isNonBody, false);
+  assert.equal(
+    rowSpaceInlineAnalysis.byLine.get(3)?.maskedText.indexOf('b'),
+    rowSpaceInlineLines[2].indexOf('b'),
+  );
+  const invRowSpaceB = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'y = b', left: 240, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+      ],
+    },
+    264,
+    135,
+    rowSpaceInlineLines.join('\n'),
+    3,
+  );
+  assert.equal(invRowSpaceB.line, 3);
+  assert.equal(rowSpaceInlineLines[2].slice(invRowSpaceB.fromCol, invRowSpaceB.toCol), 'b');
+  assert.equal(invRowSpaceB.matchQuality, 'exact');
+
+  const nonDimenBracketLines = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  [a, b] &= c',
+    '\\end{align}',
+  ];
+  const nonDimenAnalysis = analyzeDisplayMathBlock(
+    nonDimenBracketLines,
+    1,
+    nonDimenBracketLines.length,
+  );
+  assert.equal(nonDimenAnalysis.byLine.get(3)?.isNonBody, false);
+  assert.equal(
+    nonDimenAnalysis.byLine.get(3)?.maskedText.includes('[a, b]'),
+    true,
   );
 });

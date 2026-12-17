@@ -39,12 +39,13 @@
   } from './lib/synctex';
   import {
     analyzeDisplayMathBlock,
-    collectDisplayMathBodyLines,
+    collectDisplayMathLogicalRows,
     displayBlockCanHaveTags,
     findEnclosingDisplayMathBlock,
     isPureMathDelimiterLine,
     refineForwardSyncTarget,
     refineInverseSyncTarget,
+    resolveDisplayMathRowOrdinal,
     type ForwardRefineOptions,
     type RefinedForwardTarget,
     type RefinedInverseTarget,
@@ -2200,27 +2201,17 @@
         displayBlock.startLine,
         displayBlock.endLine,
       );
-      const bodyLines = collectDisplayMathBodyLines(
+      const logicalRows = collectDisplayMathLogicalRows(
         lines,
         displayBlock.startLine,
         displayBlock.endLine,
         blockAnalysis,
       );
-
       const clampedLine = Math.max(1, Math.floor(line));
-      let blockLineIndex = bodyLines.indexOf(clampedLine);
-      if (blockLineIndex === -1) {
-        let bestIdx = 0;
-        let bestDist = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < bodyLines.length; i++) {
-          const d = Math.abs(bodyLines[i] - clampedLine);
-          if (d < bestDist) {
-            bestDist = d;
-            bestIdx = i;
-          }
-        }
-        blockLineIndex = bestIdx;
-      }
+      const { blockLineIndex, blockLineCount } = resolveDisplayMathRowOrdinal(
+        logicalRows,
+        clampedLine,
+      );
 
       return {
         match,
@@ -2230,7 +2221,7 @@
           mathMode: true,
           initialInMath: clampedLine > displayBlock.startLine,
           blockLineIndex,
-          blockLineCount: bodyLines.length,
+          blockLineCount,
           allowEquationTags: displayBlockCanHaveTags(
             displayBlock.envName,
             blockAnalysis.hasExplicitTag,
