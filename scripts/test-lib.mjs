@@ -11221,3 +11221,454 @@ test('synctex-text: Round-20 review fixes (#1, #2, #3)', () => {
   );
   assert.equal(dynFlagDeclared.has('rowgap'), true);
 });
+
+test('synctex-text: Round-21 review fixes (#1, #2, #3, #4)', () => {
+  // #1: Medium heading on another baseline never overrides tag column ownership;
+  // conflicting body overlap downgrades confidence to context
+  const innerTagSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\tag{A} \\\\',
+    '  c &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const medLeftHeading = {
+    str: 'Medium Left Heading Overlapping Tag',
+    left: 60,
+    top: 60,
+    width: 250,
+    height: 12,
+    baselineY: 70,
+    hasEOL: true,
+  };
+  const medRightHeading = {
+    str: 'Medium Right Heading Overlapping Tag',
+    left: 260,
+    top: 60,
+    width: 260,
+    height: 12,
+    baselineY: 70,
+    hasEOL: true,
+  };
+
+  const rightCol278BaseSpans = [
+    { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+    { str: '(A)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+    { str: 'x = 1', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+    { str: 'c = 2 + 3', left: 340, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+  ];
+  const invRightWithMedHeading = refineInverseSyncTarget(
+    { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans: [medLeftHeading, ...rightCol278BaseSpans] },
+    278,
+    105,
+    innerTagSrc,
+    1,
+  );
+  assert.equal(invRightWithMedHeading.line, 2);
+  assert.equal(
+    '  x &= 1 \\tag{A} \\\\'.slice(invRightWithMedHeading.fromCol, invRightWithMedHeading.toCol),
+    'x',
+  );
+  assert.equal(invRightWithMedHeading.matchQuality, 'context');
+
+  const invRightNoHeading = refineInverseSyncTarget(
+    { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans: rightCol278BaseSpans },
+    278,
+    105,
+    innerTagSrc,
+    1,
+  );
+  assert.equal(invRightNoHeading.line, 2);
+  assert.equal(invRightNoHeading.matchQuality, 'exact');
+
+  // Mirror: left-column (A) at 306 with right-aligned medium heading
+  const leftCol306BaseSpans = [
+    { str: 'x = 1', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+    { str: '(A)', left: 298, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+    { str: 'c = 2 + 3', left: 340, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: true },
+    { str: 'c = 2 + 3', left: 100, top: 130, width: 54, height: 10, baselineY: 138, hasEOL: true },
+  ];
+  const invLeftMirrorWithMedHeading = refineInverseSyncTarget(
+    { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans: [medRightHeading, ...leftCol306BaseSpans] },
+    306,
+    105,
+    innerTagSrc,
+    1,
+  );
+  assert.equal(invLeftMirrorWithMedHeading.line, 2);
+  assert.equal(
+    '  x &= 1 \\tag{A} \\\\'.slice(
+      invLeftMirrorWithMedHeading.fromCol,
+      invLeftMirrorWithMedHeading.toCol,
+    ),
+    'x',
+  );
+  assert.equal(invLeftMirrorWithMedHeading.matchQuality, 'context');
+
+  // Control: heading overlapping (A) at 306 does NOT upgrade weak cross-midpoint left match to exact
+  const weakAutoSrc = [
+    '\\begin{align}',
+    '  x &= 1 \\\\',
+    '  c &= 2 + 3',
+    '\\end{align}',
+  ].join('\n');
+  const weakCrossMidpointWithHeadingPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      medLeftHeading,
+      { str: 'c = 2 + 3', left: 100, top: 100, width: 54, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 298, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'y = 9', left: 340, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invWeakCrossHeading = refineInverseSyncTarget(
+    weakCrossMidpointWithHeadingPage,
+    306,
+    105,
+    weakAutoSrc,
+    1,
+  );
+  assert.notEqual(invWeakCrossHeading.matchQuality, 'exact');
+
+  // #2: Single opposite-column PDF band c = d cannot satisfy 2-row check against c &= d \\ c &= e
+  const twoRowCdCeSrc = [
+    '\\begin{align}',
+    '  c &= d \\\\',
+    '  c &= e',
+    '\\end{align}',
+  ].join('\n');
+  const singleBandOppositePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = d', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSingleBandOpp = refineInverseSyncTarget(
+    singleBandOppositePage,
+    278,
+    105,
+    twoRowCdCeSrc,
+    1,
+  );
+  assert.notEqual(invSingleBandOpp.matchQuality, 'exact');
+
+  const twoDistinctBandsOppPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = d', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = e', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invTwoDistinctOpp = refineInverseSyncTarget(
+    twoDistinctBandsOppPage,
+    278,
+    105,
+    twoRowCdCeSrc,
+    1,
+  );
+  assert.equal(invTwoDistinctOpp.line, 2);
+  assert.equal(invTwoDistinctOpp.matchQuality, 'exact');
+
+  const reversedBandsOppPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = e', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = d', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invReversedOpp = refineInverseSyncTarget(
+    reversedBandsOppPage,
+    278,
+    105,
+    twoRowCdCeSrc,
+    1,
+  );
+  assert.notEqual(invReversedOpp.matchQuality, 'exact');
+
+  const unrelatedRhsBandsOppPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = f', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = g', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invUnrelatedRhsOpp = refineInverseSyncTarget(
+    unrelatedRhsBandsOppPage,
+    278,
+    105,
+    twoRowCdCeSrc,
+    1,
+  );
+  assert.notEqual(invUnrelatedRhsOpp.matchQuality, 'exact');
+
+  const abCdSrc = ['\\begin{align}', '  a &= b \\\\', '  c &= d', '\\end{align}'].join('\n');
+  const reversedDistinctOppPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = d', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'a = b', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invReversedDistinctOpp = refineInverseSyncTarget(
+    reversedDistinctOppPage,
+    278,
+    105,
+    abCdSrc,
+    1,
+  );
+  assert.notEqual(invReversedDistinctOpp.matchQuality, 'exact');
+
+  // #3: Genuine indented prose Done. is not displaced by a later unindented Done.
+  const doneSrc = '\\[\\opaqueMacro\\] Done.';
+  const indentedDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 240, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 108, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'Done.', left: 72, top: 192, width: 26, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invIndentedDone = refineInverseSyncTarget(indentedDonePage, 121, 135, doneSrc, 1);
+  assert.equal(invIndentedDone.line, 1);
+  assert.equal(doneSrc.slice(invIndentedDone.fromCol, invIndentedDone.toCol), 'Done');
+  assert.equal(invIndentedDone.matchQuality, 'exact');
+
+  const twoColIndentedDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 140, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'Right column text here.', left: 340, top: 100, width: 120, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 90, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: false },
+      { str: 'More right column prose.', left: 340, top: 130, width: 125, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'Done.', left: 72, top: 192, width: 26, height: 10, baselineY: 200, hasEOL: false },
+      { str: 'Third right column line.', left: 340, top: 192, width: 120, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invTwoColIndentedDone = refineInverseSyncTarget(
+    twoColIndentedDonePage,
+    103,
+    135,
+    doneSrc,
+    1,
+  );
+  assert.equal(invTwoColIndentedDone.line, 1);
+  assert.equal(doneSrc.slice(invTwoColIndentedDone.fromCol, invTwoColIndentedDone.toCol), 'Done');
+  assert.equal(invTwoColIndentedDone.matchQuality, 'exact');
+
+  // Control: indented fleqn display Done (no trailing period) above Done. still falls back on formula click
+  const fleqnIndentedDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Done', left: 108, top: 100, width: 24, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 72, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invFleqnIndentedFormula = refineInverseSyncTarget(
+    fleqnIndentedDonePage,
+    120,
+    105,
+    doneSrc,
+    1,
+  );
+  assert.equal(invFleqnIndentedFormula.matchQuality, 'fallback');
+  assert.equal(invFleqnIndentedFormula.cursorCol, 0);
+  const invFleqnIndentedProse = refineInverseSyncTarget(
+    fleqnIndentedDonePage,
+    85,
+    135,
+    doneSrc,
+    1,
+  );
+  assert.equal(invFleqnIndentedProse.line, 1);
+  assert.equal(invFleqnIndentedProse.matchQuality, 'exact');
+
+  // #4: Local TeX flag and \let assignments restore on group close while \global persists
+  const mathTargetR21 = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const twoOnlyPageR21 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  for (const scopedEnable of [
+    '{\\drafttrue}',
+    '{\n  \\drafttrue\n}',
+    '\\begingroup\\drafttrue\\endgroup',
+    '\\bgroup\\drafttrue\\egroup',
+    '\\begin{center}\\drafttrue\\end{center}',
+    '{\\input{enable_draft}}',
+  ]) {
+    const scopedDeclared = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            scopedEnable,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'enable_draft.tex', text: '\\drafttrue' },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR21,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(scopedDeclared.has('rowgap'), true, `scopedEnable=${scopedEnable}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR21, 244, 105, mathTargetR21.text, 2, {
+        declaredLengthMacros: scopedDeclared,
+      }).matchQuality,
+      'exact',
+      `scopedEnable=${scopedEnable}`,
+    );
+  }
+
+  // Local {\let\ifskip\iftrue} restores prior value (undefined or \iffalse) on group close
+  const localLetUndefDeclared = extractDeclaredLengthMacros(
+    ['{\\let\\ifskip\\iftrue}', '\\ifskip', '\\else', '  \\newlength{\\rowgap}', '\\fi'].join(
+      '\n',
+    ),
+  );
+  assert.equal(localLetUndefDeclared.has('rowgap'), true);
+
+  const localLetFalseDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\let\\ifskip\\iffalse',
+          '{\\let\\ifskip\\iftrue}',
+          '\\ifskip',
+          '  \\input{sections/math}',
+          '\\fi',
+          '\\input{preamble}',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTargetR21,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(localLetFalseDeclared.has('rowgap'), true);
+  assert.notEqual(
+    refineInverseSyncTarget(twoOnlyPageR21, 244, 105, mathTargetR21.text, 2, {
+      declaredLengthMacros: localLetFalseDeclared,
+    }).matchQuality,
+    'exact',
+  );
+
+  // Controls: \global\drafttrue, \global\let\ifon\iftrue, and enclosing group after \newlength{\firstgap}
+  const globalDraftDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifdraft',
+          '{\\global\\drafttrue}',
+          '\\ifdraft',
+          '  \\input{preamble}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTargetR21,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(globalDraftDeclared.has('rowgap'), true);
+
+  const globalLetDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '{\\global\\let\\ifon\\iftrue}',
+          '\\ifon',
+          '  \\input{preamble}',
+          '\\else',
+          '  \\newlength{\\dead}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTargetR21,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(globalLetDeclared.has('dead'), false);
+  assert.equal(globalLetDeclared.has('rowgap'), true);
+
+  const enclosingGroupDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifdraft',
+          '{',
+          '  \\drafttrue',
+          '  \\newlength{\\firstgap}',
+          '  \\ifdraft',
+          '    \\input{preamble}',
+          '  \\fi',
+          '}',
+          '\\ifdraft',
+          '  \\newlength{\\aftergap}',
+          '\\fi',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+    ],
+    'main.tex',
+    'main.tex',
+  );
+  assert.equal(enclosingGroupDeclared.has('firstgap'), true);
+  assert.equal(enclosingGroupDeclared.has('rowgap'), true);
+  assert.equal(enclosingGroupDeclared.has('aftergap'), false);
+});

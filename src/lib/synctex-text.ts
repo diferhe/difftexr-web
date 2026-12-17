@@ -1599,6 +1599,12 @@ function makePendingIncludeState(cmd: string): PendingIncludeState | null {
   return null;
 }
 
+interface TexGroupUndoFrame {
+  kind: 'brace' | 'begingroup' | 'env';
+  condUndo: Map<string, TexCondValue | undefined>;
+  setterUndo: Map<string, { flag: string; value: 'true' | 'false' } | undefined>;
+}
+
 function scanLengthDeclarationsCore(
   linesOrText: string | ReadonlyArray<string>,
   maxLine: number | undefined,
@@ -1606,6 +1612,7 @@ function scanLengthDeclarationsCore(
   onIncludeResolved?: (cmd: string, args: string[]) => boolean,
   knownConditionals: Map<string, TexCondValue> = new Map(),
   newifSetters: Map<string, { flag: string; value: 'true' | 'false' }> = new Map(),
+  groupStack: TexGroupUndoFrame[] = [],
 ): void {
   const lines = typeof linesOrText === 'string' ? linesOrText.split(/\r\n|\r|\n/) : linesOrText;
   const limit =
@@ -1622,11 +1629,72 @@ function scanLengthDeclarationsCore(
     | 'expectLetRhs' = 'idle';
   let letTarget: string | null = null;
   let letSawEq = false;
+  let pendingGlobal = false;
+  let letIsGlobal = false;
   let pendingInclude: PendingIncludeState | null = null;
   let activeVerbatimEnv: string | null = null;
   const condStack: TexCondValue[] = [];
   const isSkipping = (): boolean => condStack.includes('false');
   const inUnknownBranch = (): boolean => condStack.includes('unknown');
+
+  const assignConditional = (
+    name: string,
+    nextVal: TexCondValue | undefined,
+    isGlobal: boolean,
+  ): void => {
+    if (isGlobal) {
+      for (const frame of groupStack) {
+        frame.condUndo.delete(name);
+      }
+    } else if (groupStack.length > 0) {
+      const top = groupStack[groupStack.length - 1];
+      if (!top.condUndo.has(name)) {
+        top.condUndo.set(name, knownConditionals.get(name));
+      }
+    }
+    if (nextVal === undefined) {
+      knownConditionals.delete(name);
+    } else {
+      knownConditionals.set(name, nextVal);
+    }
+  };
+
+  const assignSetter = (
+    name: string,
+    nextVal: { flag: string; value: 'true' | 'false' } | undefined,
+    isGlobal: boolean,
+  ): void => {
+    if (isGlobal) {
+      for (const frame of groupStack) {
+        frame.setterUndo.delete(name);
+      }
+    } else if (groupStack.length > 0) {
+      const top = groupStack[groupStack.length - 1];
+      if (!top.setterUndo.has(name)) {
+        top.setterUndo.set(name, newifSetters.get(name));
+      }
+    }
+    if (nextVal === undefined) {
+      newifSetters.delete(name);
+    } else {
+      newifSetters.set(name, nextVal);
+    }
+  };
+
+  const popGroup = (expectedKind: TexGroupUndoFrame['kind']): void => {
+    if (groupStack.length === 0 || groupStack[groupStack.length - 1].kind !== expectedKind) {
+      return;
+    }
+    const top = groupStack.pop()!;
+    for (const [k, prev] of top.condUndo) {
+      if (prev === undefined) knownConditionals.delete(k);
+      else knownConditionals.set(k, prev);
+    }
+    for (const [k, prev] of top.setterUndo) {
+      if (prev === undefined) newifSetters.delete(k);
+      else newifSetters.set(k, prev);
+    }
+  };
 
   for (let idx = 0; idx < limit; idx++) {
     const rawLine = lines[idx] ?? '';
@@ -1641,18 +1709,34 @@ function scanLengthDeclarationsCore(
       pos = endIdx + endNeedle.length;
     }
 
-    if (state === 'idle' && pendingInclude === null && condStack.length === 0) {
-      if (onIncludeResolved || newifSetters.size > 0) {
-        if (!rawLine.includes('\\')) continue;
+    if (
+      state === 'idle' &&
+      !pendingGlobal &&
+      pendingInclude === null &&
+      condStack.length === 0
+    ) {
+      const hasBrace = rawLine.includes('{') || rawLine.includes('}');
+      if (
+        onIncludeResolved ||
+        newifSetters.size > 0 ||
+        knownConditionals.size > 0 ||
+        groupStack.length > 0
+      ) {
+        if (!hasBrace && !rawLine.includes('\\')) continue;
       } else if (
+        !hasBrace &&
         !rawLine.includes('length') &&
         !rawLine.includes('skip') &&
         !rawLine.includes('dimen') &&
         !rawLine.includes('setto') &&
         !rawLine.includes('\\begin') &&
+        !rawLine.includes('\\end') &&
         !rawLine.includes('\\if') &&
         !rawLine.includes('\\newif') &&
-        !rawLine.includes('\\let')
+        !rawLine.includes('\\let') &&
+        !rawLine.includes('\\global') &&
+        !rawLine.includes('\\begingroup') &&
+        !rawLine.includes('\\bgroup')
       ) {
         continue;
       }
@@ -1665,6 +1749,8 @@ function scanLengthDeclarationsCore(
         state = 'idle';
         letTarget = null;
         letSawEq = false;
+        pendingGlobal = false;
+        letIsGlobal = false;
         pendingInclude = null;
         pos = verbEnd;
         continue;
@@ -1770,7 +1856,7 @@ function scanLengthDeclarationsCore(
           continue;
         }
         pendingInclude = null;
-        if (ch !== '\\') {
+        if (ch !== '\\' && ch !== '{' && ch !== '}') {
           pos += 1;
         }
         continue;
@@ -1792,17 +1878,17 @@ function scanLengthDeclarationsCore(
           }
           const csName = rawLine.slice(pos + 1, csEnd);
           if (!isSkipping() && /^if[a-zA-Z@]+$/.test(csName)) {
-            knownConditionals.set(csName, inUnknownBranch() ? 'unknown' : 'false');
+            assignConditional(csName, inUnknownBranch() ? 'unknown' : 'false', false);
             const stem = csName.slice(2);
-            newifSetters.set(`${stem}true`, { flag: csName, value: 'true' });
-            newifSetters.set(`${stem}false`, { flag: csName, value: 'false' });
+            assignSetter(`${stem}true`, { flag: csName, value: 'true' }, false);
+            assignSetter(`${stem}false`, { flag: csName, value: 'false' }, false);
           }
           state = 'idle';
           pos = csEnd;
           continue;
         }
         state = 'idle';
-        if (ch !== '\\') {
+        if (ch !== '\\' && ch !== '{' && ch !== '}') {
           pos += 1;
         }
         continue;
@@ -1830,7 +1916,8 @@ function scanLengthDeclarationsCore(
         }
         state = 'idle';
         letTarget = null;
-        if (ch !== '\\') {
+        letIsGlobal = false;
+        if (ch !== '\\' && ch !== '{' && ch !== '}') {
           pos += 1;
         }
         continue;
@@ -1858,27 +1945,30 @@ function scanLengthDeclarationsCore(
           const rhsName = rawLine.slice(pos + 1, rhsEnd);
           if (!isSkipping() && letTarget) {
             const rhsVal = resolveKnownTexConditional(rhsName, knownConditionals);
-            if (rhsVal !== null) {
-              knownConditionals.set(letTarget, inUnknownBranch() ? 'unknown' : rhsVal);
-            } else {
-              knownConditionals.delete(letTarget);
-            }
-            newifSetters.delete(letTarget);
+            const rhsSetter = newifSetters.get(rhsName);
+            assignConditional(
+              letTarget,
+              rhsVal !== null ? (inUnknownBranch() ? 'unknown' : rhsVal) : undefined,
+              letIsGlobal,
+            );
+            assignSetter(letTarget, rhsSetter, letIsGlobal);
           }
           state = 'idle';
           letTarget = null;
           letSawEq = false;
+          letIsGlobal = false;
           pos = rhsEnd;
           continue;
         }
         if (!isSkipping() && letTarget) {
-          knownConditionals.delete(letTarget);
-          newifSetters.delete(letTarget);
+          assignConditional(letTarget, undefined, letIsGlobal);
+          assignSetter(letTarget, undefined, letIsGlobal);
         }
         state = 'idle';
         letTarget = null;
         letSawEq = false;
-        if (ch !== '\\') {
+        letIsGlobal = false;
+        if (ch !== '\\' && ch !== '{' && ch !== '}') {
           pos += 1;
         }
         continue;
@@ -1890,6 +1980,9 @@ function scanLengthDeclarationsCore(
           continue;
         }
         if (state === 'expectArg' && ch === '{') {
+          if (!isSkipping()) {
+            groupStack.push({ kind: 'brace', condUndo: new Map(), setterUndo: new Map() });
+          }
           state = 'inBrace';
           pos += 1;
           continue;
@@ -1912,21 +2005,42 @@ function scanLengthDeclarationsCore(
           continue;
         }
         state = 'idle';
-        if (ch !== '\\') {
+        if (ch !== '\\' && ch !== '{' && ch !== '}') {
           pos += 1;
         }
         continue;
       }
 
       if (ch !== '\\') {
+        if (ch === '{') {
+          pendingGlobal = false;
+          if (!isSkipping()) {
+            groupStack.push({ kind: 'brace', condUndo: new Map(), setterUndo: new Map() });
+          }
+          pos += 1;
+          continue;
+        }
+        if (ch === '}') {
+          pendingGlobal = false;
+          if (!isSkipping()) {
+            popGroup('brace');
+          }
+          pos += 1;
+          continue;
+        }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+          pendingGlobal = false;
+        }
         pos += 1;
         continue;
       }
       if (pos + 1 >= end) {
+        pendingGlobal = false;
         pos += 1;
         continue;
       }
       if (!isAsciiLetter(rawLine[pos + 1]) && rawLine[pos + 1] !== '@') {
+        pendingGlobal = false;
         pos += 2;
         continue;
       }
@@ -1939,6 +2053,8 @@ function scanLengthDeclarationsCore(
         state = 'idle';
         letTarget = null;
         letSawEq = false;
+        pendingGlobal = false;
+        letIsGlobal = false;
         pendingInclude = null;
         condStack.push('false');
         pos = cmdEnd;
@@ -1948,6 +2064,8 @@ function scanLengthDeclarationsCore(
         state = 'idle';
         letTarget = null;
         letSawEq = false;
+        pendingGlobal = false;
+        letIsGlobal = false;
         pendingInclude = null;
         condStack.push('true');
         pos = cmdEnd;
@@ -1957,6 +2075,8 @@ function scanLengthDeclarationsCore(
         ? 'unknown'
         : (knownConditionals.get(cmd) ?? null);
       if (knownCondVal !== null) {
+        pendingGlobal = false;
+        letIsGlobal = false;
         if (knownCondVal === 'false' || knownCondVal === 'true') {
           state = 'idle';
           letTarget = null;
@@ -1971,6 +2091,8 @@ function scanLengthDeclarationsCore(
         state = 'idle';
         letTarget = null;
         letSawEq = false;
+        pendingGlobal = false;
+        letIsGlobal = false;
         pendingInclude = null;
         if (condStack.length > 0) {
           const top = condStack[condStack.length - 1];
@@ -1984,6 +2106,8 @@ function scanLengthDeclarationsCore(
         state = 'idle';
         letTarget = null;
         letSawEq = false;
+        pendingGlobal = false;
+        letIsGlobal = false;
         pendingInclude = null;
         if (condStack.length > 0) {
           condStack.pop();
@@ -1997,19 +2121,54 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
+      if (cmd === 'global') {
+        pendingGlobal = true;
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'begingroup') {
+        pendingGlobal = false;
+        groupStack.push({ kind: 'begingroup', condUndo: new Map(), setterUndo: new Map() });
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'endgroup') {
+        pendingGlobal = false;
+        popGroup('begingroup');
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'bgroup') {
+        pendingGlobal = false;
+        groupStack.push({ kind: 'brace', condUndo: new Map(), setterUndo: new Map() });
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'egroup') {
+        pendingGlobal = false;
+        popGroup('brace');
+        pos = cmdEnd;
+        continue;
+      }
+
       const setter = newifSetters.get(cmd);
       if (setter) {
-        knownConditionals.set(setter.flag, inUnknownBranch() ? 'unknown' : setter.value);
+        const isGlobal = pendingGlobal;
+        pendingGlobal = false;
+        assignConditional(setter.flag, inUnknownBranch() ? 'unknown' : setter.value, isGlobal);
         pos = cmdEnd;
         continue;
       }
 
       if (cmd === 'newif') {
+        pendingGlobal = false;
         state = 'expectNewif';
         pos = cmdEnd;
         continue;
       }
       if (cmd === 'let') {
+        letIsGlobal = pendingGlobal;
+        pendingGlobal = false;
         state = 'expectLetTarget';
         letTarget = null;
         letSawEq = false;
@@ -2018,20 +2177,36 @@ function scanLengthDeclarationsCore(
       }
 
       if (cmd === 'begin') {
+        pendingGlobal = false;
         const parsed = readBracedEnvName(rawLine, cmdEnd, end);
-        if (parsed && VERBATIM_ENVS.has(parsed.envName)) {
-          activeVerbatimEnv = parsed.envName;
-          pos = parsed.nextPos;
-          const endNeedle = `\\end{${activeVerbatimEnv}}`;
-          const closeIdx = rawLine.indexOf(endNeedle, pos);
-          if (closeIdx === -1) {
-            break;
+        if (parsed) {
+          if (VERBATIM_ENVS.has(parsed.envName)) {
+            activeVerbatimEnv = parsed.envName;
+            pos = parsed.nextPos;
+            const endNeedle = `\\end{${activeVerbatimEnv}}`;
+            const closeIdx = rawLine.indexOf(endNeedle, pos);
+            if (closeIdx === -1) {
+              break;
+            }
+            activeVerbatimEnv = null;
+            pos = closeIdx + endNeedle.length;
+            continue;
           }
-          activeVerbatimEnv = null;
-          pos = closeIdx + endNeedle.length;
+          groupStack.push({ kind: 'env', condUndo: new Map(), setterUndo: new Map() });
+          pos = parsed.nextPos;
           continue;
         }
       }
+      if (cmd === 'end') {
+        pendingGlobal = false;
+        const parsed = readBracedEnvName(rawLine, cmdEnd, end);
+        if (parsed) {
+          popGroup('env');
+          pos = parsed.nextPos;
+          continue;
+        }
+      }
+      pendingGlobal = false;
       if (LENGTH_DECL_CMDS.has(cmd)) {
         state = 'expectArg';
       } else if (onIncludeResolved) {
@@ -2077,6 +2252,7 @@ export function extractProjectDeclaredLengthMacros(
   const visited = new Set<string>();
   const knownConditionals = new Map<string, TexCondValue>();
   const newifSetters = new Map<string, { flag: string; value: 'true' | 'false' }>();
+  const groupStack: TexGroupUndoFrame[] = [];
   let reachedTarget = false;
 
   const resolveProjectTarget = (
@@ -2159,6 +2335,7 @@ export function extractProjectDeclaredLengthMacros(
       },
       knownConditionals,
       newifSetters,
+      groupStack,
     );
 
     if (isTarget) {
@@ -2177,6 +2354,7 @@ export function extractProjectDeclaredLengthMacros(
       undefined,
       knownConditionals,
       newifSetters,
+      groupStack,
     );
   }
   return out;
@@ -6910,6 +7088,8 @@ interface RowLineMatchStats {
   matchedNonGenericCount: number;
   rowActiveLen: number;
   lineActiveLen: number;
+  rowNonGenericLen: number;
+  lineNonGenericLen: number;
 }
 
 function countTagRowTokenEvidence(
@@ -6919,6 +7099,14 @@ function countTagRowTokenEvidence(
   const expandedRow = expandMathTokensForSource(rowTokens, lineTokens);
   const rowActive = expandedRow.filter((t) => !t.isEquationTag && t.norm.length > 0);
   const lineActive = lineTokens.filter((t) => t.kind !== 'macro' && t.norm.length > 0);
+  const lineNonGenericLen = lineActive.reduce(
+    (acc, t) => acc + (isGenericMathOp(t.norm) ? 0 : 1),
+    0,
+  );
+  let effectiveRowNonGenericLen = rowActive.reduce(
+    (acc, t) => acc + (isGenericMathOp(t.norm) ? 0 : 1),
+    0,
+  );
   if (rowActive.length === 0 || lineActive.length === 0) {
     return {
       score: 0,
@@ -6926,6 +7114,8 @@ function countTagRowTokenEvidence(
       matchedNonGenericCount: 0,
       rowActiveLen: rowActive.length,
       lineActiveLen: lineActive.length,
+      rowNonGenericLen: effectiveRowNonGenericLen,
+      lineNonGenericLen,
     };
   }
 
@@ -7041,6 +7231,12 @@ function countTagRowTokenEvidence(
     if (subMatchedCount > 0) {
       usedRow[ri] = 1;
       effectiveRowLen += subAtoms.length - 1;
+      const subAtomsNonGeneric = subAtoms.reduce(
+        (acc, a) => acc + (isGenericMathOp(a.norm) ? 0 : 1),
+        0,
+      );
+      effectiveRowNonGenericLen +=
+        subAtomsNonGeneric - (isGenericMathOp(rowActive[ri].norm) ? 0 : 1);
       matchedWeight += subMatchedWeight;
       matchedCount += subMatchedCount;
       matchedNonGenericCount += subNonGeneric;
@@ -7053,6 +7249,8 @@ function countTagRowTokenEvidence(
     matchedNonGenericCount,
     rowActiveLen: effectiveRowLen,
     lineActiveLen: lineActive.length,
+    rowNonGenericLen: effectiveRowNonGenericLen,
+    lineNonGenericLen,
   };
 }
 
@@ -8894,6 +9092,7 @@ export function refineInverseSyncTarget(
         }
       }
 
+      let bodyOverlapHint: 'left' | 'right' | null = null;
       if (geoOwner === null) {
         const allTags = words as PdfMathToken[];
         const bodySegsOtherLines: Array<{ minLeft: number; maxRight: number }> = [];
@@ -8942,8 +9141,8 @@ export function refineInverseSyncTarget(
         const rightEndOverlaps = bodySegsOtherLines.some(
           (s) => s.maxRight > vw * 0.75 && overlapsTagBand(s),
         );
-        if (leftOriginOverlaps && !rightEndOverlaps) geoOwner = 'left';
-        else if (rightEndOverlaps && !leftOriginOverlaps) geoOwner = 'right';
+        if (leftOriginOverlaps && !rightEndOverlaps) bodyOverlapHint = 'left';
+        else if (rightEndOverlaps && !leftOriginOverlaps) bodyOverlapHint = 'right';
       }
 
       const splitLeft = tagRight + 0.5;
@@ -8971,25 +9170,83 @@ export function refineInverseSyncTarget(
             ev.matchedNonGenericCount >= 1 &&
             (Math.max(ev.rowActiveLen, ev.lineActiveLen) < 2 || ev.matchedCount >= 2),
         );
-        let matchedBlockRows = 0;
-        for (const row of tagCandidateRows) {
-          const rToks = collectDisplayRowTokens(row, tokensByLine);
-          if (
-            sideBands.some(
-              (b) =>
-                Math.abs(b.baselineY - clickedMathTok.baselineY) <= 120 &&
-                scoreMathRowAgainstLine(b.tokens, rToks) > 0.45,
-            )
-          ) {
-            matchedBlockRows += 1;
+        const nearSideBands = sideBands
+          .filter((b) => Math.abs(b.baselineY - clickedMathTok.baselineY) <= 120)
+          .sort((a, b) => a.baselineY - b.baselineY);
+        const rowToksList = tagCandidateRows.map((row) =>
+          collectDisplayRowTokens(row, tokensByLine),
+        );
+        const bandMatchesRow = (
+          bToks: ReadonlyArray<PdfMathToken>,
+          rToks: ReadonlyArray<SourceToken>,
+        ): boolean => {
+          if (bToks.length === 0) return false;
+          const bEv = countTagRowTokenEvidence(bToks, rToks);
+          const bF1 =
+            bEv.rowActiveLen + bEv.lineActiveLen > 0
+              ? (2 * bEv.matchedCount) / (bEv.rowActiveLen + bEv.lineActiveLen)
+              : 0;
+          const bNgF1 =
+            bEv.rowNonGenericLen + bEv.lineNonGenericLen > 0
+              ? (2 * bEv.matchedNonGenericCount) /
+                (bEv.rowNonGenericLen + bEv.lineNonGenericLen)
+              : 0;
+          return (
+            bEv.score > 0.45 &&
+            bF1 >= 0.45 &&
+            bEv.matchedNonGenericCount >= 1 &&
+            bNgF1 > 0.55 &&
+            (Math.max(bEv.rowActiveLen, bEv.lineActiveLen) < 2 || bEv.matchedCount >= 2)
+          );
+        };
+        const countOrderedMatches = (
+          bStart: number,
+          bEnd: number,
+          rStart: number,
+          rEnd: number,
+        ): number => {
+          const bn = Math.max(0, bEnd - bStart);
+          const rn = Math.max(0, rEnd - rStart);
+          if (bn === 0 || rn === 0) return 0;
+          const dp: number[][] = Array.from({ length: bn + 1 }, () =>
+            new Array<number>(rn + 1).fill(0),
+          );
+          for (let bi = 0; bi < bn; bi++) {
+            const bToks = nearSideBands[bStart + bi].tokens;
+            for (let ri = 0; ri < rn; ri++) {
+              let best = Math.max(dp[bi][ri + 1], dp[bi + 1][ri]);
+              if (bandMatchesRow(bToks, rowToksList[rStart + ri])) {
+                best = Math.max(best, dp[bi][ri] + 1);
+              }
+              dp[bi + 1][ri + 1] = best;
+            }
           }
+          return dp[bn][rn];
+        };
+        const bandCount = nearSideBands.length;
+        const rowCount = rowToksList.length;
+        const tagBandIdx = sol.tagBand ? nearSideBands.indexOf(sol.tagBand) : -1;
+        const pickedRowIdx = sol.tagScan.row ? tagCandidateRows.indexOf(sol.tagScan.row) : -1;
+        let matchedBlockRows = 0;
+        if (tagBandIdx !== -1 && pickedRowIdx !== -1) {
+          const anchorOk = bandMatchesRow(
+            nearSideBands[tagBandIdx].tokens,
+            rowToksList[pickedRowIdx],
+          );
+          matchedBlockRows =
+            (anchorOk ? 1 : 0) +
+            countOrderedMatches(0, tagBandIdx, 0, pickedRowIdx) +
+            countOrderedMatches(tagBandIdx + 1, bandCount, pickedRowIdx + 1, rowCount);
+        } else {
+          matchedBlockRows = countOrderedMatches(0, bandCount, 0, rowCount);
         }
         const exactExplicit =
           sol.tagScan.pickedHasExplicitTagMatch && lexicalOk && !sol.tagRowAmbiguous ? 1 : 0;
         const explicitAndStack =
           sol.tagScan.pickedHasExplicitTagMatch && sol.hasFullOrdinalStack ? 1 : 0;
         const hasExplicit = sol.tagScan.pickedHasExplicitTagMatch ? 1 : 0;
-        const fullStack = sol.hasFullOrdinalStack ? 1 : 0;
+        const fullStack =
+          sol.hasFullOrdinalStack && matchedBlockRows >= tagCandidateRows.length ? 1 : 0;
         const hasLexical = lexicalOk && !sol.tagRowAmbiguous ? 1 : 0;
         return {
           sol,
@@ -9024,24 +9281,31 @@ export function refineInverseSyncTarget(
           break;
         }
       }
-      const preferredGeoSide: 'left' | 'right' =
+      const pageMidSide: 'left' | 'right' = clickedTokCenter < vw * 0.5 ? 'left' : 'right';
+      const splitMidSide: 'left' | 'right' =
         clickedTokCenter < (pageColSplitX ?? vw * 0.5) ? 'left' : 'right';
 
       if (cmp !== 0) {
         const winnerSide: 'left' | 'right' = cmp > 0 ? 'left' : 'right';
         const winnerRes = winnerSide === 'left' ? leftRes : rightRes;
-        const contested =
-          winnerSide !== preferredGeoSide &&
+        const bodyHintConflicts =
+          bodyOverlapHint !== null && bodyOverlapHint !== winnerSide;
+        const weakCrossMidpoint =
+          (winnerSide !== pageMidSide || winnerSide !== splitMidSide) &&
           winnerRes.exactExplicit === 0 &&
           winnerRes.fullStack === 0 &&
           winnerRes.matchedBlockRows < Math.min(2, tagCandidateRows.length);
+        const contested = bodyHintConflicts || weakCrossMidpoint;
         return { solution: winnerRes.sol, contested };
       }
 
-      const chosenRes = preferredGeoSide === 'left' ? leftRes : rightRes;
+      const tieSide: 'left' | 'right' = bodyOverlapHint ?? splitMidSide;
+      const chosenRes = tieSide === 'left' ? leftRes : rightRes;
       const contested =
-        leftRes.sol.tagScan.row !== rightRes.sol.tagScan.row &&
-        (leftRes.hasLexical === 1 || rightRes.hasLexical === 1);
+        (leftRes.sol.tagScan.row !== rightRes.sol.tagScan.row &&
+          (leftRes.hasLexical === 1 || rightRes.hasLexical === 1)) ||
+        (bodyOverlapHint !== null &&
+          (bodyOverlapHint !== pageMidSide || bodyOverlapHint !== splitMidSide));
       return { solution: chosenRes.sol, contested };
     };
 
@@ -9296,7 +9560,15 @@ export function refineInverseSyncTarget(
         const sameSideEvidence =
           fullRow && sameSideRowTokens.length > 0
             ? countTagRowTokenEvidence(sameSideRowTokens, fullRowToks)
-            : { score: 0, matchedCount: 0, matchedNonGenericCount: 0, rowActiveLen: 0, lineActiveLen: 0 };
+            : {
+                score: 0,
+                matchedCount: 0,
+                matchedNonGenericCount: 0,
+                rowActiveLen: 0,
+                lineActiveLen: 0,
+                rowNonGenericLen: 0,
+                lineNonGenericLen: 0,
+              };
         const sameSideF1 =
           sameSideEvidence.rowActiveLen + sameSideEvidence.lineActiveLen > 0
             ? (2 * sameSideEvidence.matchedCount) /
@@ -10144,9 +10416,22 @@ export function refineInverseSyncTarget(
             : vw;
         const colSpan = Math.max(0, colEnd - colStart);
         const colMid = colStart + colSpan * 0.5;
+        let colObservedMinLeft = Number.POSITIVE_INFINITY;
+        for (const w of proseWordsCache) {
+          if (
+            pageColSplitX !== null &&
+            (w.left + w.width * 0.5 < pageColSplitX) !== (proseCenter < pageColSplitX)
+          ) {
+            continue;
+          }
+          if (w.left < colObservedMinLeft) {
+            colObservedMinLeft = w.left;
+          }
+        }
         const isCenteredIsolatedRun =
           clickedProseRun.length === 1 &&
           colSpan >= 200 &&
+          !(colObservedMinLeft < runMinLeft && runMinLeft - colObservedMinLeft <= 45) &&
           runMinLeft - colStart > colSpan * 0.22 &&
           Math.abs((runMinLeft + runMaxRight) * 0.5 - colMid) <= colSpan * 0.18;
         const clickedIsMathFont =
@@ -10251,6 +10536,7 @@ export function refineInverseSyncTarget(
             const otherIsCenteredIsolatedRun =
               otherRun.length === 1 &&
               colSpan >= 200 &&
+              !(colObservedMinLeft < otherRunMinLeft && otherRunMinLeft - colObservedMinLeft <= 45) &&
               otherRunMinLeft - colStart > colSpan * 0.22 &&
               Math.abs((otherRunMinLeft + otherRunMaxRight) * 0.5 - colMid) <= colSpan * 0.18;
             const otherRegionHasMathSym = (words as PdfMathToken[]).some(
@@ -10279,7 +10565,6 @@ export function refineInverseSyncTarget(
               (isCenteredIsolatedRun && !otherIsCenteredIsolatedRun) ||
               (clickedIsMathFont && !otherIsMathFont) ||
               (clickedRegionHasMathSym && !otherRegionHasMathSym) ||
-              (runMinLeft - otherRunMinLeft >= 30 && !otherIsCenteredIsolatedRun) ||
               (Boolean(sourceTrailingPunct) &&
                 !clickedHasMatchingPunct &&
                 otherHasMatchingPunct);
