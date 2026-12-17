@@ -5518,7 +5518,8 @@ test('synctex-text: refineInverseSyncTarget resolves words, accents, cross-line 
     newTexDeleted,
     1,
   );
-  assert.equal(invDeleted.matchedWord, true);
+  assert.equal(invDeleted.matchedWord, false);
+  assert.equal(invDeleted.matchQuality, 'context');
   assert.equal(invDeleted.fromCol, invDeleted.toCol);
   assert.equal(invDeleted.cursorCol, 5); // right after "  the"
 
@@ -5531,6 +5532,7 @@ test('synctex-text: refineInverseSyncTarget resolves words, accents, cross-line 
     1,
   );
   assert.equal(invReplaced.matchedWord, true);
+  assert.equal(invReplaced.matchQuality, 'context');
   assert.equal(newTexReplaced.slice(invReplaced.fromCol, invReplaced.toCol), 'replacement');
 
   // Empty pageTextData / whitespace click / fromKeyboard fallback -> collapsed at first non-ws column (or 0 for ws-only)
@@ -5541,6 +5543,7 @@ test('synctex-text: refineInverseSyncTarget resolves words, accents, cross-line 
     toCol: 2,
     cursorCol: 2,
     matchedWord: false,
+    matchQuality: 'fallback',
   });
 
   const invWsLine = refineInverseSyncTarget(pageData, 500, 700, sourceFile, 4, { fromKeyboard: true });
@@ -5550,6 +5553,7 @@ test('synctex-text: refineInverseSyncTarget resolves words, accents, cross-line 
     toCol: 0,
     cursorCol: 0,
     matchedWord: false,
+    matchQuality: 'fallback',
   });
 
   // Two-column gutter isolation & \LaTeX{} matching
@@ -5658,7 +5662,7 @@ test('SyncTeX: forwardSyncLineRange handles align blocks, equation blocks, singl
   const alignMatch = forwardSyncLineRange(idx, 'paper/main.tex', 11, 10, 13);
   assert.ok(alignMatch !== null);
   assert.equal(alignMatch.page, 1);
-  assert.equal(alignMatch.matchedLine, 11);
+  assert.equal(alignMatch.matchedLine, 13);
   assert.equal(alignMatch.exact, false);
   assert.equal(alignMatch.rects.length, 2);
   assert.ok(alignMatch.rects.every((r) => r.top >= 235));
@@ -5683,12 +5687,56 @@ test('SyncTeX: forwardSyncLineRange handles align blocks, equation blocks, singl
   assert.equal(singleMatch.matchedLine, 30);
   assert.ok(singleMatch.rects[0].top > 390 && singleMatch.rects[0].top < 420);
 
-  // Empty interior/end falls back to startLine (40)
+  // Empty interior/end falls back to startLine (40), reporting matchedLine: 40 from surviving nodes
   const fallbackMatch = forwardSyncLineRange(idx, 'paper/main.tex', 41, 40, 41);
   assert.ok(fallbackMatch !== null);
-  assert.equal(fallbackMatch.matchedLine, 41);
+  assert.equal(fallbackMatch.matchedLine, 40);
   assert.equal(fallbackMatch.exact, false);
   assert.ok(fallbackMatch.rects[0].top > 460 && fallbackMatch.rects[0].top < 490);
+
+  // Split-page display math: page 1 has hbox on requested line 11, page 2 has text node on line 12 -> must prefer page 1 exact
+  const splitPageSample = [
+    'SyncTeX Version:1',
+    'Input:1:/home/web_user/project_dir/paper/main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '{1',
+    `[1,1:${pt(72)},${pt(700)}:${pt(468)},${pt(640)},0`,
+    `(1,10:${pt(72)},${pt(160)}:${pt(200)},${pt(12)},${pt(2)}`,
+    ')',
+    `(1,11:${pt(120)},${pt(680)}:${pt(220)},${pt(14)},${pt(3)}`,
+    ')',
+    ']',
+    '}1',
+    '{2',
+    `[1,1:${pt(72)},${pt(700)}:${pt(468)},${pt(640)},0`,
+    `(1,12:${pt(120)},${pt(120)}:${pt(240)},${pt(14)},${pt(3)}`,
+    `x1,12:${pt(130)},=`,
+    ')',
+    ']',
+    '}2',
+    'Postamble:',
+    'Count:8',
+  ].join('\n');
+  const splitIdx = parseSyncTex(splitPageSample, 'paper');
+  assert.ok(splitIdx !== null);
+
+  const splitRow1 = forwardSyncLineRange(splitIdx, 'paper/main.tex', 11, 10, 12);
+  assert.ok(splitRow1 !== null);
+  assert.equal(splitRow1.page, 1);
+  assert.equal(splitRow1.matchedLine, 11);
+  assert.equal(splitRow1.exact, true);
+
+  // When opening line has equation content (skipStartLine: false), include startLine nodes too
+  const inclStart = forwardSyncLineRange(splitIdx, 'paper/main.tex', 10, 10, 12, { skipStartLine: false });
+  assert.ok(inclStart !== null);
+  assert.equal(inclStart.page, 1);
+  assert.equal(inclStart.matchedLine, 10);
+  assert.equal(inclStart.exact, true);
 });
 
 test('synctex-text: findEnclosingDisplayMathBlock & isPureMathDelimiterLine handle math environments, comments, verbatim, and non-math containers', () => {
@@ -6107,4 +6155,238 @@ test('synctex-text: math refineForwardSyncTarget & refineInverseSyncTarget resol
   assert.equal(invRealE.matchedWord, true);
   assert.equal(invRealE.line, 2);
   assert.equal(realRow1.slice(invRealE.fromCol, invRealE.toCol), 'E');
+});
+
+test('synctex-text: handles rotated pages (90, 180, 270), \\verb/single-line $$, dual atom/word, narrow align bands, deletion gaps, offsets, and colons', () => {
+  // 1. Finding #5: Rotated pages (90, 180, 270) preserve letter progression & caret orientation
+  const srcRot = 'alpha beta gamma';
+
+  // 180° rotation: word reads right-to-left along -X
+  const rot180Page = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    rotation: 180,
+    spans: [
+      { str: 'alpha beta gamma', left: 320, top: 688, width: 180, height: 12, baselineX: 500, baselineY: 690, hasEOL: true },
+    ],
+  };
+  const rot180Rects = [{ left: 315, top: 685, width: 190, height: 18 }];
+  const fwdAlpha180 = refineForwardSyncTarget(rot180Rects, rot180Page, srcRot, 1);
+  const fwdGamma180 = refineForwardSyncTarget(rot180Rects, rot180Page, srcRot, srcRot.indexOf('gamma') + 2);
+  assert.ok(fwdAlpha180?.matchedWord && fwdGamma180?.matchedWord);
+  // On 180° page, alpha (first word in text) sits to the RIGHT of gamma
+  assert.ok(fwdAlpha180.viewportRect.left > fwdGamma180.viewportRect.left + 40);
+  // Caret on alpha at col 4 (near end of "alpha") is strictly to the LEFT of col 0 in 180° space
+  const fwdAlpha180Start = refineForwardSyncTarget(rot180Rects, rot180Page, srcRot, 0);
+  assert.ok(fwdAlpha180Start?.caret && fwdAlpha180.caret);
+  assert.ok(fwdAlpha180.caret.x < fwdAlpha180Start.caret.x);
+
+  const invAlpha180 = refineInverseSyncTarget(
+    rot180Page,
+    fwdAlpha180.viewportRect.left + fwdAlpha180.viewportRect.width * 0.5,
+    fwdAlpha180.viewportRect.top + fwdAlpha180.viewportRect.height * 0.5,
+    srcRot,
+    1,
+  );
+  assert.equal(invAlpha180.matchedWord, true);
+  assert.equal(srcRot.slice(invAlpha180.fromCol, invAlpha180.toCol), 'alpha');
+
+  // 90° clockwise rotation: text reads downwards (+Y) and forward caret has width (horizontal line)
+  const rot90Page = {
+    pageNum: 1,
+    viewportWidth: 800,
+    viewportHeight: 600,
+    rotation: 90,
+    spans: [
+      { str: 'alpha beta gamma', left: 688, top: 100, width: 12, height: 180, baselineX: 690, baselineY: 100, hasEOL: true },
+    ],
+  };
+  const rot90Rects = [{ left: 685, top: 95, width: 18, height: 190 }];
+  const fwdAlpha90 = refineForwardSyncTarget(rot90Rects, rot90Page, srcRot, 1);
+  const fwdGamma90 = refineForwardSyncTarget(rot90Rects, rot90Page, srcRot, srcRot.indexOf('gamma') + 2);
+  assert.ok(fwdAlpha90?.matchedWord && fwdGamma90?.matchedWord);
+  assert.ok(fwdGamma90.viewportRect.top > fwdAlpha90.viewportRect.top + 40);
+  assert.ok(fwdAlpha90.caret && fwdAlpha90.caret.width !== undefined && fwdAlpha90.caret.width >= 10);
+  const invGamma90 = refineInverseSyncTarget(
+    rot90Page,
+    fwdGamma90.viewportRect.left + fwdGamma90.viewportRect.width * 0.5,
+    fwdGamma90.viewportRect.top + fwdGamma90.viewportRect.height * 0.5,
+    srcRot,
+    1,
+  );
+  assert.equal(invGamma90.matchedWord, true);
+  assert.equal(srcRot.slice(invGamma90.fromCol, invGamma90.toCol), 'gamma');
+
+  // 270° clockwise rotation: text reads upwards (-Y) and caret is horizontal
+  const rot270Page = {
+    pageNum: 1,
+    viewportWidth: 800,
+    viewportHeight: 600,
+    rotation: 270,
+    spans: [
+      { str: 'alpha beta gamma', left: 100, top: 320, width: 12, height: 180, baselineX: 110, baselineY: 500, hasEOL: true },
+    ],
+  };
+  const rot270Rects = [{ left: 97, top: 315, width: 18, height: 190 }];
+  const fwdAlpha270 = refineForwardSyncTarget(rot270Rects, rot270Page, srcRot, 1);
+  const fwdGamma270 = refineForwardSyncTarget(rot270Rects, rot270Page, srcRot, srcRot.indexOf('gamma') + 2);
+  assert.ok(fwdAlpha270?.matchedWord && fwdGamma270?.matchedWord);
+  assert.ok(fwdAlpha270.viewportRect.top > fwdGamma270.viewportRect.top + 40);
+  assert.ok(fwdAlpha270.caret && fwdAlpha270.caret.width !== undefined && fwdAlpha270.caret.width >= 10);
+
+  // 2. Finding #6: \verb delimiters/%, single-line $$...$$ with mathMode: true, comment-only lines
+  const verbDoc = ['Intro \\verb|\\[| stays prose.', 'Normal trailing prose.'].join('\n');
+  assert.equal(findEnclosingDisplayMathBlock(verbDoc, 1), null);
+  assert.equal(findEnclosingDisplayMathBlock(verbDoc, 2), null);
+
+  const verbPctTokens = tokenizeLatexLine('Before \\verb|5%| after', 1);
+  assert.deepEqual(
+    verbPctTokens.map((t) => t.norm),
+    ['before', 'after'],
+  );
+
+  const singleLineDollar = tokenizeLatexLine('$$x+y=z$$', 1, { includeMathSymbols: true, mathMode: true });
+  const singleLineNorms = singleLineDollar.map((t) => t.norm);
+  assert.deepEqual(singleLineNorms, ['x', '+', 'y', '=', 'z']);
+
+  const commentOnlyMath = tokenizeLatexLine('  % comment inside align', 1, { includeMathSymbols: true, mathMode: true });
+  assert.equal(commentOnlyMath.length, 0);
+
+  // 3. Finding #7: Dual word / subAtom resolution (Let $xyz=uv$. & prose "is" in math context)
+  const xyzSrc = 'Let $xyz=uv$. The value is clear.';
+  const xyzPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Let ', left: 72, top: 100, width: 20, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'xyz', left: 93, top: 100, width: 21, height: 10, baselineY: 108, hasEOL: false },
+      { str: ' = ', left: 115, top: 100, width: 14, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'uv', left: 130, top: 100, width: 14, height: 10, baselineY: 108, hasEOL: false },
+      { str: '. The value is clear.', left: 144, top: 100, width: 105, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const xyzRect = [{ left: 70, top: 98, width: 185, height: 14 }];
+  const fwdY = refineForwardSyncTarget(xyzRect, xyzPage, xyzSrc, xyzSrc.indexOf('y'));
+  assert.ok(fwdY?.matchedWord);
+  assert.equal(fwdY.matchedText, 'y');
+  assert.ok(fwdY.viewportRect.left >= 97 && fwdY.viewportRect.left <= 106);
+
+  const fwdV = refineForwardSyncTarget(xyzRect, xyzPage, xyzSrc, xyzSrc.indexOf('v'));
+  assert.ok(fwdV?.matchedWord);
+  assert.equal(fwdV.matchedText, 'v');
+
+  // Inverse click on middle letter 'y' inside "xyz" resolves exact 'y' in $xyz=uv$
+  const invY = refineInverseSyncTarget(xyzPage, 103.5, 105, xyzSrc, 1);
+  assert.equal(invY.matchedWord, true);
+  assert.equal(invY.matchQuality, 'exact');
+  assert.equal(xyzSrc.slice(invY.fromCol, invY.toCol), 'y');
+
+  // Adjacent prose "is" stays whole word "is" (not split into i, s) even when page has math context
+  const invIs = refineInverseSyncTarget(xyzPage, 211, 105, xyzSrc, 1);
+  assert.equal(invIs.matchedWord, true);
+  assert.equal(xyzSrc.slice(invIs.fromCol, invIs.toCol), 'is');
+
+  // 4. Finding #8: Short neighboring align rows (x &= a / y &= b, 16pt apart) stay separate bands
+  const shortAlignSrc = ['\\begin{align}', '  x &= a \\\\', '  y &= b', '\\end{align}'].join('\n');
+  const shortAlignPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x', left: 260, top: 200, width: 7, height: 10, baselineY: 208, hasEOL: false },
+      { str: '= a', left: 270, top: 200, width: 18, height: 10, baselineY: 208, hasEOL: true },
+      { str: 'y', left: 260, top: 216, width: 7, height: 10, baselineY: 224, hasEOL: false },
+      { str: '= b', left: 270, top: 216, width: 18, height: 10, baselineY: 224, hasEOL: true },
+    ],
+  };
+  const shortAlignMergedRect = [{ left: 256, top: 196, width: 36, height: 34 }];
+  const fwdShortRow2 = refineForwardSyncTarget(
+    shortAlignMergedRect,
+    shortAlignPage,
+    '  y &= b',
+    2,
+    { mathMode: true, blockLineIndex: 1, blockLineCount: 2 },
+  );
+  assert.ok(fwdShortRow2?.matchedWord);
+  assert.ok(fwdShortRow2.viewportRect.top >= 214, `expected row 2 >= 214, got ${fwdShortRow2.viewportRect.top}`);
+
+  const invShortRow1 = refineInverseSyncTarget(shortAlignPage, 285, 205, shortAlignSrc, 4);
+  const invShortRow2 = refineInverseSyncTarget(shortAlignPage, 285, 221, shortAlignSrc, 4);
+  assert.equal(invShortRow1.line, 2);
+  assert.equal(invShortRow2.line, 3);
+
+  // 5. Finding #9: Deleted text anchors at base-line gap instead of jumping to unrelated next-line occurrence
+  const delDupSrc = ['keep next', 'unrelated deleted token'].join('\n');
+  const delDupPage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [
+      { str: 'keep deleted next', left: 50, top: 50, width: 110, height: 10, baselineY: 58, hasEOL: true },
+      { str: 'unrelated deleted token', left: 50, top: 68, width: 130, height: 10, baselineY: 76, hasEOL: true },
+    ],
+  };
+  const delTok = buildPdfTextWords(delDupPage)[1];
+  assert.equal(delTok.norm, 'deleted');
+  const invDelGap = refineInverseSyncTarget(
+    delDupPage,
+    delTok.left + delTok.width * 0.5,
+    delTok.top + delTok.height * 0.5,
+    delDupSrc,
+    1,
+  );
+  assert.equal(invDelGap.line, 1);
+  assert.equal(invDelGap.matchQuality, 'context');
+  assert.equal(invDelGap.matchedWord, false);
+
+  // 6. Finding #10: Rendered character boundary offsets for accents (caf\'{e}) & discretionary hyphens (algo\-rithm)
+  const cafeLine = "caf\\'{e} next";
+  const cafePage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [{ str: 'café next', left: 50, top: 50, width: 54, height: 10, baselineY: 58, hasEOL: true }],
+  };
+  const cafeWord = buildPdfTextWords(cafePage)[0];
+  // Click right between 'f' (char 2) and 'é' (char 3) -> must map to col 3 before \'{e}, never col 6 inside \'{e}
+  const invCafeBoundary = refineInverseSyncTarget(cafePage, cafeWord.charXs[3], 55, cafeLine, 1);
+  assert.equal(invCafeBoundary.matchedWord, true);
+  assert.equal(invCafeBoundary.cursorCol, 3);
+
+  const discLine = 'algo\\-rithm';
+  const discPage = {
+    pageNum: 1,
+    viewportWidth: 400,
+    viewportHeight: 400,
+    spans: [
+      { str: 'algo-', left: 50, top: 50, width: 25, height: 10, baselineY: 58, hasEOL: true },
+      { str: 'rithm', left: 50, top: 64, width: 25, height: 10, baselineY: 72, hasEOL: true },
+    ],
+  };
+  const fwdAfterHyphen = refineForwardSyncTarget(
+    [{ left: 48, top: 48, width: 32, height: 30 }],
+    discPage,
+    discLine,
+    discLine.indexOf('rithm'),
+  );
+  assert.ok(fwdAfterHyphen?.matchedWord);
+  assert.equal(fwdAfterHyphen.matchedText, 'rithm');
+
+  // 7. Finding #12: Legitimate math colons (f\colon X\to Y, a :: b) preserved while lasy/uwave artifacts stripped
+  const colonTokens = tokenizeLatexLine('f\\colon X \\to Y', 1, { includeMathSymbols: true, mathMode: true });
+  assert.ok(colonTokens.some((t) => t.norm === ':' && t.kind === 'math'));
+
+  const mixedColonSpans = [
+    { str: 'f : X → Y', left: 100, top: 200, width: 50, height: 10, baselineY: 208, fontName: 'g_d0_f1', hasEOL: false },
+    { str: '::', left: 180, top: 200, width: 10, height: 10, baselineY: 208, fontName: 'g_d0_f1', hasEOL: false },
+    { str: ':', left: 120, top: 210, width: 4, height: 6, baselineY: 215, fontName: 'lasy_10', hasEOL: false },
+    { str: '::::', left: 210, top: 210, width: 20, height: 6, baselineY: 215, fontName: 'cmr10', hasEOL: false },
+  ];
+  const filteredColons = filterDecorativePdfSpans(mixedColonSpans);
+  assert.ok(filteredColons.some((s) => s.str === 'f : X → Y'));
+  assert.ok(filteredColons.some((s) => s.str === '::'));
+  assert.ok(!filteredColons.some((s) => s.fontName === 'lasy_10'));
+  assert.ok(!filteredColons.some((s) => s.str === '::::'));
 });

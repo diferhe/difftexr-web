@@ -110,7 +110,10 @@ export interface PdfTextSpan {
   top: number;
   width: number;
   height: number;
+  baselineX?: number;
   baselineY: number;
+  fontName?: string;
+  fontFamily?: string;
   hasEOL: boolean;
 }
 
@@ -118,6 +121,7 @@ export interface PdfPageTextData {
   pageNum: number;
   viewportWidth: number;
   viewportHeight: number;
+  rotation?: 0 | 90 | 180 | 270;
   spans: PdfTextSpan[];
 }
 
@@ -125,6 +129,7 @@ export interface PdfSyncCaret {
   x: number;
   top: number;
   height: number;
+  width?: number;
 }
 
 export interface PdfSyncHighlight {

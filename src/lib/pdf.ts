@@ -26,12 +26,21 @@ export interface PdfLoadHandle {
   cancel: () => Promise<void>;
 }
 
+export interface PendingTextLayerPayload {
+  mainRotation: string | null;
+  width: string;
+  height: string;
+  minFontSize: string;
+  nodes: Node[];
+}
+
 export interface RenderedPageResult {
   width: number;
   height: number;
   cancelled: boolean;
   baseViewport: PageViewport | null;
   textData: PdfPageTextData | null;
+  textLayerFailed?: boolean;
 }
 
 export interface PdfRenderHandle {
@@ -143,21 +152,33 @@ export function extractPageTextData(
     const minY = Math.min(y0, y1, y2, y3);
     const maxY = Math.max(y0, y1, y2, y3);
 
+    const fontName = textItem.fontName || undefined;
+    const fontFamily =
+      (textItem.fontName ? textContent.styles?.[textItem.fontName]?.fontFamily : undefined) ||
+      undefined;
+
     spans.push({
       str: textItem.str,
       left: minX,
       top: minY,
       width: maxX - minX,
       height: maxY - minY,
+      baselineX: bx,
       baselineY: by,
+      fontName,
+      fontFamily,
       hasEOL: Boolean(textItem.hasEOL),
     });
   }
+
+  const rawRotation = Number.isFinite(baseViewport.rotation) ? baseViewport.rotation : 0;
+  const rotation = ((((rawRotation % 360) + 360) % 360) as 0 | 90 | 180 | 270);
 
   return {
     pageNum,
     viewportWidth: baseViewport.width,
     viewportHeight: baseViewport.height,
+    rotation,
     spans,
   };
 }
@@ -190,6 +211,7 @@ export function renderPdfPage(
   canvas: HTMLCanvasElement,
   scale: number,
   textLayerEl?: HTMLDivElement | null,
+  opts?: { onCommitTextLayer?: (payload: PendingTextLayerPayload | null) => void },
 ): PdfRenderHandle {
   let cancelled = false;
   let activeTask: RenderTask | null = null;
@@ -201,6 +223,7 @@ export function renderPdfPage(
     cancelled: true,
     baseViewport: null,
     textData: null,
+    textLayerFailed: false,
   });
 
   const cancel = () => {
@@ -266,26 +289,54 @@ export function renderPdfPage(
         return cancelledResult();
       }
 
-      const textContent = await page.getTextContent();
-      if (cancelled) {
-        return cancelledResult();
-      }
-      const textData = extractPageTextData(pageNum, textContent, baseViewport);
-
+      let textData: PdfPageTextData | null = null;
       let staging: HTMLDivElement | null = null;
-      if (textLayerEl) {
-        staging = document.createElement('div');
-        activeTextLayer = new TextLayer({
-          textContentSource: textContent,
-          container: staging,
-          viewport,
-        });
-        await activeTextLayer.render();
-        activeTextLayer = null;
+      let textLayerFailed = false;
 
+      try {
+        const textContent = await page.getTextContent();
         if (cancelled) {
           return cancelledResult();
         }
+        textData = extractPageTextData(pageNum, textContent, baseViewport);
+
+        if (textLayerEl || opts?.onCommitTextLayer) {
+          staging = document.createElement('div');
+          activeTextLayer = new TextLayer({
+            textContentSource: textContent,
+            container: staging,
+            viewport,
+          });
+          await activeTextLayer.render();
+          activeTextLayer = null;
+
+          if (cancelled) {
+            return cancelledResult();
+          }
+        }
+      } catch (textErr) {
+        if (activeTextLayer) {
+          try {
+            activeTextLayer.cancel();
+          } catch {
+            // Ignore text layer cancellation errors on mid-render failures
+          }
+          activeTextLayer = null;
+        }
+        if (
+          cancelled ||
+          textErr instanceof RenderingCancelledException ||
+          textErr instanceof AbortException
+        ) {
+          return cancelledResult();
+        }
+        textData = null;
+        staging = null;
+        textLayerFailed = true;
+      }
+
+      if (cancelled) {
+        return cancelledResult();
       }
 
       const dstCtx = canvas.getContext('2d', { alpha: false });
@@ -298,24 +349,42 @@ export function renderPdfPage(
       if (canvas.height !== pixelHeight) {
         canvas.height = pixelHeight;
       }
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
       dstCtx.drawImage(scratch, 0, 0);
 
-      if (textLayerEl && staging) {
-        const mainRotation = staging.getAttribute('data-main-rotation');
-        if (mainRotation !== null) {
-          textLayerEl.setAttribute('data-main-rotation', mainRotation);
+      const payload: PendingTextLayerPayload | null = staging
+        ? {
+            mainRotation: staging.getAttribute('data-main-rotation'),
+            width: staging.style.width,
+            height: staging.style.height,
+            minFontSize: staging.style.getPropertyValue('--min-font-size'),
+            nodes: Array.from(staging.childNodes),
+          }
+        : null;
+
+      if (opts?.onCommitTextLayer) {
+        opts.onCommitTextLayer(payload);
+      } else if (textLayerEl) {
+        if (payload) {
+          if (payload.mainRotation !== null) {
+            textLayerEl.setAttribute('data-main-rotation', payload.mainRotation);
+          } else {
+            textLayerEl.removeAttribute('data-main-rotation');
+          }
+          textLayerEl.style.width = payload.width;
+          textLayerEl.style.height = payload.height;
+          if (payload.minFontSize) {
+            textLayerEl.style.setProperty('--min-font-size', payload.minFontSize);
+          } else {
+            textLayerEl.style.removeProperty('--min-font-size');
+          }
+          textLayerEl.replaceChildren(...payload.nodes);
         } else {
           textLayerEl.removeAttribute('data-main-rotation');
+          textLayerEl.style.width = '';
+          textLayerEl.style.height = '';
+          textLayerEl.style.removeProperty('--min-font-size');
+          textLayerEl.replaceChildren();
         }
-        textLayerEl.style.width = staging.style.width;
-        textLayerEl.style.height = staging.style.height;
-        const minFontSize = staging.style.getPropertyValue('--min-font-size');
-        if (minFontSize) {
-          textLayerEl.style.setProperty('--min-font-size', minFontSize);
-        }
-        textLayerEl.replaceChildren(...staging.childNodes);
       }
 
       return {
@@ -324,6 +393,7 @@ export function renderPdfPage(
         cancelled: false,
         baseViewport,
         textData,
+        textLayerFailed,
       };
     } catch (err) {
       if (
@@ -340,14 +410,6 @@ export function renderPdfPage(
           // Ensure PDF.js releases canvas from #canvasInUse on mid-render failures
         }
         activeTask = null;
-      }
-      if (activeTextLayer) {
-        try {
-          activeTextLayer.cancel();
-        } catch {
-          // Ignore text layer cancellation errors on mid-render failures
-        }
-        activeTextLayer = null;
       }
       throw err;
     } finally {

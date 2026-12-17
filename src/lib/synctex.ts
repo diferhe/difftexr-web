@@ -1131,48 +1131,37 @@ function selectHighlightNodes(nodes: ReadonlyArray<SyncTexNode>): SyncTexNode[] 
   return preferFineNodes(nodes);
 }
 
-function buildForwardMatchFromNodes(
-  rawNodes: ReadonlyArray<SyncTexNode>,
-  matchedLine: number,
-  exact: boolean,
-  preferredLine?: number,
-): SyncTexForwardMatch | null {
-  if (rawNodes.length === 0) return null;
-
-  const candidateNodes = selectHighlightNodes(rawNodes);
+function groupNodesByPage(nodes: ReadonlyArray<SyncTexNode>): Map<number, SyncTexNode[]> {
   const byPage = new Map<number, SyncTexNode[]>();
-  const preferredCountByPage = new Map<number, number>();
-  let anyPreferred = false;
-
-  for (const node of candidateNodes) {
+  for (const node of nodes) {
+    if (node.page < 1) continue;
     let list = byPage.get(node.page);
     if (!list) {
       list = [];
       byPage.set(node.page, list);
     }
     list.push(node);
-    if (preferredLine !== undefined && node.line === preferredLine) {
-      preferredCountByPage.set(node.page, (preferredCountByPage.get(node.page) ?? 0) + 1);
-      anyPreferred = true;
-    }
   }
+  return byPage;
+}
 
+function buildForwardMatchFromNodes(
+  rawNodes: ReadonlyArray<SyncTexNode>,
+  matchedLine: number,
+  exact: boolean,
+): SyncTexForwardMatch | null {
+  if (rawNodes.length === 0) return null;
+
+  const byPage = groupNodesByPage(selectHighlightNodes(rawNodes));
   let bestPage = -1;
   let bestList: SyncTexNode[] = [];
-  let bestPrefCount = -1;
   for (const [page, list] of byPage) {
-    const prefCount = anyPreferred ? (preferredCountByPage.get(page) ?? 0) : 0;
-    const better = anyPreferred
-      ? prefCount > bestPrefCount ||
-        (prefCount === bestPrefCount &&
-          (list.length > bestList.length ||
-            (list.length === bestList.length && (bestPage === -1 || page < bestPage))))
-      : list.length > bestList.length ||
-        (list.length === bestList.length && (bestPage === -1 || page < bestPage));
-    if (better) {
+    if (
+      list.length > bestList.length ||
+      (list.length === bestList.length && (bestPage === -1 || page < bestPage))
+    ) {
       bestPage = page;
       bestList = list;
-      bestPrefCount = prefCount;
     }
   }
 
@@ -1240,6 +1229,50 @@ export function forwardSync(
   return buildForwardMatchFromNodes(rawNodes, matchedLine, matchedLine === targetLine);
 }
 
+export interface ForwardRangeOptions {
+  skipStartLine?: boolean;
+}
+
+function collectNodesInLineRange(
+  lineMap: Map<number, SyncTexNode[]>,
+  fromLine: number,
+  toLine: number,
+): SyncTexNode[] {
+  const collected: SyncTexNode[] = [];
+  if (toLine - fromLine <= lineMap.size * 2) {
+    for (let ln = fromLine; ln <= toLine; ln++) {
+      const nodes = lineMap.get(ln);
+      if (nodes && nodes.length > 0) {
+        collected.push(...nodes);
+      }
+    }
+  } else {
+    for (const [ln, nodes] of lineMap) {
+      if (ln >= fromLine && ln <= toLine && nodes.length > 0) {
+        collected.push(...nodes);
+      }
+    }
+  }
+  return collected;
+}
+
+function isBetterRangePageCandidate(
+  page: number,
+  targetCount: number,
+  minDist: number,
+  totalCount: number,
+  bestPage: number,
+  bestTargetCount: number,
+  bestMinDist: number,
+  bestTotalCount: number,
+): boolean {
+  if (bestPage === -1) return true;
+  if (targetCount !== bestTargetCount) return targetCount > bestTargetCount;
+  if (minDist !== bestMinDist) return minDist < bestMinDist;
+  if (totalCount !== bestTotalCount) return totalCount > bestTotalCount;
+  return page < bestPage;
+}
+
 /**
  * Forward search across an inclusive display-math line range `[startLine, endLine]`,
  * gathering all body + closing delimiter SyncTeX nodes while avoiding preceding-paragraph
@@ -1251,6 +1284,7 @@ export function forwardSyncLineRange(
   targetLine: number,
   startLine: number,
   endLine: number,
+  opts?: ForwardRangeOptions,
 ): SyncTexForwardMatch | null {
   if (!Number.isFinite(targetLine) || targetLine < 1) return null;
   if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return null;
@@ -1264,32 +1298,115 @@ export function forwardSyncLineRange(
   const lo = Math.max(1, Math.floor(Math.min(startLine, endLine)));
   const hi = Math.max(lo, Math.floor(Math.max(startLine, endLine)));
   const clampedTarget = Math.max(1, Math.floor(targetLine));
+  const skipStart = opts?.skipStartLine ?? (hi > lo);
 
-  const combinedRawNodes: SyncTexNode[] = [];
-  if (hi > lo) {
-    for (let ln = lo + 1; ln <= hi; ln++) {
-      const nodes = lineMap.get(ln);
-      if (nodes && nodes.length > 0) {
-        combinedRawNodes.push(...nodes);
-      }
-    }
-    if (combinedRawNodes.length === 0) {
-      const startNodes = lineMap.get(lo);
-      if (startNodes && startNodes.length > 0) {
-        combinedRawNodes.push(...startNodes);
-      }
+  let collected: SyncTexNode[];
+  if (skipStart && hi > lo) {
+    collected = collectNodesInLineRange(lineMap, lo + 1, hi);
+    if (collected.length === 0) {
+      collected = collectNodesInLineRange(lineMap, lo, lo);
     }
   } else {
-    const startNodes = lineMap.get(lo);
-    if (startNodes && startNodes.length > 0) {
-      combinedRawNodes.push(...startNodes);
+    collected = collectNodesInLineRange(lineMap, lo, hi);
+  }
+
+  if (collected.length === 0) return null;
+
+  // Run selectHighlightNodes per (line, page) bucket so fine text on one line/page
+  // never discards surviving boxes on another line/page (e.g. split-page display math).
+  const byLinePage = new Map<number, Map<number, SyncTexNode[]>>();
+  for (const node of collected) {
+    if (node.page < 1) continue;
+    let pageMap = byLinePage.get(node.line);
+    if (!pageMap) {
+      pageMap = new Map<number, SyncTexNode[]>();
+      byLinePage.set(node.line, pageMap);
+    }
+    let bucket = pageMap.get(node.page);
+    if (!bucket) {
+      bucket = [];
+      pageMap.set(node.page, bucket);
+    }
+    bucket.push(node);
+  }
+
+  const survivingByPage = new Map<number, SyncTexNode[]>();
+  for (const pageMap of byLinePage.values()) {
+    for (const [page, bucket] of pageMap) {
+      const selected = selectHighlightNodes(bucket);
+      if (selected.length === 0) continue;
+      let pageList = survivingByPage.get(page);
+      if (!pageList) {
+        pageList = [];
+        survivingByPage.set(page, pageList);
+      }
+      pageList.push(...selected);
     }
   }
 
-  if (combinedRawNodes.length === 0) return null;
+  let bestPage = -1;
+  let bestList: SyncTexNode[] = [];
+  let bestTargetCount = -1;
+  let bestMinDist = Number.POSITIVE_INFINITY;
+  let bestTotalCount = -1;
 
-  const isExact = lineMap.has(clampedTarget) && (clampedTarget > lo || lo === hi);
-  return buildForwardMatchFromNodes(combinedRawNodes, clampedTarget, isExact, clampedTarget);
+  for (const [page, list] of survivingByPage) {
+    let targetCount = 0;
+    let minDist = Number.POSITIVE_INFINITY;
+    for (const node of list) {
+      if (node.line === clampedTarget) {
+        targetCount += 1;
+      }
+      const dist = Math.abs(node.line - clampedTarget);
+      if (dist < minDist) {
+        minDist = dist;
+      }
+    }
+    const totalCount = list.length;
+    if (
+      isBetterRangePageCandidate(
+        page,
+        targetCount,
+        minDist,
+        totalCount,
+        bestPage,
+        bestTargetCount,
+        bestMinDist,
+        bestTotalCount,
+      )
+    ) {
+      bestPage = page;
+      bestList = list;
+      bestTargetCount = targetCount;
+      bestMinDist = minDist;
+      bestTotalCount = totalCount;
+    }
+  }
+
+  if (bestPage < 1 || bestList.length === 0) return null;
+
+  const hasTargetOnPage = bestList.some((n) => n.line === clampedTarget);
+  const exact = hasTargetOnPage;
+  let matchedLine = clampedTarget;
+  if (!hasTargetOnPage) {
+    let bestDist = Number.POSITIVE_INFINITY;
+    let bestLn = Number.POSITIVE_INFINITY;
+    for (const node of bestList) {
+      const dist = Math.abs(node.line - clampedTarget);
+      if (dist < bestDist || (dist === bestDist && node.line < bestLn)) {
+        bestDist = dist;
+        bestLn = node.line;
+      }
+    }
+    matchedLine = bestLn;
+  }
+
+  return {
+    page: bestPage,
+    rects: mergeLineRects(bestList),
+    matchedLine,
+    exact,
+  };
 }
 
 function findSmallestContaining(

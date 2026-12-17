@@ -5,10 +5,39 @@
     Decoration,
     EditorView,
     drawSelection,
+    highlightActiveLine,
     highlightSpecialChars,
+    keymap,
     lineNumbers,
     type DecorationSet,
   } from '@codemirror/view';
+  import {
+    cursorCharLeft,
+    cursorCharRight,
+    cursorDocEnd,
+    cursorDocStart,
+    cursorGroupLeft,
+    cursorGroupRight,
+    cursorLineBoundaryLeft,
+    cursorLineBoundaryRight,
+    cursorLineDown,
+    cursorLineUp,
+    cursorPageDown,
+    cursorPageUp,
+    selectAll,
+    selectCharLeft,
+    selectCharRight,
+    selectDocEnd,
+    selectDocStart,
+    selectGroupLeft,
+    selectGroupRight,
+    selectLineBoundaryLeft,
+    selectLineBoundaryRight,
+    selectLineDown,
+    selectLineUp,
+    selectPageDown,
+    selectPageUp,
+  } from '@codemirror/commands';
   import { defaultHighlightStyle, syntaxHighlighting, StreamLanguage } from '@codemirror/language';
   import { stex } from '@codemirror/legacy-modes/mode/stex';
   import { oneDark } from '@codemirror/theme-one-dark';
@@ -207,6 +236,28 @@
     }
   });
 
+  const readOnlyNavigationKeymap = keymap.of([
+    { key: 'ArrowLeft', run: cursorCharLeft, shift: selectCharLeft },
+    { key: 'ArrowRight', run: cursorCharRight, shift: selectCharRight },
+    { key: 'Ctrl-ArrowLeft', mac: 'Alt-ArrowLeft', run: cursorGroupLeft, shift: selectGroupLeft },
+    { key: 'Ctrl-ArrowRight', mac: 'Alt-ArrowRight', run: cursorGroupRight, shift: selectGroupRight },
+    { key: 'Alt-ArrowLeft', run: cursorGroupLeft, shift: selectGroupLeft },
+    { key: 'Alt-ArrowRight', run: cursorGroupRight, shift: selectGroupRight },
+    { key: 'ArrowUp', run: cursorLineUp, shift: selectLineUp },
+    { key: 'ArrowDown', run: cursorLineDown, shift: selectLineDown },
+    { key: 'Home', run: cursorLineBoundaryLeft, shift: selectLineBoundaryLeft },
+    { key: 'End', run: cursorLineBoundaryRight, shift: selectLineBoundaryRight },
+    { mac: 'Cmd-ArrowLeft', run: cursorLineBoundaryLeft, shift: selectLineBoundaryLeft },
+    { mac: 'Cmd-ArrowRight', run: cursorLineBoundaryRight, shift: selectLineBoundaryRight },
+    { key: 'PageUp', run: cursorPageUp, shift: selectPageUp },
+    { key: 'PageDown', run: cursorPageDown, shift: selectPageDown },
+    { key: 'Mod-Home', run: cursorDocStart, shift: selectDocStart },
+    { key: 'Mod-End', run: cursorDocEnd, shift: selectDocEnd },
+    { mac: 'Cmd-ArrowUp', run: cursorDocStart, shift: selectDocStart },
+    { mac: 'Cmd-ArrowDown', run: cursorDocEnd, shift: selectDocEnd },
+    { key: 'Mod-a', run: selectAll },
+  ]);
+
   onMount(() => {
     if (!hostEl) return;
 
@@ -216,14 +267,17 @@
         lineNumbers(),
         highlightSpecialChars(),
         drawSelection(),
+        highlightActiveLine(),
         syncWordHighlightField,
         EditorView.lineWrapping,
         EditorState.readOnly.of(true),
         EditorView.editable.of(false),
         EditorView.contentAttributes.of({
           'aria-label': 'Generated diff LaTeX source',
+          'aria-readonly': 'true',
           tabindex: '0',
         }),
+        readOnlyNavigationKeymap,
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         StreamLanguage.define(stex),
         themeCompartment.of(buildThemeExtension(theme)),

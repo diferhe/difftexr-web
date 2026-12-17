@@ -9,6 +9,7 @@
     type PageViewport,
     type PdfLoadHandle,
     type PdfRenderHandle,
+    type PendingTextLayerPayload,
   } from '../lib/pdf';
   import { computeGentleScrollTarget } from '../lib/live-preview';
   import { syncTexRectToViewportRect, viewportPointToSyncTexPoint } from '../lib/synctex';
@@ -93,6 +94,8 @@
   let pdfRenderError = $state<string | null>(null);
   let hasFailedPages = $state(false);
   let docVersion = $state(0);
+  let committedTextGeom = $state<Record<number, { scale: number; userUnit: number }>>({});
+  let committedTextRotations = $state<Record<number, string | null>>({});
 
   let currentDoc: PDFDocumentProxy | null = null;
   let activeLoadHandle: PdfLoadHandle | null = null;
@@ -104,6 +107,12 @@
   const failedPages = new Set<number>();
   const measuredViewportPages = new Set<number>();
   const inFlightRenders = new Map<number, { scale: number; handle: PdfRenderHandle }>();
+  const pendingTextLayers = new Map<
+    number,
+    { docVersion: number; scale: number; userUnit: number; payload: PendingTextLayerPayload | null }
+  >();
+  const selectedProtectedPages = new Set<number>();
+  let pointerDownInfo: { pageNum: number; x: number; y: number; moved: boolean } | null = null;
 
   let failedBucketKey = '';
   let loadSeq = 0;
@@ -195,6 +204,100 @@
     );
   }
 
+  function isPageInActiveSelection(pageNum: number): boolean {
+    if (typeof window === 'undefined') return false;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    const layerEl = textLayerEls[pageNum];
+    if (!layerEl) return false;
+    if (
+      (sel.anchorNode && layerEl.contains(sel.anchorNode)) ||
+      (sel.focusNode && layerEl.contains(sel.focusNode))
+    ) {
+      return true;
+    }
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const range = sel.getRangeAt(i);
+      if (typeof range.intersectsNode === 'function' && range.intersectsNode(layerEl)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearTextLayerElement(el: HTMLDivElement): void {
+    el.removeAttribute('data-main-rotation');
+    el.style.width = '';
+    el.style.height = '';
+    el.style.removeProperty('--min-font-size');
+    el.replaceChildren();
+  }
+
+  function applyTextLayerPayload(
+    pageNum: number,
+    scale: number,
+    userUnit: number,
+    payload: PendingTextLayerPayload | null,
+  ): void {
+    const el = textLayerEls[pageNum];
+    if (!el) return;
+    if (payload) {
+      if (payload.mainRotation !== null) {
+        el.setAttribute('data-main-rotation', payload.mainRotation);
+      } else {
+        el.removeAttribute('data-main-rotation');
+      }
+      el.style.width = payload.width;
+      el.style.height = payload.height;
+      if (payload.minFontSize) {
+        el.style.setProperty('--min-font-size', payload.minFontSize);
+      } else {
+        el.style.removeProperty('--min-font-size');
+      }
+      el.replaceChildren(...payload.nodes);
+    } else {
+      clearTextLayerElement(el);
+    }
+    committedTextGeom[pageNum] = { scale, userUnit };
+    committedTextRotations[pageNum] = payload?.mainRotation ?? null;
+  }
+
+  function handleCommitTextLayer(
+    pageNum: number,
+    forDocVersion: number,
+    scale: number,
+    userUnit: number,
+    payload: PendingTextLayerPayload | null,
+  ): void {
+    if (unmounted || docVersion !== forDocVersion || currentDoc === null) {
+      return;
+    }
+    if (isPageInActiveSelection(pageNum)) {
+      pendingTextLayers.set(pageNum, {
+        docVersion: forDocVersion,
+        scale,
+        userUnit,
+        payload,
+      });
+      return;
+    }
+    pendingTextLayers.delete(pageNum);
+    applyTextLayerPayload(pageNum, scale, userUnit, payload);
+  }
+
+  function buildTextLayerZoomTransform(pageNum: number): string | undefined {
+    const geom = committedTextGeom[pageNum];
+    if (!geom || Math.abs(geom.scale - effectiveScale) <= 1e-4) {
+      return undefined;
+    }
+    const ratio = effectiveScale / geom.scale;
+    const rot = committedTextRotations[pageNum];
+    if (rot === '90') return `scale(${ratio}) rotate(90deg) translateY(-100%)`;
+    if (rot === '180') return `scale(${ratio}) rotate(180deg) translate(-100%, -100%)`;
+    if (rot === '270') return `scale(${ratio}) rotate(270deg) translateX(-100%)`;
+    return `scale(${ratio})`;
+  }
+
   function releaseCanvasMemory(pageNum: number): void {
     const inFlight = inFlightRenders.get(pageNum);
     if (inFlight) {
@@ -203,13 +306,21 @@
     }
     renderedScaleByPage.delete(pageNum);
     delete renderedPageScales[pageNum];
-    textLayerEls[pageNum]?.replaceChildren();
+    delete committedTextGeom[pageNum];
+    delete committedTextRotations[pageNum];
+    pendingTextLayers.delete(pageNum);
+    const layerEl = textLayerEls[pageNum];
+    if (layerEl) {
+      clearTextLayerElement(layerEl);
+    }
     const canvas = canvasEls[pageNum];
-    if (canvas && (canvas.width > 0 || canvas.height > 0)) {
-      canvas.width = 0;
-      canvas.height = 0;
-      canvas.style.width = '0px';
-      canvas.style.height = '0px';
+    if (canvas) {
+      if (canvas.width > 0 || canvas.height > 0) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      canvas.style.width = '';
+      canvas.style.height = '';
     }
   }
 
@@ -230,6 +341,7 @@
   }
 
   function evictDistantPages(): void {
+    selectedProtectedPages.clear();
     if (nearPages.size === 0 || pageCount === 0) return;
     let minNear = Infinity;
     let maxNear = -Infinity;
@@ -242,6 +354,10 @@
     const keepMax = maxNear + 1;
     for (let p = 1; p <= pageCount; p++) {
       if (p < keepMin || p > keepMax) {
+        if (isPageInActiveSelection(p)) {
+          selectedProtectedPages.add(p);
+          continue;
+        }
         releaseCanvasMemory(p);
       }
     }
@@ -293,7 +409,19 @@
         continue;
       }
 
-      const handle = renderPdfPage(doc, pageNum, canvas, targetScale, textLayerEls[pageNum]);
+      const renderDocVersion = docVersion;
+      const renderUserUnit = pageBaseViewports[pageNum - 1]?.userUnit ?? 1;
+      const handle = renderPdfPage(
+        doc,
+        pageNum,
+        canvas,
+        targetScale,
+        textLayerEls[pageNum],
+        {
+          onCommitTextLayer: (payload) =>
+            handleCommitTextLayer(pageNum, renderDocVersion, targetScale, renderUserUnit, payload),
+        },
+      );
       inFlightRenders.set(pageNum, { scale: targetScale, handle });
 
       void handle.promise
@@ -323,6 +451,19 @@
                   width: res.baseViewport.width,
                   height: res.baseViewport.height,
                 };
+              }
+              const actualUserUnit = res.baseViewport.userUnit ?? 1;
+              if (actualUserUnit !== renderUserUnit) {
+                const pendingEntry = pendingTextLayers.get(pageNum);
+                if (
+                  pendingEntry &&
+                  pendingEntry.docVersion === renderDocVersion &&
+                  pendingEntry.scale === targetScale
+                ) {
+                  pendingEntry.userUnit = actualUserUnit;
+                } else if (committedTextGeom[pageNum]?.scale === targetScale) {
+                  committedTextGeom[pageNum] = { scale: targetScale, userUnit: actualUserUnit };
+                }
               }
             } else if (res.width > 0 && res.height > 0 && targetScale > 0) {
               const unscaledW = res.width / targetScale;
@@ -569,6 +710,8 @@
         nearPages.clear();
         renderedScaleByPage.clear();
         pageTextDataCache.clear();
+        pendingTextLayers.clear();
+        selectedProtectedPages.clear();
         failedPages.clear();
         measuredViewportPages.clear();
         failedBucketKey = '';
@@ -577,6 +720,9 @@
         pageBaseSizes = [];
         pageBaseViewports = [];
         renderedPageScales = {};
+        committedTextGeom = {};
+        committedTextRotations = {};
+        pointerDownInfo = null;
         pendingSyncTarget = null;
         pdfRenderError = null;
         docVersion = 0;
@@ -643,12 +789,22 @@
           }
           renderedScaleByPage.clear();
           pageTextDataCache.clear();
+          pendingTextLayers.clear();
+          selectedProtectedPages.clear();
+          pointerDownInfo = null;
           failedPages.clear();
           measuredViewportPages.clear();
           for (const p of preMeasured.keys()) {
             measuredViewportPages.add(p);
           }
           renderedPageScales = {};
+          for (const key of Object.keys(committedTextGeom)) {
+            const p = Number(key);
+            if (p > loadedDoc.numPages) {
+              delete committedTextGeom[p];
+              delete committedTextRotations[p];
+            }
+          }
           failedBucketKey = '';
           hasFailedPages = false;
 
@@ -833,6 +989,36 @@
       }
     };
 
+    const onSelectionChange = () => {
+      if (unmounted) return;
+      let touchedPending = false;
+      for (const [p, entry] of Array.from(pendingTextLayers.entries())) {
+        if (!isPageInActiveSelection(p)) {
+          pendingTextLayers.delete(p);
+          touchedPending = true;
+          if (entry.docVersion === docVersion && entry.scale === effectiveScale) {
+            applyTextLayerPayload(p, entry.scale, entry.userUnit, entry.payload);
+          } else if (entry.docVersion === docVersion && renderedScaleByPage.get(p) === entry.scale) {
+            renderedScaleByPage.delete(p);
+            delete renderedPageScales[p];
+          }
+        }
+      }
+      let releasedProtected = false;
+      for (const p of selectedProtectedPages) {
+        if (!isPageInActiveSelection(p)) {
+          releasedProtected = true;
+          break;
+        }
+      }
+      if (touchedPending || releasedProtected) {
+        evictDistantPages();
+        pumpRenderQueue();
+      }
+    };
+
+    document.addEventListener('selectionchange', onSelectionChange);
+
     if (viewportEl) {
       resizeObserver.observe(viewportEl);
       viewportEl.addEventListener('wheel', onViewportInteract, { passive: true });
@@ -846,6 +1032,7 @@
       if (resizeTimer !== undefined) {
         clearTimeout(resizeTimer);
       }
+      document.removeEventListener('selectionchange', onSelectionChange);
       viewportEl?.removeEventListener('wheel', onViewportInteract);
       viewportEl?.removeEventListener('pointerdown', onViewportInteract);
       viewportEl?.removeEventListener('touchstart', onViewportInteract);
@@ -1489,6 +1676,10 @@
           {@const frameW = Math.max(1, Math.round(baseSize.width * effectiveScale))}
           {@const frameH = Math.max(1, Math.round(baseSize.height * effectiveScale))}
           {@const pageUserUnit = pageBaseViewports[pageNum - 1]?.userUnit ?? 1}
+          {@const committedGeom = committedTextGeom[pageNum]}
+          {@const textScaleFactor = committedGeom?.scale ?? effectiveScale}
+          {@const textUserUnit = committedGeom?.userUnit ?? pageUserUnit}
+          {@const textZoomTransform = buildTextLayerZoomTransform(pageNum)}
           {@const isPageSyncReady = Boolean(
             hasSyncTex &&
               loadedPdfId > 0 &&
@@ -1516,14 +1707,46 @@
             title={isPageSyncReady
               ? 'Double-click, Ctrl/Cmd-click, or press Enter to jump to LaTeX source'
               : undefined}
+            onpointerdown={(e) => {
+              pointerDownInfo = { pageNum, x: e.clientX, y: e.clientY, moved: false };
+            }}
+            onpointermove={(e) => {
+              if (
+                pointerDownInfo &&
+                pointerDownInfo.pageNum === pageNum &&
+                !pointerDownInfo.moved &&
+                Math.hypot(e.clientX - pointerDownInfo.x, e.clientY - pointerDownInfo.y) > 4
+              ) {
+                pointerDownInfo.moved = true;
+              }
+            }}
+            onpointercancel={() => {
+              if (pointerDownInfo?.pageNum === pageNum) {
+                pointerDownInfo = null;
+              }
+            }}
             ondblclick={(e) => {
-              if (!isPageSyncReady || !oninverseSync || e.shiftKey) return;
+              if (
+                !isPageSyncReady ||
+                !oninverseSync ||
+                e.shiftKey ||
+                (pointerDownInfo?.pageNum === pageNum && pointerDownInfo.moved)
+              ) {
+                return;
+              }
               e.preventDefault();
               window.getSelection()?.removeAllRanges();
               handlePageSyncEvent(pageNum, e);
             }}
             onclick={(e) => {
               if ((e.ctrlKey || e.metaKey) && isPageSyncReady && oninverseSync) {
+                const sel = window.getSelection();
+                if (
+                  (pointerDownInfo?.pageNum === pageNum && pointerDownInfo.moved) ||
+                  (sel && !sel.isCollapsed)
+                ) {
+                  return;
+                }
                 e.preventDefault();
                 window.getSelection()?.removeAllRanges();
                 handlePageSyncEvent(pageNum, e);
@@ -1545,6 +1768,11 @@
               bind:this={textLayerEls[pageNum]}
               class="pdf-text-layer textLayer"
               data-testid="pdf-text-layer"
+              style:--scale-factor={textScaleFactor}
+              style:--user-unit={textUserUnit}
+              style:--total-scale-factor={textScaleFactor * textUserUnit}
+              style:transform={textZoomTransform}
+              style:transform-origin={textZoomTransform ? '0 0' : undefined}
             ></div>
             {#if hasSyncTex && loadedPdfId > 0 && loadedPdfId === pdfId && syncHighlight && syncHighlight.page === pageNum}
               {@const hlBox = syncHighlight.viewportRect
@@ -1574,11 +1802,17 @@
                     {#if syncHighlight.caret}
                       <div
                         class="synctex-caret"
+                        class:horizontal={syncHighlight.caret.width !== undefined}
                         class:subtle={Boolean(syncHighlight.subtle)}
                         data-testid="synctex-caret"
                         style:left={`${syncHighlight.caret.x * effectiveScale}px`}
                         style:top={`${syncHighlight.caret.top * effectiveScale}px`}
-                        style:height={`${Math.max(10, syncHighlight.caret.height * effectiveScale)}px`}
+                        style:width={syncHighlight.caret.width !== undefined
+                          ? `${Math.max(10, syncHighlight.caret.width * effectiveScale)}px`
+                          : '2px'}
+                        style:height={syncHighlight.caret.width !== undefined
+                          ? '2px'
+                          : `${Math.max(10, syncHighlight.caret.height * effectiveScale)}px`}
                       ></div>
                     {/if}
                   </div>
@@ -1649,8 +1883,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    flex-wrap: wrap;
-    min-height: 32px;
+    flex-wrap: nowrap;
+    height: 34px;
+    overflow: hidden;
     padding: 4px 10px;
     background: var(--bg);
     border-bottom: 1px solid var(--rule);
@@ -1662,7 +1897,27 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+  }
+
+  .pdf-toolbar-left {
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .pdf-toolbar-left::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pdf-zoom-controls {
+    flex-shrink: 0;
+  }
+
+  .pdf-toolbar .pill,
+  .pdf-toolbar .ctrl-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .ctrl-btn.compact {
@@ -1774,6 +2029,8 @@
 
   .pdf-canvas {
     display: block;
+    width: 100%;
+    height: 100%;
     max-width: none;
   }
 
@@ -1907,6 +2164,17 @@
     border-radius: 50%;
     background: inherit;
     box-shadow: 0 0 4px rgba(217, 107, 31, 0.65);
+  }
+
+  .synctex-caret.horizontal {
+    margin-left: 0;
+    margin-top: -1px;
+  }
+
+  .synctex-caret.horizontal::before {
+    top: 50%;
+    left: -2.5px;
+    transform: translateY(-50%);
   }
 
   .synctex-caret.subtle {
