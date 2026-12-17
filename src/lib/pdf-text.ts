@@ -340,14 +340,13 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
   };
 
   const getJobOrderSeq = (job: TextJob, prio: 'high' | 'normal'): number => {
-    if (prio !== 'high') return job.seq;
-    let minHighSeq = Number.POSITIVE_INFINITY;
+    let minSeq = Number.POSITIVE_INFINITY;
     for (const consumer of job.consumers) {
-      if (!consumer.cancelled && consumer.priority === 'high' && consumer.seq < minHighSeq) {
-        minHighSeq = consumer.seq;
+      if (!consumer.cancelled && consumer.priority === prio && consumer.seq < minSeq) {
+        minSeq = consumer.seq;
       }
     }
-    return Number.isFinite(minHighSeq) ? minHighSeq : job.seq;
+    return Number.isFinite(minSeq) ? minSeq : job.seq;
   };
 
   const getCached = (doc: object, pageNum: number): CachedPageTextContent | null => {

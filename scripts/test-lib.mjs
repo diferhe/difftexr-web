@@ -7775,3 +7775,112 @@ test('synctex-text + pdf-text: Round-6 review fixes (#1, #2, #3)', async () => {
   assert.equal((await pLease2Render.promise)?.textData.spans[0].str, 'p2');
   prioExtractor.disposeAll();
 });
+
+test('synctex-text + pdf-text: Round-7 review fixes (#1, #2)', async () => {
+  // #1: Equation tag without nearby math row and whitespace fallback stay on hinted page and never falsely report 'exact'
+  const splitTagSrc = [
+    '\\begin{align}',
+    '  x &= a + b \\\\',
+    '  y &= c + d \\\\',
+    '  z &= e + f \\\\',
+    '  w &= g + h',
+    '\\end{align}',
+  ].join('\n');
+  const isolatedTagPage = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Unrelated header', left: 100, top: 42, width: 80, height: 10, baselineY: 50, hasEOL: true },
+      { str: '(3)', left: 520, top: 192, width: 16, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invIsolatedTag = refineInverseSyncTarget(isolatedTagPage, 526, 197, splitTagSrc, 1, {
+    pageDisplayLines: [1, 4, 5],
+  });
+  assert.ok(invIsolatedTag.line === 4 || invIsolatedTag.line === 5);
+  assert.equal(invIsolatedTag.matchQuality, 'context');
+
+  const invWhitespace = refineInverseSyncTarget(isolatedTagPage, 300, 320, splitTagSrc, 1, {
+    pageDisplayLines: [1, 4, 5],
+  });
+  assert.ok(invWhitespace.line === 4 || invWhitespace.line === 5);
+  assert.equal(invWhitespace.matchQuality, 'fallback');
+
+  const matchedTagPage = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'z = e + f', left: 240, top: 192, width: 52, height: 10, baselineY: 200, hasEOL: false },
+      { str: '(3)', left: 520, top: 192, width: 16, height: 10, baselineY: 200, hasEOL: true },
+    ],
+  };
+  const invMatchedTag = refineInverseSyncTarget(matchedTagPage, 526, 197, splitTagSrc, 1, {
+    pageDisplayLines: [1, 4, 5],
+  });
+  assert.equal(invMatchedTag.line, 4);
+  assert.equal(invMatchedTag.matchQuality, 'exact');
+
+  // #2: Cancelling an earlier high-priority lease orders surviving normal leases on that job by their own seq
+  const normalOrder = [];
+  const normalFinish = new Map();
+  const normalOrderDoc = {
+    getPage: async (pageNum) => {
+      normalOrder.push(pageNum);
+      return {
+        getViewport: ({ scale }) => ({
+          width: 600 * scale,
+          height: 800 * scale,
+          scale,
+          rotation: 0,
+          viewBox: [0, 0, 600, 800],
+          transform: [scale, 0, 0, -scale, 0, 800 * scale],
+          userUnit: 1,
+        }),
+        getTextContent: () =>
+          new Promise((resolve) => {
+            normalFinish.set(pageNum, () =>
+              resolve({
+                items: [
+                  {
+                    str: `n${pageNum}`,
+                    dir: 'ltr',
+                    width: 20,
+                    height: 10,
+                    transform: [10, 0, 0, 10, 50, 700],
+                    fontName: 'g_d0_f1',
+                    hasEOL: true,
+                  },
+                ],
+                styles: {},
+                lang: null,
+              }),
+            );
+          }),
+        cleanup: () => {},
+      };
+    },
+  };
+  const normExtractor = createPageTextExtractor({ maxConcurrent: 1 });
+  const nLease1 = normExtractor.acquire(normalOrderDoc, 1, { priority: 'normal' });
+  await new Promise((r) => setTimeout(r, 15));
+  const nLease2High = normExtractor.acquire(normalOrderDoc, 2, { priority: 'high' });
+  const nLease3Normal = normExtractor.acquire(normalOrderDoc, 3, { priority: 'normal' });
+  const nLease2Normal = normExtractor.acquire(normalOrderDoc, 2, { priority: 'normal' });
+  nLease2High.cancel();
+  assert.equal(await nLease2High.promise, null);
+
+  normalFinish.get(1)();
+  await nLease1.promise;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(normalOrder, [1, 3], 'page 3 normal lease acquired earlier than page 2 surviving normal lease must run first');
+
+  normalFinish.get(3)();
+  await nLease3Normal.promise;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(normalOrder, [1, 3, 2]);
+  normalFinish.get(2)();
+  assert.equal((await nLease2Normal.promise)?.textData.spans[0].str, 'n2');
+  normExtractor.disposeAll();
+});

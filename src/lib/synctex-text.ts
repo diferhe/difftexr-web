@@ -5006,36 +5006,28 @@ export function refineInverseSyncTarget(
   const unrotPageData = hasRotation ? toUnrotatedPageData(pageTextData) : pageTextData;
 
   const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
+  let displayPageHintLines: ReadonlySet<number> | null = null;
+  if (displayBlock && pageLineSet) {
+    const hinted: number[] = [];
+    let totalBody = 0;
+    for (let ln = displayBlock.startLine; ln <= displayBlock.endLine; ln++) {
+      const txt = lines[ln - 1] ?? '';
+      if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
+      totalBody += 1;
+      if (pageLineSet.has(ln)) {
+        hinted.push(ln);
+      }
+    }
+    if (hinted.length > 0 && hinted.length < totalBody) {
+      displayPageHintLines = new Set(hinted);
+    }
+  }
+
   let minLine = Math.max(1, baseLine - 2);
   let maxLine = Math.min(lineCount, baseLine + 2);
   if (displayBlock) {
     minLine = Math.min(minLine, displayBlock.startLine);
     maxLine = Math.max(maxLine, displayBlock.endLine);
-  }
-
-  let hasMathInWindow = displayBlock !== null;
-  if (!hasMathInWindow) {
-    for (let ln = minLine; ln <= maxLine; ln++) {
-      if (hasInlineMathSyntax(lines[ln - 1] ?? '')) {
-        hasMathInWindow = true;
-        break;
-      }
-    }
-  }
-
-  const words: PdfWord[] = hasMathInWindow
-    ? buildPdfMathTokens(unrotPageData, displayBlock !== null)
-    : buildPdfTextWords(unrotPageData);
-
-  if (words.length === 0) {
-    return collapsedFallbackFor(baseLine);
-  }
-
-  let clickedWord = findClickedPdfWord(words, uVpX, uVpY);
-  let proseWordsCache: PdfWord[] | null = hasMathInWindow ? null : words;
-  if (!clickedWord && hasMathInWindow) {
-    proseWordsCache = buildPdfTextWords(unrotPageData);
-    clickedWord = findClickedPdfWord(proseWordsCache, uVpX, uVpY);
   }
 
   const pickBestBodyLine = (
@@ -5061,8 +5053,9 @@ export function refineInverseSyncTarget(
       }
       return bestLn;
     };
-    if (constrainedLines && constrainedLines.size > 0) {
-      const constrained = scanRange(constrainedLines);
+    const effectiveSet = constrainedLines ?? displayPageHintLines;
+    if (effectiveSet && effectiveSet.size > 0) {
+      const constrained = scanRange(effectiveSet);
       if (constrained !== -1) return constrained;
     }
     const unrestricted = scanRange(null);
@@ -5071,8 +5064,37 @@ export function refineInverseSyncTarget(
 
   const baseIsPureDelimiter = Boolean(displayBlock && isPureMathDelimiterLine(baseLineText));
 
+  let hasMathInWindow = displayBlock !== null;
+  if (!hasMathInWindow) {
+    for (let ln = minLine; ln <= maxLine; ln++) {
+      if (hasInlineMathSyntax(lines[ln - 1] ?? '')) {
+        hasMathInWindow = true;
+        break;
+      }
+    }
+  }
+
+  const words: PdfWord[] = hasMathInWindow
+    ? buildPdfMathTokens(unrotPageData, displayBlock !== null)
+    : buildPdfTextWords(unrotPageData);
+
+  if (words.length === 0) {
+    return collapsedFallbackFor(
+      baseIsPureDelimiter ? pickBestBodyLine(undefined, displayPageHintLines) : baseLine,
+    );
+  }
+
+  let clickedWord = findClickedPdfWord(words, uVpX, uVpY);
+  let proseWordsCache: PdfWord[] | null = hasMathInWindow ? null : words;
+  if (!clickedWord && hasMathInWindow) {
+    proseWordsCache = buildPdfTextWords(unrotPageData);
+    clickedWord = findClickedPdfWord(proseWordsCache, uVpX, uVpY);
+  }
+
   if (!clickedWord) {
-    return collapsedFallbackFor(baseIsPureDelimiter ? pickBestBodyLine() : baseLine);
+    return collapsedFallbackFor(
+      baseIsPureDelimiter ? pickBestBodyLine(undefined, displayPageHintLines) : baseLine,
+    );
   }
 
   const closestCharIdxFor = (w: PdfWord): number => {
@@ -5202,59 +5224,83 @@ export function refineInverseSyncTarget(
         : null;
     const ordinalMap = ordinalResult?.ordinalMap ?? null;
     const constrainedLines = ordinalResult?.constrainedLines ?? null;
+    const effectiveTagLines =
+      constrainedLines ?? ordinalResult?.pageLines ?? displayPageHintLines;
 
     const candStart = displayBlock ? displayBlock.startLine : minLine;
     const candEnd = displayBlock ? displayBlock.endLine : maxLine;
-    const scanTagRange = (limitSet: ReadonlySet<number> | null): number => {
+    const scanTagRange = (
+      limitSet: ReadonlySet<number> | null,
+    ): { line: number; rawRowScore: number; tiedCount: number } => {
       let picked = -1;
+      let pickedRawRowScore = 0;
       let bestRowScore = -1;
       let bestDist = Number.POSITIVE_INFINITY;
+      let tiedCount = 0;
       for (let ln = candStart; ln <= candEnd; ln++) {
         if (limitSet && !limitSet.has(ln)) continue;
         const txt = lines[ln - 1] ?? '';
         if (txt.trim().length === 0 || isPureMathDelimiterLine(txt)) continue;
         const lineToks = tokensByLine.get(ln) ?? [];
+        const rawRowScore = scoreMathRowAgainstLine(rowTokens, lineToks);
         const rowScore =
-          scoreMathRowAgainstLine(rowTokens, lineToks) +
-          (constrainedLines?.has(ln) ? 0.3 : 0) +
+          rawRowScore +
+          (effectiveTagLines?.has(ln) ? 0.3 : 0) +
           (ordinalMap?.get(ln) ?? 0) * 0.25;
         const dist = Math.abs(ln - baseLine);
-        if (
-          picked === -1 ||
-          rowScore > bestRowScore + 1e-6 ||
-          (Math.abs(rowScore - bestRowScore) <= 1e-6 && dist < bestDist)
-        ) {
+        if (picked === -1 || rowScore > bestRowScore + 1e-6) {
           picked = ln;
+          pickedRawRowScore = rawRowScore;
           bestRowScore = rowScore;
           bestDist = dist;
+          tiedCount = 1;
+        } else if (Math.abs(rowScore - bestRowScore) <= 1e-6) {
+          tiedCount += 1;
+          if (dist < bestDist) {
+            picked = ln;
+            pickedRawRowScore = rawRowScore;
+            bestDist = dist;
+          }
         }
       }
-      return picked;
+      return { line: picked, rawRowScore: pickedRawRowScore, tiedCount };
     };
 
-    const effectiveTagLines = constrainedLines ?? ordinalResult?.pageLines ?? null;
-    let bestLn = effectiveTagLines && effectiveTagLines.size > 0 ? scanTagRange(effectiveTagLines) : -1;
+    let tagScan =
+      effectiveTagLines && effectiveTagLines.size > 0
+        ? scanTagRange(effectiveTagLines)
+        : { line: -1, rawRowScore: 0, tiedCount: 0 };
     let usedOutsideConstraint = false;
-    if (bestLn === -1) {
-      bestLn = scanTagRange(null);
-      if (bestLn !== -1 && effectiveTagLines && effectiveTagLines.size > 0 && !effectiveTagLines.has(bestLn)) {
+    if (tagScan.line === -1) {
+      tagScan = scanTagRange(null);
+      if (
+        tagScan.line !== -1 &&
+        effectiveTagLines &&
+        effectiveTagLines.size > 0 &&
+        !effectiveTagLines.has(tagScan.line)
+      ) {
         usedOutsideConstraint = true;
       }
     }
 
-    if (bestLn !== -1) {
+    if (tagScan.line !== -1) {
+      const bestLn = tagScan.line;
       const lineToks = (tokensByLine.get(bestLn) ?? []).filter(
         (t) => t.kind !== 'macro' && t.norm.length > 0,
       );
       const firstTok = lineToks[0];
       const fallbackCol = firstNonWsFor(bestLn);
+      const hasRowEvidence = rowTokens.length > 0 && tagScan.rawRowScore > 0;
+      const tagRowAmbiguous =
+        Boolean(ordinalResult?.ambiguousRow) || (!ordinalMap && tagScan.tiedCount >= 2);
+      const tagExact = hasRowEvidence && !tagRowAmbiguous && !usedOutsideConstraint;
       return {
         line: bestLn,
         fromCol: firstTok ? firstTok.startCol : fallbackCol,
         toCol: firstTok ? firstTok.endCol : fallbackCol,
         cursorCol: firstTok ? firstTok.startCol : fallbackCol,
         matchedWord: true,
-        matchQuality: ordinalResult?.ambiguousRow || usedOutsideConstraint ? 'context' : 'exact',
+        matchQuality: tagExact ? 'exact' : 'context',
         ...baseGeom,
       };
     }
@@ -5692,7 +5738,7 @@ export function refineInverseSyncTarget(
       baseIsPureDelimiter
         ? pickBestBodyLine(
             chosenEval.rowScoreByLine,
-            chosenEval.constrainedLines ?? chosenEval.pageLines,
+            chosenEval.constrainedLines ?? chosenEval.pageLines ?? displayPageHintLines,
           )
         : baseLine,
       chosenGeom,
@@ -5823,7 +5869,7 @@ export function refineInverseSyncTarget(
     baseIsPureDelimiter
       ? pickBestBodyLine(
           chosenEval.rowScoreByLine,
-          chosenEval.constrainedLines ?? chosenEval.pageLines,
+          chosenEval.constrainedLines ?? chosenEval.pageLines ?? displayPageHintLines,
         )
       : baseLine,
     chosenGeom,
