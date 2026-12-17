@@ -9128,3 +9128,203 @@ test('synctex-text: Round-13 review fixes (#1, #2, #3)', () => {
     { blockLineIndex: 1, blockLineCount: 2 },
   );
 });
+
+test('synctex-text: Round-14 review fixes (#1, #2, #3)', () => {
+  // #1: \\ inside braced \substack{...} does not split outer equation rows
+  const substackSingleLine = [
+    '\\begin{align}',
+    '  \\sum_{\\substack{i \\ge 0 \\\\ j \\ge 0 \\\\ k \\ge 0}} x_{ijk} &= y \\\\',
+    '  u &= y \\\\',
+    '  v &= y',
+    '\\end{align}',
+  ];
+  const substackRows = collectDisplayMathLogicalRows(
+    substackSingleLine,
+    1,
+    substackSingleLine.length,
+  );
+  assert.equal(substackRows.length, 3);
+  assert.deepEqual(
+    substackRows.map((r) => r.lines),
+    [[2], [3], [4]],
+  );
+  const subOrd = resolveDisplayMathRowOrdinal(substackRows, 2);
+  assert.deepEqual(subOrd, { blockLineIndex: 0, blockLineCount: 3 });
+
+  const substackPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '∑', left: 200, top: 100, width: 12, height: 14, baselineY: 110, hasEOL: false },
+      { str: 'x', left: 222, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: false },
+      { str: '= y', left: 234, top: 100, width: 20, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'u = y', left: 222, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'v = y', left: 222, top: 160, width: 28, height: 10, baselineY: 168, hasEOL: true },
+    ],
+  };
+  const substackRects = [
+    { left: 195, top: 96, width: 70, height: 18 },
+    { left: 215, top: 126, width: 50, height: 18 },
+    { left: 215, top: 156, width: 50, height: 18 },
+  ];
+  const fwdSubY = refineForwardSyncTarget(
+    substackRects,
+    substackPage,
+    substackSingleLine[1],
+    substackSingleLine[1].lastIndexOf('y'),
+    {
+      mathMode: true,
+      initialInMath: true,
+      ...subOrd,
+    },
+  );
+  assert.ok(fwdSubY && fwdSubY.matchedWord && fwdSubY.viewportRect.top < 115);
+
+  const substackMultiLine = [
+    '\\begin{align}',
+    '  \\sum_{\\substack{',
+    '    i \\ge 0 \\\\',
+    '    j \\ge 0',
+    '  }} x_{ij} &= y \\\\',
+    '  u &= y \\\\',
+    '  v &= y',
+    '\\end{align}',
+  ];
+  const subMultiRows = collectDisplayMathLogicalRows(
+    substackMultiLine,
+    1,
+    substackMultiLine.length,
+  );
+  assert.equal(subMultiRows.length, 3);
+  assert.deepEqual(
+    subMultiRows.map((r) => r.lines),
+    [[2, 3, 4, 5], [6], [7]],
+  );
+  for (const ln of [2, 3, 4, 5]) {
+    assert.deepEqual(resolveDisplayMathRowOrdinal(subMultiRows, ln), {
+      blockLineIndex: 0,
+      blockLineCount: 3,
+    });
+  }
+
+  // #2: Valid e-TeX / calc row-spacing expressions are masked while non-dimen brackets stay body
+  const sameLineDimexprLines = [
+    '\\begin{align}',
+    '  \\macroProducesTwo \\\\[\\dimexpr 2pt+1pt\\relax]',
+    '  y &= b',
+    '\\end{align}',
+  ];
+  const dimexprPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invSameDimexpr = refineInverseSyncTarget(
+    dimexprPage,
+    244,
+    105,
+    sameLineDimexprLines.join('\n'),
+    2,
+  );
+  assert.equal(invSameDimexpr.line, 2);
+  assert.notEqual(invSameDimexpr.matchQuality, 'exact');
+
+  const percentDimexprLines = [
+    '\\begin{align}',
+    '  \\macroProducesTwo \\\\%',
+    '  [\\dimexpr 2pt+1pt\\relax]',
+    '  y &= b',
+    '\\end{align}',
+  ];
+  const percentDimexprAnalysis = analyzeDisplayMathBlock(
+    percentDimexprLines,
+    1,
+    percentDimexprLines.length,
+  );
+  assert.equal(percentDimexprAnalysis.byLine.get(3)?.isNonBody, true);
+  assert.equal(percentDimexprAnalysis.byLine.get(3)?.maskedText.trim(), '');
+  const invPercentDimexpr = refineInverseSyncTarget(
+    dimexprPage,
+    244,
+    105,
+    percentDimexprLines.join('\n'),
+    2,
+  );
+  assert.equal(invPercentDimexpr.line, 2);
+  assert.notEqual(invPercentDimexpr.matchQuality, 'exact');
+
+  for (const validExpr of [
+    ['\\begin{align}', '  \\macroProducesTwo \\\\[\\glueexpr 2pt plus 1pt\\relax]', '  y &= b', '\\end{align}'],
+    ['\\begin{align}', '  \\macroProducesTwo \\\\[2pt + 1pt]', '  y &= b', '\\end{align}'],
+    ['\\begin{align}', '  \\macroProducesTwo \\\\[\\dimexpr 2pt +', '  1pt\\relax]', '  y &= b', '\\end{align}'],
+  ]) {
+    const an = analyzeDisplayMathBlock(validExpr, 1, validExpr.length);
+    for (let ln = 2; ln <= validExpr.length - 2; ln++) {
+      assert.equal(an.byLine.get(ln)?.maskedText.includes('2pt'), false);
+    }
+    const lastMetaLn = validExpr.length - 2;
+    assert.equal(an.byLine.get(lastMetaLn)?.maskedText.includes('pt'), false);
+    assert.equal(an.byLine.get(validExpr.length - 1)?.isNonBody, false);
+  }
+
+  for (const negCase of [
+    ['\\begin{align}', '  x &= y \\\\[\\alpha]', '\\end{align}'],
+    ['\\begin{align}', '  x &= y \\\\[a + b]', '\\end{align}'],
+  ]) {
+    const an = analyzeDisplayMathBlock(negCase, 1, negCase.length);
+    assert.equal(an.byLine.get(2)?.maskedText.includes('['), true);
+  }
+
+  // #3: Deleted-text bestPair fallback cannot cross \\ equation boundaries, yet crosses within same logical row
+  const sharedLineEqSrc = ['\\begin{align}', '  x &= a \\\\ b &= z', '\\end{align}'].join('\n');
+  const colEndOfA = '  x &= a \\\\ b &= z'.indexOf('a') + 1;
+  const crossEqPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = a', left: 200, top: 100, width: 32, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'd', left: 242, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'b = z', left: 260, top: 100, width: 32, height: 10, baselineY: 108, hasEOL: true },
+    ],
+  };
+  const invCrossShared = refineInverseSyncTarget(crossEqPage, 246, 105, sharedLineEqSrc, 2);
+  assert.notEqual(invCrossShared.cursorCol, colEndOfA);
+
+  const adjacentLineEqLines = [
+    '\\begin{align}',
+    '  x &= a \\\\',
+    '  b &= z',
+    '\\end{align}',
+  ];
+  const invCrossAdjacent = refineInverseSyncTarget(
+    crossEqPage,
+    246,
+    105,
+    adjacentLineEqLines.join('\n'),
+    3,
+  );
+  assert.notEqual(invCrossAdjacent.line, 2);
+
+  const sameLogicalSplitLines = [
+    '\\begin{align}',
+    '  x &= a',
+    '  b &= z',
+    '\\end{align}',
+  ];
+  const invSameLogicalSplit = refineInverseSyncTarget(
+    crossEqPage,
+    246,
+    105,
+    sameLogicalSplitLines.join('\n'),
+    3,
+  );
+  assert.equal(invSameLogicalSplit.matchQuality, 'context');
+  assert.equal(invSameLogicalSplit.matchedWord, false);
+  assert.equal(invSameLogicalSplit.line, 3);
+  assert.equal(invSameLogicalSplit.cursorCol, sameLogicalSplitLines[2].indexOf('b'));
+});

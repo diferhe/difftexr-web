@@ -1315,11 +1315,13 @@ function parseNonBodyDisplayLine(lineText: string): 'blank' | 'delimiter' | 'met
       sawLineBreak = true;
       let cur = i + 2;
       if (cur < end && lineText[cur] === '*') cur++;
-      const sp = skipSpaces(lineText, cur, end);
-      if (sp < end && lineText[sp] === '[') {
-        const close = findMatchingDelim(lineText, sp, end, '[', ']');
+      if (cur < end && lineText[cur] === '[') {
+        const close = findMatchingDelim(lineText, cur, end, '[', ']');
         if (close === -1) return 'body';
-        cur = close + 1;
+        const dimText = lineText.slice(cur + 1, close).trim();
+        if (isRowSpacingDimen(dimText)) {
+          cur = close + 1;
+        }
       }
       i = cur;
       continue;
@@ -1437,13 +1439,143 @@ const TEX_ROW_SPACING_LENGTH_MACROS = new Set([
   'smallskip',
   'medskip',
   'bigskip',
+  'fboxsep',
+  'fboxrule',
+  'parindent',
+  'textwidth',
+  'linewidth',
+  'columnwidth',
+  'hsize',
+  'vsize',
+  'quad',
+  'qquad',
+  'mathsurround',
+  'doublerulesep',
+  'displaywidth',
+  'displayindent',
+  'topsep',
+  'partopsep',
+  'itemsep',
+  'parsep',
+  'headsep',
+  'footskip',
+  'marginparsep',
 ]);
+
+const ETEX_DIMEN_EXPR_RE = /^[+-]?\s*\\(?:dimexpr|glueexpr|muexpr)(?![a-zA-Z])/;
+const REAL_UNIT_DIMEN_RE = /^(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu)$/i;
+
+function isCompoundCalcDimen(s: string): boolean {
+  let k = 0;
+  const n = s.length;
+  let parenDepth = 0;
+  let sawDimenAtom = false;
+
+  while (k < n) {
+    const ch = s[k];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      k += 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      k += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth === 0) return false;
+      parenDepth -= 1;
+      k += 1;
+      continue;
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      k += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      const realMatch = /^\\real\s*\{([^}]*)\}/.exec(s.slice(k));
+      if (realMatch) {
+        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(realMatch[1].trim())) {
+          return false;
+        }
+        k += realMatch[0].length;
+        continue;
+      }
+      const macroMatch = /^\\(z@|[a-zA-Z]+)/.exec(s.slice(k));
+      if (!macroMatch) return false;
+      const cmd = macroMatch[1];
+      k += macroMatch[0].length;
+      if (cmd === 'relax') {
+        continue;
+      }
+      if (TEX_ROW_SPACING_LENGTH_MACROS.has(cmd)) {
+        sawDimenAtom = true;
+        continue;
+      }
+      return false;
+    }
+    const numMatch = /^(?:\d+(?:\.\d*)?|\.\d+)/.exec(s.slice(k));
+    if (numMatch) {
+      k += numMatch[0].length;
+      const unitMatch =
+        /^\s*(?:true\s*)?(pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu|fil{1,3})(?![a-zA-Z])/i.exec(
+          s.slice(k),
+        );
+      if (unitMatch) {
+        if (REAL_UNIT_DIMEN_RE.test(unitMatch[1])) {
+          sawDimenAtom = true;
+        }
+        k += unitMatch[0].length;
+      } else if (k < n && isAsciiLetter(s[k])) {
+        return false;
+      }
+      continue;
+    }
+    const kwMatch = /^(?:plus|minus)(?![a-zA-Z])/i.exec(s.slice(k));
+    if (kwMatch) {
+      k += kwMatch[0].length;
+      continue;
+    }
+    return false;
+  }
+
+  return sawDimenAtom && parenDepth === 0;
+}
 
 function isRowSpacingDimen(dimText: string): boolean {
   if (!dimText) return false;
   if (ROW_SPACING_NUMERIC_DIMEN_RE.test(dimText)) return true;
   const macroMatch = ROW_SPACING_MACRO_DIMEN_RE.exec(dimText);
-  return macroMatch !== null && TEX_ROW_SPACING_LENGTH_MACROS.has(macroMatch[1]);
+  if (macroMatch !== null && TEX_ROW_SPACING_LENGTH_MACROS.has(macroMatch[1])) {
+    return true;
+  }
+  if (ETEX_DIMEN_EXPR_RE.test(dimText)) {
+    const body = dimText
+      .replace(ETEX_DIMEN_EXPR_RE, '')
+      .replace(/(?:\s*\\relax)+\s*$/, '')
+      .trim();
+    if (!body) return false;
+    let pDepth = 0;
+    let bDepth = 0;
+    for (let k = 0; k < body.length; k++) {
+      const ch = body[k];
+      if (ch === '\\' && k + 1 < body.length) {
+        k += 1;
+        continue;
+      }
+      if (ch === '(') pDepth += 1;
+      else if (ch === ')') {
+        if (pDepth === 0) return false;
+        pDepth -= 1;
+      } else if (ch === '{') bDepth += 1;
+      else if (ch === '}') {
+        if (bDepth === 0) return false;
+        bDepth -= 1;
+      }
+    }
+    return pDepth === 0 && bDepth === 0;
+  }
+  return isCompoundCalcDimen(dimText);
 }
 
 function extractLiteralParenTags(maskedText: string, out: Set<string>): void {
@@ -1621,6 +1753,7 @@ export function analyzeDisplayMathBlock(
 
   let pending: PendingMetaState | null = null;
   let innerEnvDepth = 0;
+  let braceDepth = 0;
 
   for (let ln = startLine; ln <= endLine; ln++) {
     const rawLine = lines[ln - 1] ?? '';
@@ -1644,6 +1777,70 @@ export function analyzeDisplayMathBlock(
     let segSawBody = false;
     const lineSegments: DisplayMathLineSegment[] = [];
     let justSetOptionalDimenPending = false;
+    const tryMatchRowSpacingBracket = (openCol: number): number | null => {
+      if (openCol >= end || rawLine[openCol] !== '[') return null;
+      const close = findMatchingDelim(rawLine, openCol, end, '[', ']');
+      if (close !== -1) {
+        const dimText = rawLine.slice(openCol + 1, close).trim();
+        if (!isRowSpacingDimen(dimText)) return null;
+        sawMetadata = true;
+        maskRange(openCol, close + 1);
+        pending = null;
+        return close + 1;
+      }
+
+      const scanBracketSegment = (
+        text: string,
+        from: number,
+        to: number,
+        initDepth: number,
+      ): { depth: number; closeIdx: number } => {
+        let d = initDepth;
+        for (let k = from; k < to; k++) {
+          if (text[k] === '\\' && k + 1 < to) {
+            k += 1;
+            continue;
+          }
+          if (text[k] === '[') {
+            d += 1;
+          } else if (text[k] === ']') {
+            d -= 1;
+            if (d <= 0) {
+              return { depth: 0, closeIdx: k };
+            }
+          }
+        }
+        return { depth: d, closeIdx: -1 };
+      };
+
+      const firstRes = scanBracketSegment(rawLine, openCol + 1, end, 1);
+      if (firstRes.depth <= 0) return null;
+      const parts: string[] = [rawLine.slice(openCol + 1, end).trim()];
+      let curDepth = firstRes.depth;
+      const maxLookLn = Math.min(endLine, ln + 4);
+      for (let lookLn = ln + 1; lookLn <= maxLookLn; lookLn++) {
+        const lookRaw = lines[lookLn - 1] ?? '';
+        const lookEnd = findUnescapedCommentStart(lookRaw);
+        const stepRes = scanBracketSegment(lookRaw, 0, lookEnd, curDepth);
+        if (stepRes.closeIdx !== -1) {
+          parts.push(lookRaw.slice(0, stepRes.closeIdx).trim());
+          const joined = parts.filter(Boolean).join(' ').trim();
+          if (!isRowSpacingDimen(joined)) return null;
+          sawMetadata = true;
+          maskRange(openCol, end);
+          pending = {
+            allowStar: false,
+            remainingOptional: 1,
+            remainingRequired: 0,
+            inDelim: { open: '[', close: ']', depth: firstRes.depth },
+          };
+          return end;
+        }
+        parts.push(lookRaw.slice(0, lookEnd).trim());
+        curDepth = stepRes.depth;
+      }
+      return null;
+    };
     let i = 0;
 
     while (i < end) {
@@ -1694,11 +1891,9 @@ export function analyzeDisplayMathBlock(
             pending.allowStar = false;
             i += 1;
             if (i < end && rawLine[i] === '[') {
-              const close = findMatchingDelim(rawLine, i, end, '[', ']');
-              if (close !== -1 && isRowSpacingDimen(rawLine.slice(i + 1, close).trim())) {
-                maskRange(i, close + 1);
-                pending = null;
-                i = close + 1;
+              const nextCol = tryMatchRowSpacingBracket(i);
+              if (nextCol !== null) {
+                i = nextCol;
                 continue;
               }
             } else if (i === end && end < rawLine.length) {
@@ -1708,12 +1903,9 @@ export function analyzeDisplayMathBlock(
             pending = null;
             continue;
           } else if (ch === '[') {
-            const close = findMatchingDelim(rawLine, i, end, '[', ']');
-            if (close !== -1 && isRowSpacingDimen(rawLine.slice(i + 1, close).trim())) {
-              sawMetadata = true;
-              maskRange(i, close + 1);
-              pending = null;
-              i = close + 1;
+            const nextCol = tryMatchRowSpacingBracket(i);
+            if (nextCol !== null) {
+              i = nextCol;
               continue;
             }
           }
@@ -1783,6 +1975,11 @@ export function analyzeDisplayMathBlock(
       }
 
       if (ch !== '\\') {
+        if (ch === '{') {
+          braceDepth += 1;
+        } else if (ch === '}' && braceDepth > 0) {
+          braceDepth -= 1;
+        }
         sawBody = true;
         segSawBody = true;
         i += 1;
@@ -1813,13 +2010,9 @@ export function analyzeDisplayMathBlock(
           sawStar = true;
         }
         if (cur < end && rawLine[cur] === '[') {
-          const close = findMatchingDelim(rawLine, cur, end, '[', ']');
-          if (close !== -1) {
-            const dimText = rawLine.slice(cur + 1, close).trim();
-            if (isRowSpacingDimen(dimText)) {
-              maskRange(cur, close + 1);
-              cur = close + 1;
-            }
+          const matchedNext = tryMatchRowSpacingBracket(cur);
+          if (matchedNext !== null) {
+            cur = matchedNext;
           }
         } else if (cur === end && end < rawLine.length) {
           pending = {
@@ -1831,7 +2024,7 @@ export function analyzeDisplayMathBlock(
           };
           justSetOptionalDimenPending = true;
         }
-        if (innerEnvDepth === 0) {
+        if (innerEnvDepth === 0 && braceDepth === 0) {
           endsRow = true;
           lineSegments.push({
             startCol: segStart,
@@ -1925,6 +2118,11 @@ export function analyzeDisplayMathBlock(
         }
       }
 
+      if (cmd === 'bgroup') {
+        braceDepth += 1;
+      } else if (cmd === 'egroup' && braceDepth > 0) {
+        braceDepth -= 1;
+      }
       sawBody = true;
       segSawBody = true;
       i = cmdEnd;
@@ -5866,6 +6064,8 @@ function getSourceNeighborNorms(
   maxStep: number,
   allowedLines?: ReadonlySet<number> | null,
   fallbackLine?: number,
+  logicalRows?: ReadonlyArray<DisplayMathLogicalRow>,
+  originRow?: DisplayMathLogicalRow | null,
 ): string[] {
   const norms: string[] = [];
   for (
@@ -5874,6 +6074,14 @@ function getSourceNeighborNorms(
     i += direction, steps++
   ) {
     if (allowedLines && !allowedLines.has(tokens[i].line ?? fallbackLine ?? 0)) {
+      break;
+    }
+    if (
+      logicalRows &&
+      logicalRows.length > 0 &&
+      originRow !== undefined &&
+      findLogicalRowForToken(tokens[i], logicalRows) !== originRow
+    ) {
       break;
     }
     if (tokens[i].kind !== 'macro' && tokens[i].norm.length > 0) {
@@ -6748,6 +6956,8 @@ export function refineInverseSyncTarget(
             3,
             allowedLines,
             baseLine,
+            displayLogicalRows,
+            tokRow,
           );
           const srcRight = getSourceNeighborNorms(
             windowTokens,
@@ -6757,6 +6967,8 @@ export function refineInverseSyncTarget(
             3,
             allowedLines,
             baseLine,
+            displayLogicalRows,
+            tokRow,
           );
           const leftMatch =
             srcLeft.length > 0 &&
@@ -6794,6 +7006,8 @@ export function refineInverseSyncTarget(
           6,
           allowedLines,
           baseLine,
+          displayLogicalRows,
+          tokRow,
         );
         const srcRight = getSourceNeighborNorms(
           windowTokens,
@@ -6803,6 +7017,8 @@ export function refineInverseSyncTarget(
           6,
           allowedLines,
           baseLine,
+          displayLogicalRows,
+          tokRow,
         );
         const contextScore =
           scoreContextAlignment(leftPdfNorms, srcLeft, [35, 20, 10], hasMathInWindow) +
@@ -6821,6 +7037,10 @@ export function refineInverseSyncTarget(
           if (tokL.kind === 'macro' || !tokL.norm) continue;
           const leftIdx = findNormIndex(leftPdfNorms, tokL, hasMathInWindow);
           if (leftIdx === -1) continue;
+          const tokLRow =
+            displayLogicalRows.length > 0
+              ? findLogicalRowForToken(tokL, displayLogicalRows)
+              : null;
 
           const maxR = Math.min(windowTokens.length - 1, iL + 6);
           for (let iR = iL + 1; iR <= maxR; iR++) {
@@ -6828,16 +7048,18 @@ export function refineInverseSyncTarget(
             const tokRLine = tokR.line ?? baseLine;
             if (allowedLines && !allowedLines.has(tokRLine)) continue;
             if (tokR.kind === 'macro' || !tokR.norm) continue;
+            if (
+              displayLogicalRows.length > 0 &&
+              findLogicalRowForToken(tokR, displayLogicalRows) !== tokLRow
+            ) {
+              continue;
+            }
             const rightIdx = findNormIndex(rightPdfNorms, tokR, hasMathInWindow);
             if (rightIdx === -1) continue;
 
             const gap = iR - iL;
             const lineDist = Math.abs(tokLLine - baseLine);
             const linePenalty = disableLineProximityBonus ? 0 : lineDist * 5;
-            const tokLRow =
-              displayLogicalRows.length > 0
-                ? findLogicalRowForToken(tokL, displayLogicalRows)
-                : null;
             const rowScore = tokLRow
               ? (rowScoreByRowIndex.get(tokLRow.rowIndex) ?? 0)
               : (rowScoreByLine.get(tokLLine) ?? 0);
