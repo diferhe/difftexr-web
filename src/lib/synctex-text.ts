@@ -1605,6 +1605,13 @@ interface TexGroupUndoFrame {
   setterUndo: Map<string, { flag: string; value: 'true' | 'false' } | undefined>;
 }
 
+const TEX_THE_READ_CMDS = new Set(['the', 'showthe']);
+
+const TEX_MULTI_OPERAND_CODE_ARITY: Readonly<Record<string, number>> = {
+  Umathcode: 4,
+  Udelcode: 3,
+};
+
 const TEX_TWO_OPERAND_CODE_CMDS = new Set([
   'catcode',
   'mathcode',
@@ -1612,8 +1619,6 @@ const TEX_TWO_OPERAND_CODE_CMDS = new Set([
   'sfcode',
   'lccode',
   'uccode',
-  'Umathcode',
-  'Udelcode',
   'count',
   'dimen',
   'skip',
@@ -1632,8 +1637,9 @@ const TEX_ONE_OPERAND_NUM_CMDS = new Set([
   'mathchar',
   'penalty',
   'Uchar',
-  'Umathchar',
 ]);
+
+const TEX_THREE_OPERAND_NUM_CMDS = new Set(['Umathchar']);
 
 const TEX_CHARCODE_DEF_CMDS = new Set([
   'chardef',
@@ -1646,6 +1652,7 @@ const TEX_CHARCODE_DEF_CMDS = new Set([
 interface TexNumCtx {
   phase:
     | 'expectDefTarget'
+    | 'expectInternal'
     | 'expectNum'
     | 'inDecimal'
     | 'inOctal'
@@ -1702,7 +1709,7 @@ function scanLengthDeclarationsCore(
   let pendingGlobal = false;
   let letIsGlobal = false;
   let expectArgIsDef = false;
-  let numCtx: TexNumCtx | null = null;
+  const numCtxStack: TexNumCtx[] = [];
   let pendingInclude: PendingIncludeState | null = null;
   let activeVerbatimEnv: string | null = null;
   const condStack: TexCondValue[] = [];
@@ -1768,29 +1775,53 @@ function scanLengthDeclarationsCore(
     }
   };
 
-  const finishNumOperand = (): void => {
-    if (!numCtx) return;
-    if (numCtx.phase === 'inNumexpr') {
-      numCtx.numexprSub = 'idle';
-      numCtx.numexprExpectOperand = false;
-      return;
+  const topNumCtx = (): TexNumCtx | null =>
+    numCtxStack.length > 0 ? numCtxStack[numCtxStack.length - 1] : null;
+
+  const pushNumCtx = (ctx: TexNumCtx): void => {
+    if (numCtxStack.length < 32) {
+      numCtxStack.push(ctx);
     }
-    numCtx.remainingOperands -= 1;
-    if (numCtx.remainingOperands <= 0) {
-      numCtx = null;
-    } else {
-      numCtx.phase = 'expectSep';
-      numCtx.allowOptEqBeforeFirst = false;
+  };
+
+  const finishNumOperand = (): void => {
+    while (numCtxStack.length > 0) {
+      const top = numCtxStack[numCtxStack.length - 1];
+      if (top.phase === 'inNumexpr') {
+        top.numexprSub = 'idle';
+        top.numexprExpectOperand = false;
+        return;
+      }
+      top.remainingOperands -= 1;
+      if (top.remainingOperands > 0) {
+        top.phase = top.sepKind !== 'none' ? 'expectSep' : 'expectNum';
+        top.allowOptEqBeforeFirst = false;
+        return;
+      }
+      numCtxStack.pop();
     }
   };
 
   const flushActiveDigits = (): void => {
-    if (!numCtx) return;
-    if (numCtx.phase === 'inDecimal' || numCtx.phase === 'inOctal' || numCtx.phase === 'inHex') {
+    const top = topNumCtx();
+    if (!top) return;
+    if (top.phase === 'inDecimal' || top.phase === 'inOctal' || top.phase === 'inHex') {
       finishNumOperand();
-    } else if (numCtx.phase === 'inNumexpr' && numCtx.numexprSub !== 'idle') {
-      numCtx.numexprSub = 'idle';
-      numCtx.numexprExpectOperand = false;
+    } else if (top.phase === 'inNumexpr' && top.numexprSub !== 'idle') {
+      top.numexprSub = 'idle';
+      top.numexprExpectOperand = false;
+    }
+  };
+
+  const popFinishedNumexprs = (): void => {
+    while (numCtxStack.length > 0) {
+      const top = numCtxStack[numCtxStack.length - 1];
+      if (top.phase === 'inNumexpr' && !top.numexprExpectOperand) {
+        numCtxStack.pop();
+        finishNumOperand();
+      } else {
+        break;
+      }
     }
   };
 
@@ -1810,7 +1841,7 @@ function scanLengthDeclarationsCore(
     if (
       state === 'idle' &&
       !pendingGlobal &&
-      numCtx === null &&
+      numCtxStack.length === 0 &&
       pendingInclude === null &&
       condStack.length === 0
     ) {
@@ -1851,7 +1882,7 @@ function scanLengthDeclarationsCore(
         pendingGlobal = false;
         letIsGlobal = false;
         expectArgIsDef = false;
-        numCtx = null;
+        numCtxStack.length = 0;
         pendingInclude = null;
         pos = verbEnd;
         continue;
@@ -2120,7 +2151,8 @@ function scanLengthDeclarationsCore(
           if (expectArgIsDef) {
             expectArgIsDef = false;
             if (!isSkipping()) {
-              numCtx = makeTexNumCtx('expectNum', 1, 'none', true);
+              numCtxStack.length = 0;
+              pushNumCtx(makeTexNumCtx('expectNum', 1, 'none', true));
             }
           }
           pos = cmdEnd;
@@ -2135,49 +2167,63 @@ function scanLengthDeclarationsCore(
       }
 
       if (ch !== '\\') {
-        if (numCtx !== null) {
-          if (numCtx.phase === 'expectDefTarget') {
+        let consumed = false;
+        while (numCtxStack.length > 0) {
+          const top = numCtxStack[numCtxStack.length - 1];
+          if (top.phase === 'expectDefTarget' || top.phase === 'expectInternal') {
             if (ch === ' ' || ch === '\t' || ch === '\r') {
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
-            numCtx = null;
-          } else if (numCtx.phase === 'inDecimal') {
+            numCtxStack.length = 0;
+            break;
+          }
+          if (top.phase === 'inDecimal') {
             if (ch >= '0' && ch <= '9') {
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             finishNumOperand();
-          } else if (numCtx.phase === 'inOctal') {
+            continue;
+          }
+          if (top.phase === 'inOctal') {
             if (ch >= '0' && ch <= '7') {
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             finishNumOperand();
-          } else if (numCtx.phase === 'inHex') {
+            continue;
+          }
+          if (top.phase === 'inHex') {
             if (
               (ch >= '0' && ch <= '9') ||
               (ch >= 'a' && ch <= 'f') ||
               (ch >= 'A' && ch <= 'F')
             ) {
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             finishNumOperand();
+            continue;
           }
-
-          if (numCtx !== null && numCtx.phase === 'expectSep') {
+          if (top.phase === 'expectSep') {
             if (ch === ' ' || ch === '\t' || ch === '\r') {
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
-            if (numCtx.sepKind === 'optEq') {
+            if (top.sepKind === 'optEq') {
               if (ch === '=') {
-                numCtx.phase = 'expectNum';
-                numCtx.sepKind = 'none';
+                top.phase = 'expectNum';
+                top.sepKind = 'none';
                 pendingGlobal = false;
                 pos += 1;
-                continue;
+                consumed = true;
+                break;
               }
               if (
                 ch === '+' ||
@@ -2187,153 +2233,184 @@ function scanLengthDeclarationsCore(
                 ch === '"' ||
                 (ch >= '0' && ch <= '9')
               ) {
-                numCtx.phase = 'expectNum';
-                numCtx.sepKind = 'none';
-              } else {
-                numCtx = null;
-              }
-            } else if (numCtx.sepKind === 'rel') {
-              if (ch === '<' || ch === '=' || ch === '>') {
-                numCtx.phase = 'expectNum';
-                numCtx.sepKind = 'none';
-                pendingGlobal = false;
-                pos += 1;
+                top.phase = 'expectNum';
+                top.sepKind = 'none';
                 continue;
               }
-              numCtx = null;
-            } else {
-              numCtx = null;
+              numCtxStack.length = 0;
+              break;
             }
+            if (top.sepKind === 'rel') {
+              if (ch === '<' || ch === '=' || ch === '>') {
+                top.phase = 'expectNum';
+                top.sepKind = 'none';
+                pendingGlobal = false;
+                pos += 1;
+                consumed = true;
+                break;
+              }
+              numCtxStack.length = 0;
+              break;
+            }
+            numCtxStack.length = 0;
+            break;
           }
-
-          if (numCtx !== null && numCtx.phase === 'expectNum') {
+          if (top.phase === 'expectNum') {
             if (ch === ' ' || ch === '\t' || ch === '\r') {
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
-            if (numCtx.allowOptEqBeforeFirst && ch === '=') {
-              numCtx.allowOptEqBeforeFirst = false;
+            if (top.allowOptEqBeforeFirst && ch === '=') {
+              top.allowOptEqBeforeFirst = false;
               pendingGlobal = false;
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             if (ch === '+' || ch === '-') {
-              numCtx.allowOptEqBeforeFirst = false;
+              top.allowOptEqBeforeFirst = false;
               pendingGlobal = false;
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             if (ch === '`') {
-              numCtx.allowOptEqBeforeFirst = false;
+              top.allowOptEqBeforeFirst = false;
               pendingGlobal = false;
               pos += pos + 2 < end && rawLine[pos + 1] === '\\' ? 3 : pos + 1 < end ? 2 : 1;
               finishNumOperand();
-              continue;
+              consumed = true;
+              break;
             }
             if (ch >= '0' && ch <= '9') {
-              numCtx.allowOptEqBeforeFirst = false;
-              numCtx.phase = 'inDecimal';
+              top.allowOptEqBeforeFirst = false;
+              top.phase = 'inDecimal';
               pendingGlobal = false;
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             if (ch === "'") {
-              numCtx.allowOptEqBeforeFirst = false;
-              numCtx.phase = 'inOctal';
+              top.allowOptEqBeforeFirst = false;
+              top.phase = 'inOctal';
               pendingGlobal = false;
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
             if (ch === '"') {
-              numCtx.allowOptEqBeforeFirst = false;
-              numCtx.phase = 'inHex';
+              top.allowOptEqBeforeFirst = false;
+              top.phase = 'inHex';
               pendingGlobal = false;
               pos += 1;
-              continue;
+              consumed = true;
+              break;
             }
-            numCtx = null;
-          } else if (numCtx !== null && numCtx.phase === 'inNumexpr') {
-            if (numCtx.numexprSub === 'decimal') {
-              if (ch >= '0' && ch <= '9') {
-                pos += 1;
-                continue;
-              }
-              numCtx.numexprSub = 'idle';
-              numCtx.numexprExpectOperand = false;
-            } else if (numCtx.numexprSub === 'octal') {
-              if (ch >= '0' && ch <= '7') {
-                pos += 1;
-                continue;
-              }
-              numCtx.numexprSub = 'idle';
-              numCtx.numexprExpectOperand = false;
-            } else if (numCtx.numexprSub === 'hex') {
-              if (
-                (ch >= '0' && ch <= '9') ||
-                (ch >= 'a' && ch <= 'f') ||
-                (ch >= 'A' && ch <= 'F')
-              ) {
-                pos += 1;
-                continue;
-              }
-              numCtx.numexprSub = 'idle';
-              numCtx.numexprExpectOperand = false;
-            }
-
-            if (ch === ' ' || ch === '\t' || ch === '\r') {
-              pos += 1;
-              continue;
-            }
-            if (ch === '+' || ch === '-') {
-              numCtx.numexprExpectOperand = true;
-              pendingGlobal = false;
-              pos += 1;
-              continue;
-            }
-            if ((ch === '*' || ch === '/') && !numCtx.numexprExpectOperand) {
-              numCtx.numexprExpectOperand = true;
-              pendingGlobal = false;
-              pos += 1;
-              continue;
-            }
-            if (ch === '(' && numCtx.numexprExpectOperand) {
-              pendingGlobal = false;
-              pos += 1;
-              continue;
-            }
-            if (ch === ')' && !numCtx.numexprExpectOperand) {
-              pendingGlobal = false;
-              pos += 1;
-              continue;
-            }
-            if (numCtx.numexprExpectOperand) {
-              if (ch === '`') {
-                numCtx.numexprExpectOperand = false;
-                pendingGlobal = false;
-                pos += pos + 2 < end && rawLine[pos + 1] === '\\' ? 3 : pos + 1 < end ? 2 : 1;
-                continue;
-              }
-              if (ch >= '0' && ch <= '9') {
-                numCtx.numexprSub = 'decimal';
-                pendingGlobal = false;
-                pos += 1;
-                continue;
-              }
-              if (ch === "'") {
-                numCtx.numexprSub = 'octal';
-                pendingGlobal = false;
-                pos += 1;
-                continue;
-              }
-              if (ch === '"') {
-                numCtx.numexprSub = 'hex';
-                pendingGlobal = false;
-                pos += 1;
-                continue;
-              }
-            }
-            numCtx = null;
+            numCtxStack.length = 0;
+            break;
           }
+          // inNumexpr
+          if (top.numexprSub === 'decimal') {
+            if (ch >= '0' && ch <= '9') {
+              pos += 1;
+              consumed = true;
+              break;
+            }
+            top.numexprSub = 'idle';
+            top.numexprExpectOperand = false;
+          } else if (top.numexprSub === 'octal') {
+            if (ch >= '0' && ch <= '7') {
+              pos += 1;
+              consumed = true;
+              break;
+            }
+            top.numexprSub = 'idle';
+            top.numexprExpectOperand = false;
+          } else if (top.numexprSub === 'hex') {
+            if (
+              (ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'f') ||
+              (ch >= 'A' && ch <= 'F')
+            ) {
+              pos += 1;
+              consumed = true;
+              break;
+            }
+            top.numexprSub = 'idle';
+            top.numexprExpectOperand = false;
+          }
+          if (ch === ' ' || ch === '\t' || ch === '\r') {
+            pos += 1;
+            consumed = true;
+            break;
+          }
+          if (ch === '+' || ch === '-') {
+            top.numexprExpectOperand = true;
+            pendingGlobal = false;
+            pos += 1;
+            consumed = true;
+            break;
+          }
+          if ((ch === '*' || ch === '/') && !top.numexprExpectOperand) {
+            top.numexprExpectOperand = true;
+            pendingGlobal = false;
+            pos += 1;
+            consumed = true;
+            break;
+          }
+          if (ch === '(' && top.numexprExpectOperand) {
+            pendingGlobal = false;
+            pos += 1;
+            consumed = true;
+            break;
+          }
+          if (ch === ')' && !top.numexprExpectOperand) {
+            pendingGlobal = false;
+            pos += 1;
+            consumed = true;
+            break;
+          }
+          if (top.numexprExpectOperand) {
+            if (ch === '`') {
+              top.numexprExpectOperand = false;
+              pendingGlobal = false;
+              pos += pos + 2 < end && rawLine[pos + 1] === '\\' ? 3 : pos + 1 < end ? 2 : 1;
+              consumed = true;
+              break;
+            }
+            if (ch >= '0' && ch <= '9') {
+              top.numexprSub = 'decimal';
+              pendingGlobal = false;
+              pos += 1;
+              consumed = true;
+              break;
+            }
+            if (ch === "'") {
+              top.numexprSub = 'octal';
+              pendingGlobal = false;
+              pos += 1;
+              consumed = true;
+              break;
+            }
+            if (ch === '"') {
+              top.numexprSub = 'hex';
+              pendingGlobal = false;
+              pos += 1;
+              consumed = true;
+              break;
+            }
+          }
+          if (!top.numexprExpectOperand) {
+            numCtxStack.pop();
+            finishNumOperand();
+            continue;
+          }
+          numCtxStack.length = 0;
+          break;
+        }
+        if (consumed) {
+          continue;
         }
         if (ch === '{') {
           pendingGlobal = false;
@@ -2360,16 +2437,17 @@ function scanLengthDeclarationsCore(
       flushActiveDigits();
       if (pos + 1 >= end) {
         pendingGlobal = false;
-        numCtx = null;
+        numCtxStack.length = 0;
         pos += 1;
         continue;
       }
       if (!isAsciiLetter(rawLine[pos + 1]) && rawLine[pos + 1] !== '@') {
         pendingGlobal = false;
-        if (numCtx?.phase === 'expectDefTarget') {
-          numCtx = makeTexNumCtx('expectNum', 1, 'none', true);
+        const topBefore = topNumCtx();
+        if (topBefore?.phase === 'expectDefTarget') {
+          numCtxStack[numCtxStack.length - 1] = makeTexNumCtx('expectNum', 1, 'none', true);
         } else {
-          numCtx = null;
+          numCtxStack.length = 0;
         }
         pos += 2;
         continue;
@@ -2386,7 +2464,7 @@ function scanLengthDeclarationsCore(
         pendingGlobal = false;
         letIsGlobal = false;
         expectArgIsDef = false;
-        numCtx = null;
+        numCtxStack.length = 0;
         pendingInclude = null;
         condStack.push('false');
         pos = cmdEnd;
@@ -2399,7 +2477,7 @@ function scanLengthDeclarationsCore(
         pendingGlobal = false;
         letIsGlobal = false;
         expectArgIsDef = false;
-        numCtx = null;
+        numCtxStack.length = 0;
         pendingInclude = null;
         condStack.push('true');
         pos = cmdEnd;
@@ -2418,12 +2496,11 @@ function scanLengthDeclarationsCore(
           expectArgIsDef = false;
           pendingInclude = null;
         }
+        numCtxStack.length = 0;
         if (!isSkipping() && (cmd === 'ifnum' || cmd === 'ifabsnum')) {
-          numCtx = makeTexNumCtx('expectNum', 2, 'rel', false);
+          pushNumCtx(makeTexNumCtx('expectNum', 2, 'rel', false));
         } else if (!isSkipping() && (cmd === 'ifcase' || cmd === 'ifodd')) {
-          numCtx = makeTexNumCtx('expectNum', 1, 'none', false);
-        } else {
-          numCtx = null;
+          pushNumCtx(makeTexNumCtx('expectNum', 1, 'none', false));
         }
         condStack.push(knownCondVal);
         pos = cmdEnd;
@@ -2436,7 +2513,7 @@ function scanLengthDeclarationsCore(
         pendingGlobal = false;
         letIsGlobal = false;
         expectArgIsDef = false;
-        numCtx = null;
+        numCtxStack.length = 0;
         pendingInclude = null;
         if (condStack.length > 0) {
           const top = condStack[condStack.length - 1];
@@ -2453,7 +2530,7 @@ function scanLengthDeclarationsCore(
         pendingGlobal = false;
         letIsGlobal = false;
         expectArgIsDef = false;
-        numCtx = null;
+        numCtxStack.length = 0;
         pendingInclude = null;
         if (condStack.length > 0) {
           condStack.pop();
@@ -2467,61 +2544,86 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
-      if (numCtx?.phase === 'expectDefTarget') {
-        numCtx = makeTexNumCtx('expectNum', 1, 'none', true);
+      if (cmd === 'relax' && topNumCtx()?.phase === 'inNumexpr') {
+        numCtxStack.pop();
+        finishNumOperand();
         pendingGlobal = false;
         pos = cmdEnd;
         continue;
       }
+      popFinishedNumexprs();
+      const topCtx = topNumCtx();
+      if (topCtx?.phase === 'expectDefTarget') {
+        numCtxStack[numCtxStack.length - 1] = makeTexNumCtx('expectNum', 1, 'none', true);
+        pendingGlobal = false;
+        pos = cmdEnd;
+        continue;
+      }
+      const expectsNumVal =
+        topCtx !== null &&
+        (topCtx.phase === 'expectNum' ||
+          (topCtx.phase === 'expectSep' && topCtx.sepKind === 'optEq') ||
+          topCtx.phase === 'expectInternal' ||
+          (topCtx.phase === 'inNumexpr' && topCtx.numexprExpectOperand));
+      const prepareParentForNestedOperand = (): void => {
+        if (topCtx !== null && topCtx.phase === 'expectSep' && topCtx.sepKind === 'optEq') {
+          topCtx.phase = 'expectNum';
+          topCtx.sepKind = 'none';
+        }
+      };
+
       if (TEX_CHARCODE_DEF_CMDS.has(cmd)) {
         pendingGlobal = false;
-        numCtx = makeTexNumCtx('expectDefTarget', 1, 'none', true);
+        numCtxStack.length = 0;
+        pushNumCtx(makeTexNumCtx('expectDefTarget', 1, 'none', true));
         pos = cmdEnd;
         continue;
       }
       if (cmd === 'numexpr') {
         pendingGlobal = false;
-        numCtx = makeTexNumCtx('inNumexpr', 1, 'none', false);
-        pos = cmdEnd;
-        continue;
-      }
-      const expectsNumVal =
-        numCtx !== null &&
-        (numCtx.phase === 'expectNum' ||
-          (numCtx.phase === 'expectSep' && numCtx.sepKind === 'optEq') ||
-          (numCtx.phase === 'inNumexpr' && numCtx.numexprExpectOperand));
-      if (TEX_TWO_OPERAND_CODE_CMDS.has(cmd)) {
-        pendingGlobal = false;
-        if (expectsNumVal && numCtx !== null) {
-          if (numCtx.phase === 'expectSep') {
-            numCtx.phase = 'expectNum';
-            numCtx.sepKind = 'none';
-          }
+        if (expectsNumVal) {
+          prepareParentForNestedOperand();
         } else {
-          numCtx = makeTexNumCtx('expectNum', 2, 'optEq', false);
+          numCtxStack.length = 0;
         }
+        pushNumCtx(makeTexNumCtx('inNumexpr', 1, 'none', false));
         pos = cmdEnd;
         continue;
       }
-      if (TEX_ONE_OPERAND_NUM_CMDS.has(cmd)) {
+      if (TEX_THE_READ_CMDS.has(cmd)) {
         pendingGlobal = false;
-        if (expectsNumVal && numCtx !== null) {
-          if (numCtx.phase === 'expectSep') {
-            numCtx.phase = 'expectNum';
-            numCtx.sepKind = 'none';
-          }
+        if (expectsNumVal) {
+          prepareParentForNestedOperand();
         } else {
-          numCtx = makeTexNumCtx('expectNum', 1, 'none', false);
+          numCtxStack.length = 0;
+        }
+        pushNumCtx(makeTexNumCtx('expectInternal', 1, 'none', false));
+        pos = cmdEnd;
+        continue;
+      }
+      const multiArity =
+        TEX_MULTI_OPERAND_CODE_ARITY[cmd] ?? (TEX_TWO_OPERAND_CODE_CMDS.has(cmd) ? 2 : 0);
+      if (multiArity > 0) {
+        pendingGlobal = false;
+        if (expectsNumVal) {
+          prepareParentForNestedOperand();
+          pushNumCtx(makeTexNumCtx('expectNum', 1, 'none', false));
+        } else {
+          numCtxStack.length = 0;
+          pushNumCtx(makeTexNumCtx('expectNum', multiArity, 'optEq', false));
         }
         pos = cmdEnd;
         continue;
       }
-      if (cmd === 'the' && expectsNumVal && numCtx !== null) {
-        if (numCtx.phase === 'expectSep') {
-          numCtx.phase = 'expectNum';
-          numCtx.sepKind = 'none';
-        }
+      if (TEX_ONE_OPERAND_NUM_CMDS.has(cmd) || TEX_THREE_OPERAND_NUM_CMDS.has(cmd)) {
+        const arity = TEX_THREE_OPERAND_NUM_CMDS.has(cmd) ? 3 : 1;
         pendingGlobal = false;
+        if (expectsNumVal) {
+          prepareParentForNestedOperand();
+        } else {
+          numCtxStack.length = 0;
+        }
+        pushNumCtx(makeTexNumCtx('expectNum', arity, 'none', false));
         pos = cmdEnd;
         continue;
       }
@@ -2538,20 +2640,14 @@ function scanLengthDeclarationsCore(
         cmd === 'end' ||
         LENGTH_DECL_CMDS.has(cmd) ||
         Boolean(onIncludeResolved && makePendingIncludeState(cmd) !== null);
-      if (!isTrackedDirective && expectsNumVal && numCtx !== null) {
-        if (numCtx.phase === 'inNumexpr') {
-          numCtx.numexprExpectOperand = false;
-        } else {
-          if (numCtx.phase === 'expectSep') {
-            numCtx.sepKind = 'none';
-          }
-          finishNumOperand();
-        }
+      if (!isTrackedDirective && expectsNumVal) {
+        prepareParentForNestedOperand();
+        finishNumOperand();
         pendingGlobal = false;
         pos = cmdEnd;
         continue;
       }
-      numCtx = null;
+      numCtxStack.length = 0;
 
       if (cmd === 'global') {
         pendingGlobal = true;
@@ -11246,7 +11342,6 @@ export function refineInverseSyncTarget(
           }
         }
 
-        let hasFormulaSideSameWordLine = false;
         if (bestProseIdx >= 0) {
           const bestSrcLeft = collectSameRegionProseNeighbors(bestProseIdx, -1);
           const bestSrcRight = collectSameRegionProseNeighbors(bestProseIdx, 1);
@@ -11302,22 +11397,6 @@ export function refineInverseSyncTarget(
                 (STRONG_MATH_LINE_SYMBOLS.has(t.rawSym ?? '') ||
                   STRONG_MATH_LINE_SYMBOLS.has(t.text)),
             );
-            const otherIsFormulaSide =
-              (prosePosition === 'after' &&
-                clickedProseWord.baselineY - other.baselineY > 6 &&
-                clickedProseWord.baselineY - other.baselineY <= 60) ||
-              (prosePosition === 'before' &&
-                other.baselineY - clickedProseWord.baselineY > 6 &&
-                other.baselineY - clickedProseWord.baselineY <= 60);
-            if (
-              otherIsFormulaSide &&
-              !otherRegionHasMathSym &&
-              otherIndependentCount >= clickedIndependentProseWordCount &&
-              otherContextScore >= bestProseContextScore &&
-              (!hasLineRectsForMatchedLine || wordInLineRects(other))
-            ) {
-              hasFormulaSideSameWordLine = true;
-            }
             const otherIsMathFont = (words as PdfMathToken[]).some(
               (t) =>
                 !t.isEquationTag &&
@@ -11378,7 +11457,7 @@ export function refineInverseSyncTarget(
         if (!hasBetterProseOccurrenceOnPage && displayBlockHasOpaqueMacro) {
           const hasFormulaSideEvidence =
             (prosePosition === 'after' || prosePosition === 'before') &&
-            (hasFormulaSideCenteredDisplay || hasFormulaSideSameWordLine);
+            hasFormulaSideCenteredDisplay;
           if (!hasFormulaSideEvidence) {
             proseAmbiguousOccurrence = true;
           } else if (
@@ -11395,8 +11474,6 @@ export function refineInverseSyncTarget(
         }
 
         if (hasBetterProseOccurrenceOnPage) {
-          regionPassesMathGuard = false;
-        } else if (displayBlockHasOpaqueMacro && isCenteredRun) {
           regionPassesMathGuard = false;
         } else if (clickedRegionHasMathSym) {
           regionPassesMathGuard = clickedHasIndependentProseWord && proseRegionHasMathSym;

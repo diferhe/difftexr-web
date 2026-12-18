@@ -11061,7 +11061,7 @@ test('synctex-text: Round-20 review fixes (#1, #2, #3)', () => {
   const invFleqnDoneProse = refineInverseSyncTarget(fleqnDonePage, 85, 135, doneSrc, 1);
   assert.equal(invFleqnDoneProse.line, 1);
   assert.equal(doneSrc.slice(invFleqnDoneProse.fromCol, invFleqnDoneProse.toCol), 'Done');
-  assert.equal(invFleqnDoneProse.matchQuality, 'exact');
+  assert.equal(invFleqnDoneProse.matchQuality, 'context');
 
   // #3: Track truth values for \newif / \footrue / \foofalse / \let aliases
   const mathTarget = {
@@ -11508,7 +11508,7 @@ test('synctex-text: Round-21 review fixes (#1, #2, #3, #4)', () => {
     1,
   );
   assert.equal(invFleqnIndentedProse.line, 1);
-  assert.equal(invFleqnIndentedProse.matchQuality, 'exact');
+  assert.equal(invFleqnIndentedProse.matchQuality, 'context');
 
   // #4: Local TeX flag and \let assignments restore on group close while \global persists
   const mathTargetR21 = {
@@ -11845,7 +11845,7 @@ test('synctex-text: Round-22 review fixes (#1, #2, #3, #4)', () => {
   );
   assert.equal(invFleqnMacroProse.line, 1);
   assert.equal(fleqnMacroDoneSrc.slice(invFleqnMacroProse.fromCol, invFleqnMacroProse.toCol), 'Done');
-  assert.equal(invFleqnMacroProse.matchQuality, 'exact');
+  assert.equal(invFleqnMacroProse.matchQuality, 'context');
 
   // Preceding math line above fleqn Done. (without vs with syncTexLineRects)
   const fleqnAboveMathDonePage = {
@@ -11891,7 +11891,7 @@ test('synctex-text: Round-22 review fixes (#1, #2, #3, #4)', () => {
     { syncTexLineRects: lineRectsBoth },
   );
   assert.equal(invWithLineRectsProse.line, 1);
-  assert.equal(invWithLineRectsProse.matchQuality, 'exact');
+  assert.equal(invWithLineRectsProse.matchQuality, 'context');
 
   // Indented prose Done. above an adjacent unrelated Done. stays exact with syncTexLineRects
   const indentedAdjacentPage = {
@@ -12370,8 +12370,13 @@ test('synctex-text: Round-24 review fixes (#1, #2, #3)', () => {
     multiWordOpaqueSrc,
     1,
   );
-  assert.equal(invCenteredMultiWord.matchQuality, 'fallback');
-  assert.equal(invCenteredMultiWord.cursorCol, 0);
+  assert.equal(invCenteredMultiWord.line, 1);
+  assert.equal(
+    multiWordOpaqueSrc.slice(invCenteredMultiWord.fromCol, invCenteredMultiWord.toCol),
+    'Proof',
+  );
+  assert.equal(invCenteredMultiWord.matchedWord, true);
+  assert.equal(invCenteredMultiWord.matchQuality, 'context');
 
   const fleqnMultiWordAboveProsePage = {
     pageNum: 1,
@@ -12404,7 +12409,7 @@ test('synctex-text: Round-24 review fixes (#1, #2, #3)', () => {
     multiWordOpaqueSrc.slice(invFleqnMultiWordProse.fromCol, invFleqnMultiWordProse.toCol),
     'Proof',
   );
-  assert.equal(invFleqnMultiWordProse.matchQuality, 'exact');
+  assert.equal(invFleqnMultiWordProse.matchQuality, 'context');
 
   const fleqnMathRowAboveMultiWordPage = {
     pageNum: 1,
@@ -12653,6 +12658,231 @@ test('synctex-text: Round-24 review fixes (#1, #2, #3)', () => {
       }).matchQuality,
       'exact',
       `quoteAfter=${quoteAfterNumExpr}`,
+    );
+  }
+});
+
+test('synctex-text: Round-25 review fixes (#1, #2, #3, #4)', () => {
+  // #1: Centered prose after opaque display preserves word-level target instead of collapsing to col 0
+  const centerEnvSrc = ['\\begin{center}', '\\[\\opaqueMacro\\] Proof complete.', '\\end{center}'].join('\n');
+  const centerFormulaAndProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 285, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Proof complete.', left: 265, top: 130, width: 70, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  for (const rectOpts of [
+    undefined,
+    {
+      syncTexLineRects: [
+        { left: 283, top: 99, width: 34, height: 12 },
+        { left: 263, top: 129, width: 74, height: 12 },
+      ],
+    },
+  ]) {
+    const invCenteredProse = refineInverseSyncTarget(
+      centerFormulaAndProsePage,
+      275,
+      135,
+      centerEnvSrc,
+      2,
+      rectOpts,
+    );
+    assert.equal(invCenteredProse.line, 2);
+    assert.equal(
+      centerEnvSrc.split('\n')[1].slice(invCenteredProse.fromCol, invCenteredProse.toCol),
+      'Proof',
+    );
+    assert.equal(invCenteredProse.matchedWord, true);
+    assert.equal(invCenteredProse.matchQuality, 'context');
+  }
+
+  const opaqueProofSrc = '\\[\\opaqueMacro\\] Proof complete.';
+  const centeredFormulaAboveLeftProsePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 265, top: 100, width: 70, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Proof complete.', left: 72, top: 130, width: 70, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invCenteredFormulaRejected = refineInverseSyncTarget(
+    centeredFormulaAboveLeftProsePage,
+    275,
+    105,
+    opaqueProofSrc,
+    1,
+  );
+  assert.equal(invCenteredFormulaRejected.matchQuality, 'fallback');
+  assert.equal(invCenteredFormulaRejected.cursorCol, 0);
+
+  const invLeftProseKeptExact = refineInverseSyncTarget(
+    centeredFormulaAboveLeftProsePage,
+    85,
+    135,
+    opaqueProofSrc,
+    1,
+  );
+  assert.equal(invLeftProseKeptExact.line, 1);
+  assert.equal(opaqueProofSrc.slice(invLeftProseKeptExact.fromCol, invLeftProseKeptExact.toCol), 'Proof');
+  assert.equal(invLeftProseKeptExact.matchQuality, 'exact');
+
+  // #2: Repeated rows inside one left-aligned opaque display cannot certify exact on row 2
+  const fleqnRepeatedProofPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 710, width: 70, height: 10, baselineY: 718, hasEOL: true },
+      { str: 'Proof complete.', left: 72, top: 740, width: 70, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  for (const rOpts of [
+    undefined,
+    {
+      syncTexLineRects: [
+        { left: 70, top: 709, width: 74, height: 12 },
+        { left: 70, top: 739, width: 74, height: 12 },
+      ],
+    },
+  ]) {
+    const invRow1 = refineInverseSyncTarget(fleqnRepeatedProofPage, 85, 715, opaqueProofSrc, 1, rOpts);
+    assert.equal(invRow1.matchQuality, 'fallback');
+    assert.equal(invRow1.cursorCol, 0);
+
+    const invRow2 = refineInverseSyncTarget(fleqnRepeatedProofPage, 85, 745, opaqueProofSrc, 1, rOpts);
+    assert.equal(invRow2.line, 1);
+    assert.equal(invRow2.matchedWord, true);
+    assert.equal(invRow2.matchQuality, 'context');
+  }
+
+  const opaqueDoneSrcR25 = '\\[\\opaqueMacro\\] Done.';
+  const fleqnRepeatedDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Done.', left: 72, top: 710, width: 26, height: 10, baselineY: 718, hasEOL: true },
+      { str: 'Done.', left: 72, top: 740, width: 26, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  for (const rOpts of [
+    undefined,
+    {
+      syncTexLineRects: [
+        { left: 70, top: 709, width: 30, height: 12 },
+        { left: 70, top: 739, width: 30, height: 12 },
+      ],
+    },
+  ]) {
+    const invDoneRow1 = refineInverseSyncTarget(fleqnRepeatedDonePage, 85, 715, opaqueDoneSrcR25, 1, rOpts);
+    assert.equal(invDoneRow1.matchQuality, 'fallback');
+
+    const invDoneRow2 = refineInverseSyncTarget(fleqnRepeatedDonePage, 85, 745, opaqueDoneSrcR25, 1, rOpts);
+    assert.equal(invDoneRow2.line, 1);
+    assert.equal(invDoneRow2.matchedWord, true);
+    assert.equal(invDoneRow2.matchQuality, 'context');
+  }
+
+  // #3 & #4: Register reads through \the/\showthe, nested \numexpr stack resumption, and \Umathcode/\Udelcode arity
+  const mathTargetR25 = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const twoOnlyPageR25 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  for (const registerReadAndQuoteExpr of [
+    "{ \\the\\count0 `{quoted}' \\drafttrue }",
+    "{ \\the\\dimen0 `{quoted}' \\drafttrue }",
+    "{ \\the\\skip0 `{quoted}' \\drafttrue }",
+    "{ \\the\\toks0 `{quoted}' \\drafttrue }",
+    "{ \\the\\catcode`{ `{quoted}' \\drafttrue }",
+    "{ \\the\\lccode65 `{quoted}' \\drafttrue }",
+    "{ \\the\\parindent `{quoted}' \\drafttrue }",
+    "{ \\showthe\\count0 `{quoted}' \\drafttrue }",
+    "{ \\lccode65=\\the\\count0 `{quoted}' \\drafttrue }",
+    "{ \\the\\numexpr64+1\\relax `{quoted}' \\drafttrue }",
+  ]) {
+    const regDeclared = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            registerReadAndQuoteExpr,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR25,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(regDeclared.has('rowgap'), true, `expr=${registerReadAndQuoteExpr}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR25, 244, 105, mathTargetR25.text, 2, {
+        declaredLengthMacros: regDeclared,
+      }).matchQuality,
+      'exact',
+      `expr=${registerReadAndQuoteExpr}`,
+    );
+  }
+
+  for (const nestedNumexprOrMultiOpExpr of [
+    '{ \\lccode\\numexpr64+1\\relax=`} \\drafttrue }',
+    '{ \\lccode\\numexpr64+1=`} \\drafttrue }',
+    '{ \\ifnum\\numexpr64+1<`} \\relax\\fi \\drafttrue }',
+    '{ \\ifnum\\numexpr64+1\\relax<`} \\relax\\fi \\drafttrue }',
+    '{ \\lccode\\numexpr\\catcode`{+1\\relax=`} \\drafttrue }',
+    '{ \\lccode\\numexpr\\numexpr60+4\\relax+1\\relax=`} \\drafttrue }',
+    '{ \\lccode\\the\\count0=`} \\drafttrue }',
+    '{ \\Umathcode65=0 0 `} \\drafttrue }',
+    '{ \\Udelcode65=0 `} \\drafttrue }',
+    "{ \\Umathcode65=0 0 65 `{quoted}' \\drafttrue }",
+  ]) {
+    const nestedDeclared = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            nestedNumexprOrMultiOpExpr,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR25,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(nestedDeclared.has('rowgap'), true, `expr=${nestedNumexprOrMultiOpExpr}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR25, 244, 105, mathTargetR25.text, 2, {
+        declaredLengthMacros: nestedDeclared,
+      }).matchQuality,
+      'exact',
+      `expr=${nestedNumexprOrMultiOpExpr}`,
     );
   }
 });
