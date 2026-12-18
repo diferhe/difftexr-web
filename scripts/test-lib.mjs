@@ -13692,3 +13692,363 @@ test('synctex-text: Round-27 review fixes (#1, #2, #3, #4, #5)', () => {
   );
   assert.equal(blankLineSplitDecls.has('rowgap'), false);
 });
+
+test('synctex-text: Round-28 review fixes (#1, #2, #3, #4)', () => {
+  // #1: Multiple page breaks on one source line select the exact ordered segment when compiled pages pin it,
+  // and stay approximate ('context') when indistinguishable
+  const multiBreakPostSrc = '\\[x=1\\]\\newpage Proof complete.\\newpage Proof complete.';
+  const firstProofCol = multiBreakPostSrc.indexOf('Proof');
+  const secondProofCol = multiBreakPostSrc.indexOf('Proof', firstProofCol + 1);
+  const singleProofPage = (pageNum) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+    ],
+  });
+
+  const invMBP5 = refineInverseSyncTarget(
+    singleProofPage(5),
+    85,
+    77,
+    multiBreakPostSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invMBP5.matchQuality, 'fallback');
+
+  const invMBP6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    multiBreakPostSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invMBP6.line, 1);
+  assert.equal(invMBP6.fromCol, firstProofCol);
+  assert.equal(invMBP6.matchQuality, 'exact');
+
+  const invMBP7 = refineInverseSyncTarget(
+    singleProofPage(7),
+    85,
+    77,
+    multiBreakPostSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invMBP7.line, 1);
+  assert.equal(invMBP7.fromCol, secondProofCol);
+  assert.equal(invMBP7.matchQuality, 'exact');
+
+  // Ambiguous [5, 6, 7, 8] or without syncTexLinePages on page 7 stays 'context'
+  const invMBAmbig5678 = refineInverseSyncTarget(
+    singleProofPage(7),
+    85,
+    77,
+    multiBreakPostSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7, 8], getSyncTexLinePages: () => [5, 6, 7, 8] },
+  );
+  assert.equal(invMBAmbig5678.matchedWord, true);
+  assert.equal(invMBAmbig5678.matchQuality, 'context');
+
+  const invMBNoPages7 = refineInverseSyncTarget(singleProofPage(7), 85, 77, multiBreakPostSrc, 1);
+  assert.equal(invMBNoPages7.matchedWord, true);
+  assert.equal(invMBNoPages7.matchQuality, 'context');
+
+  // Symmetric pre-break multi-occurrence: Proof complete.\newpage Proof complete.\newpage \[x=1\] on [5, 6, 7]
+  const multiBreakPreSrc = 'Proof complete.\\newpage Proof complete.\\newpage \\[x=1\\]';
+  const preCol1 = multiBreakPreSrc.indexOf('Proof');
+  const preCol2 = multiBreakPreSrc.indexOf('Proof', preCol1 + 1);
+  const invMBPre5 = refineInverseSyncTarget(
+    singleProofPage(5),
+    85,
+    77,
+    multiBreakPreSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invMBPre5.fromCol, preCol1);
+  assert.equal(invMBPre5.matchQuality, 'exact');
+
+  const invMBPre6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    multiBreakPreSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invMBPre6.fromCol, preCol2);
+  assert.equal(invMBPre6.matchQuality, 'exact');
+
+  const invMBPre7 = refineInverseSyncTarget(
+    singleProofPage(7),
+    85,
+    77,
+    multiBreakPreSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invMBPre7.matchQuality, 'fallback');
+
+  // Control: consecutive empty breaks \[x=1\]\newpage\newpage Proof complete. count as 1 visible step
+  const consecBreakSrc = '\\[x=1\\]\\newpage\\newpage Proof complete.';
+  const invConsecP6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    consecBreakSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(consecBreakSrc.slice(invConsecP6.fromCol, invConsecP6.toCol), 'Proof');
+  assert.equal(invConsecP6.matchQuality, 'exact');
+
+  // #2: Unrelated matching word in opposite column does not veto genuine page-2 left-column prose
+  const twoColPage2Src = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  const twoColPage2OppositeUnrelated = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'Proof complete.',
+        left: 72,
+        top: 72,
+        width: 70,
+        height: 10,
+        baselineY: 80,
+        hasEOL: false,
+      },
+      {
+        str: 'Proof of another claim.',
+        left: 320,
+        top: 72,
+        width: 110,
+        height: 10,
+        baselineY: 80,
+        hasEOL: true,
+      },
+    ],
+  };
+  for (const extraOpts of [
+    {
+      syncTexLineRects: [{ left: 70, top: 71, width: 74, height: 12 }],
+      syncTexLinePages: [1, 2],
+      getSyncTexLinePages: () => [1, 2],
+    },
+    { syncTexLineRects: [{ left: 70, top: 71, width: 74, height: 12 }] },
+    {},
+  ]) {
+    const invTwoColP2 = refineInverseSyncTarget(
+      twoColPage2OppositeUnrelated,
+      85,
+      77,
+      twoColPage2Src,
+      3,
+      extraOpts,
+    );
+    assert.equal(invTwoColP2.line, 3);
+    assert.equal(
+      twoColPage2Src.split('\n')[2].slice(invTwoColP2.fromCol, invTwoColP2.toCol),
+      'Proof',
+    );
+    assert.equal(invTwoColP2.matchQuality, 'exact');
+  }
+
+  // Non-opaque page 2 left col even when opposite column literally has "Proof complete." stays 'exact'
+  const twoColPage2OppositeIdentical = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+      { str: 'Proof complete.', left: 320, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+    ],
+  };
+  const invTwoColNonOpaqueOppSame = refineInverseSyncTarget(
+    twoColPage2OppositeIdentical,
+    85,
+    77,
+    twoColPage2Src,
+    3,
+  );
+  assert.equal(invTwoColNonOpaqueOppSame.line, 3);
+  assert.equal(invTwoColNonOpaqueOppSame.matchQuality, 'exact');
+
+  // Control: opaque display on page 5 left column + genuine "Proof complete." in right column -> left click falls back, right click resolves context
+  const twoColOpaquePage5Src = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  const twoColPage5BothCols = {
+    ...twoColPage2OppositeIdentical,
+    pageNum: 5,
+  };
+  const invTwoColOpaqueLeft = refineInverseSyncTarget(
+    twoColPage5BothCols,
+    85,
+    77,
+    twoColOpaquePage5Src,
+    3,
+    { syncTexLinePages: [5], getSyncTexLinePages: () => [5] },
+  );
+  assert.equal(invTwoColOpaqueLeft.matchQuality, 'fallback');
+
+  const invTwoColOpaqueRight = refineInverseSyncTarget(
+    twoColPage5BothCols,
+    330,
+    77,
+    twoColOpaquePage5Src,
+    3,
+    { syncTexLinePages: [5], getSyncTexLinePages: () => [5] },
+  );
+  assert.equal(invTwoColOpaqueRight.line, 3);
+  assert.equal(invTwoColOpaqueRight.matchedWord, true);
+  assert.equal(invTwoColOpaqueRight.matchQuality, 'context');
+
+  // #3: Literal true/false numeric conditionals & uncertain conditionals with compiled-page evidence
+  const litTrueOpaqueSrc = '\\[\\opaqueMacro\\]\\ifnum1=1\\newpage\\fi Proof complete.';
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(1),
+      85,
+      77,
+      litTrueOpaqueSrc,
+      1,
+      { syncTexLinePages: [1, 2], getSyncTexLinePages: () => [1, 2] },
+    ).matchQuality,
+    'fallback',
+  );
+  assert.equal(
+    refineInverseSyncTarget(singleProofPage(1), 85, 77, litTrueOpaqueSrc, 1).matchQuality,
+    'fallback',
+  );
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(5),
+      85,
+      77,
+      litTrueOpaqueSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    ).matchQuality,
+    'fallback',
+  );
+  const invLitTrueP6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    litTrueOpaqueSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invLitTrueP6.matchedWord, true);
+  assert.equal(invLitTrueP6.matchQuality, 'context');
+
+  // Literal false \ifnum1=2\newpage\fi does not suppress genuine page-1 prose
+  const litFalseSrc = '\\[x=1\\]\\ifnum1=2\\newpage\\fi Proof complete.';
+  const invLitFalseP1 = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    litFalseSrc,
+    1,
+  );
+  assert.equal(invLitFalseP1.line, 1);
+  assert.equal(litFalseSrc.slice(invLitFalseP1.fromCol, invLitFalseP1.toCol), 'Proof');
+  assert.equal(invLitFalseP1.matchQuality, 'exact');
+
+  // Non-literal uncertain conditional \ifnum\count0=1\newpage\fi uses compiled-page evidence when present, and does not falsely suppress without split
+  const dynNumCondOpaqueSrc = '\\[\\opaqueMacro\\]\\ifnum\\count0=1\\newpage\\fi Proof complete.';
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(5),
+      85,
+      77,
+      dynNumCondOpaqueSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    ).matchQuality,
+    'fallback',
+  );
+  const invDynP6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    dynNumCondOpaqueSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invDynP6.matchedWord, true);
+  assert.equal(invDynP6.matchQuality, 'context');
+
+  const dynNumCondNonOpaqueSrc = '\\[x=1\\]\\ifnum\\count0=1\\newpage\\fi Proof complete.';
+  const invDynNoSplit = refineInverseSyncTarget(
+    singleProofPage(1),
+    85,
+    77,
+    dynNumCondNonOpaqueSrc,
+    1,
+    { syncTexLinePages: [1], getSyncTexLinePages: () => [1] },
+  );
+  assert.equal(dynNumCondNonOpaqueSrc.slice(invDynNoSplit.fromCol, invDynNoSplit.toCol), 'Proof');
+  assert.equal(invDynNoSplit.matchQuality, 'exact');
+
+  // #4: Multiline \pagebreak optional [n] penalty parsing
+  for (const [label, pbLines, proofLine] of [
+    ['newline-opt', ['\\[x=1\\]\\pagebreak', '[2] Proof complete.'], 2],
+    ['pct-newline-opt', ['\\[x=1\\]\\pagebreak%', '[2] Proof complete.'], 2],
+    ['comment-line-opt', ['\\[x=1\\]\\pagebreak', '% comment', '[2] Proof complete.'], 3],
+    ['multiline-opt-body', ['\\[x=1\\]\\pagebreak', '[ 2', '] Proof complete.'], 3],
+  ]) {
+    const src = pbLines.join('\n');
+    const invWeakMulti = refineInverseSyncTarget(
+      {
+        pageNum: 1,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+        ],
+      },
+      85,
+      107,
+      src,
+      1,
+    );
+    assert.equal(invWeakMulti.line, proofLine, label);
+    assert.equal(pbLines[proofLine - 1].slice(invWeakMulti.fromCol, invWeakMulti.toCol), 'Proof', label);
+    assert.equal(invWeakMulti.matchQuality, 'exact', label);
+  }
+
+  for (const [label, pbForcedSrc] of [
+    ['forced-4-multiline', '\\[\\opaqueMacro\\]\\pagebreak\n[4] Proof complete.'],
+    ['blank-line-breaks-opt', '\\[\\opaqueMacro\\]\\pagebreak\n\n[2] Proof complete.'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(1), 85, 77, pbForcedSrc, 1).matchQuality,
+      'fallback',
+      label,
+    );
+  }
+});
