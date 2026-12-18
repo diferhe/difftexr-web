@@ -9987,7 +9987,7 @@ test('synctex-text: Round-17 review fixes (#1, #2, #3)', () => {
   assert.equal(invSharedItem.line, 1);
   assert.equal(invSharedItem.fromCol, proseItemOffset);
   assert.equal(sharedDisplayProseSrc.slice(invSharedItem.fromCol, invSharedItem.toCol), 'item');
-  assert.equal(invSharedItem.matchQuality, 'exact');
+  assert.equal(invSharedItem.matchQuality, 'context');
 
   const invSharedProseTwo = refineInverseSyncTarget(
     sharedDisplayProsePage,
@@ -9998,7 +9998,7 @@ test('synctex-text: Round-17 review fixes (#1, #2, #3)', () => {
   );
   assert.equal(invSharedProseTwo.line, 1);
   assert.equal(invSharedProseTwo.fromCol, sharedDisplayProseSrc.indexOf('2'));
-  assert.equal(invSharedProseTwo.matchQuality, 'exact');
+  assert.equal(invSharedProseTwo.matchQuality, 'context');
 
   const invSharedMathTwo = refineInverseSyncTarget(
     sharedDisplayProsePage,
@@ -10024,7 +10024,7 @@ test('synctex-text: Round-17 review fixes (#1, #2, #3)', () => {
   const invPreItem = refineInverseSyncTarget(preOpenerPage, 118, 85, preOpenerSrc, 1);
   assert.equal(invPreItem.line, 1);
   assert.equal(preOpenerSrc.slice(invPreItem.fromCol, invPreItem.toCol), 'item');
-  assert.equal(invPreItem.matchQuality, 'exact');
+  assert.equal(invPreItem.matchQuality, 'context');
   const invPreMathTwo = refineInverseSyncTarget(preOpenerPage, 244, 115, preOpenerSrc, 1);
   assert.equal(invPreMathTwo.matchQuality, 'fallback');
 
@@ -10036,7 +10036,7 @@ test('synctex-text: Round-17 review fixes (#1, #2, #3)', () => {
   const invEndAlignItem = refineInverseSyncTarget(sharedDisplayProsePage, 102, 135, endAlignProseSrc, 3);
   assert.equal(invEndAlignItem.line, 3);
   assert.equal(endAlignProseSrc.split('\n')[2].slice(invEndAlignItem.fromCol, invEndAlignItem.toCol), 'item');
-  assert.equal(invEndAlignItem.matchQuality, 'exact');
+  assert.equal(invEndAlignItem.matchQuality, 'context');
   const invEndAlignMathTwo = refineInverseSyncTarget(sharedDisplayProsePage, 244, 105, endAlignProseSrc, 2);
   assert.equal(invEndAlignMathTwo.matchQuality, 'fallback');
 
@@ -10269,12 +10269,12 @@ test('synctex-text: Round-18 review fixes (#1, #2, #3)', () => {
     const invProseTwo = refineInverseSyncTarget(repeatProsePage, 117, 135, repeatProseSrc, 1);
     assert.equal(invProseTwo.line, 1);
     assert.equal(invProseTwo.fromCol, repeatProseSrc.indexOf('2'));
-    assert.equal(invProseTwo.matchQuality, 'exact');
+    assert.equal(invProseTwo.matchQuality, 'context');
 
     const invProseHolds = refineInverseSyncTarget(repeatProsePage, 165, 135, repeatProseSrc, 1);
     assert.equal(invProseHolds.line, 1);
     assert.equal(repeatProseSrc.slice(invProseHolds.fromCol, invProseHolds.toCol), 'holds');
-    assert.equal(invProseHolds.matchQuality, 'exact');
+    assert.equal(invProseHolds.matchQuality, 'context');
   }
 
   const itemFormulaVsProseSrc = '\\[\\opaqueMacro\\] See item 2.';
@@ -10305,7 +10305,7 @@ test('synctex-text: Round-18 review fixes (#1, #2, #3)', () => {
   );
   assert.equal(invItemProseWord.line, 1);
   assert.equal(itemFormulaVsProseSrc.slice(invItemProseWord.fromCol, invItemProseWord.toCol), 'item');
-  assert.equal(invItemProseWord.matchQuality, 'exact');
+  assert.equal(invItemProseWord.matchQuality, 'context');
 
   // Two-column same-baseline: left-col math `n = 2` does not block right-col prose `See item 2.`
   const sameBaselineProsePage = {
@@ -10329,7 +10329,7 @@ test('synctex-text: Round-18 review fixes (#1, #2, #3)', () => {
     itemFormulaVsProseSrc.slice(invSameBaselineProse.fromCol, invSameBaselineProse.toCol),
     'item',
   );
-  assert.equal(invSameBaselineProse.matchQuality, 'exact');
+  assert.equal(invSameBaselineProse.matchQuality, 'context');
 
   // #3: Multiline \input / \usepackage / \import arguments & \iffalse branch skipping
   for (const multilineMainText of [
@@ -10681,7 +10681,7 @@ test('synctex-text: Round-19 review fixes (#1, #2, #3)', () => {
   const invAbProse = refineInverseSyncTarget(abProsePage, 77, 135, abProseSrc, 1);
   assert.equal(invAbProse.line, 1);
   assert.equal(abProseSrc.slice(invAbProse.fromCol, invAbProse.toCol), 'AB');
-  assert.equal(invAbProse.matchQuality, 'exact');
+  assert.equal(invAbProse.matchQuality, 'context');
 
   const abFormulaAlonePage = {
     pageNum: 1,
@@ -10718,7 +10718,7 @@ test('synctex-text: Round-19 review fixes (#1, #2, #3)', () => {
   const invAbEqCdProse = refineInverseSyncTarget(abEqCdPage, 97, 135, abEqCdSrc, 1);
   assert.equal(invAbEqCdProse.line, 1);
   assert.equal(abEqCdSrc.slice(invAbEqCdProse.fromCol, invAbEqCdProse.toCol), 'AB');
-  assert.equal(invAbEqCdProse.matchQuality, 'exact');
+  assert.equal(invAbEqCdProse.matchQuality, 'context');
 
   const doneSrc = '\\[\\opaqueMacro\\] Done.';
   const donePage = {
@@ -10737,7 +10737,7 @@ test('synctex-text: Round-19 review fixes (#1, #2, #3)', () => {
   const invDoneProse = refineInverseSyncTarget(donePage, 85, 135, doneSrc, 1);
   assert.equal(invDoneProse.line, 1);
   assert.equal(doneSrc.slice(invDoneProse.fromCol, invDoneProse.toCol), 'Done');
-  assert.equal(invDoneProse.matchQuality, 'exact');
+  assert.equal(invDoneProse.matchQuality, 'context');
 
   // Control: unrelated formula above single-word prose Done.
   const doneControlPage = {
@@ -10752,7 +10752,7 @@ test('synctex-text: Round-19 review fixes (#1, #2, #3)', () => {
   const invDoneControl = refineInverseSyncTarget(doneControlPage, 85, 135, doneSrc, 1);
   assert.equal(invDoneControl.line, 1);
   assert.equal(doneSrc.slice(invDoneControl.fromCol, invDoneControl.toCol), 'Done');
-  assert.equal(invDoneControl.matchQuality, 'exact');
+  assert.equal(invDoneControl.matchQuality, 'context');
 
   // #3: Track known TeX conditionals (\newif / \let) without treating \newif\ifdiscarded inside \iffalse as nested
   const mathTargetFile = {
@@ -11024,7 +11024,7 @@ test('synctex-text: Round-20 review fixes (#1, #2, #3)', () => {
   const invDoneValid = refineInverseSyncTarget(doneWithLaterProsePage, 85, 135, doneSrc, 1);
   assert.equal(invDoneValid.line, 1);
   assert.equal(doneSrc.slice(invDoneValid.fromCol, invDoneValid.toCol), 'Done');
-  assert.equal(invDoneValid.matchQuality, 'exact');
+  assert.equal(invDoneValid.matchQuality, 'context');
 
   const doneOpaqueWithLaterPage = {
     pageNum: 1,
@@ -11043,7 +11043,7 @@ test('synctex-text: Round-20 review fixes (#1, #2, #3)', () => {
   const invDoneOpaqueProse = refineInverseSyncTarget(doneOpaqueWithLaterPage, 85, 135, doneSrc, 1);
   assert.equal(invDoneOpaqueProse.line, 1);
   assert.equal(doneSrc.slice(invDoneOpaqueProse.fromCol, invDoneOpaqueProse.toCol), 'Done');
-  assert.equal(invDoneOpaqueProse.matchQuality, 'exact');
+  assert.equal(invDoneOpaqueProse.matchQuality, 'context');
 
   const fleqnDonePage = {
     pageNum: 1,
@@ -11455,7 +11455,7 @@ test('synctex-text: Round-21 review fixes (#1, #2, #3, #4)', () => {
   const invIndentedDone = refineInverseSyncTarget(indentedDonePage, 121, 135, doneSrc, 1);
   assert.equal(invIndentedDone.line, 1);
   assert.equal(doneSrc.slice(invIndentedDone.fromCol, invIndentedDone.toCol), 'Done');
-  assert.equal(invIndentedDone.matchQuality, 'exact');
+  assert.equal(invIndentedDone.matchQuality, 'context');
 
   const twoColIndentedDonePage = {
     pageNum: 1,
@@ -11479,7 +11479,7 @@ test('synctex-text: Round-21 review fixes (#1, #2, #3, #4)', () => {
   );
   assert.equal(invTwoColIndentedDone.line, 1);
   assert.equal(doneSrc.slice(invTwoColIndentedDone.fromCol, invTwoColIndentedDone.toCol), 'Done');
-  assert.equal(invTwoColIndentedDone.matchQuality, 'exact');
+  assert.equal(invTwoColIndentedDone.matchQuality, 'context');
 
   // Control: indented fleqn display Done (no trailing period) above Done. still falls back on formula click
   const fleqnIndentedDonePage = {
@@ -11919,7 +11919,7 @@ test('synctex-text: Round-22 review fixes (#1, #2, #3, #4)', () => {
   );
   assert.equal(invIndentedAdjWithRects.line, 1);
   assert.equal(fleqnMacroDoneSrc.slice(invIndentedAdjWithRects.fromCol, invIndentedAdjWithRects.toCol), 'Done');
-  assert.equal(invIndentedAdjWithRects.matchQuality, 'exact');
+  assert.equal(invIndentedAdjWithRects.matchQuality, 'context');
 
   const multiLineDoneSrc = ['\\[\\opaqueMacro\\] Done.', 'Done.'].join('\n');
   const invMultiLineIndentedWithRects = refineInverseSyncTarget(
@@ -11943,7 +11943,7 @@ test('synctex-text: Round-22 review fixes (#1, #2, #3, #4)', () => {
     ),
     'Done',
   );
-  assert.equal(invMultiLineIndentedWithRects.matchQuality, 'exact');
+  assert.equal(invMultiLineIndentedWithRects.matchQuality, 'context');
 
   const invMultiLineFormulaRejected = refineInverseSyncTarget(
     fleqnMacroDonePage,
@@ -12451,7 +12451,7 @@ test('synctex-text: Round-24 review fixes (#1, #2, #3)', () => {
     multiWordOpaqueSrc.slice(invMultiWordAfterCentered.fromCol, invMultiWordAfterCentered.toCol),
     'Proof',
   );
-  assert.equal(invMultiWordAfterCentered.matchQuality, 'exact');
+  assert.equal(invMultiWordAfterCentered.matchQuality, 'context');
 
   const nonOpaqueMultiWordSrc = '\\[x = 1\\] Proof complete.';
   const invNonOpaqueMultiWordWrap = refineInverseSyncTarget(
@@ -12558,7 +12558,7 @@ test('synctex-text: Round-24 review fixes (#1, #2, #3)', () => {
     },
   );
   assert.equal(invCenteredAndLeftWithRects.line, 1);
-  assert.equal(invCenteredAndLeftWithRects.matchQuality, 'exact');
+  assert.equal(invCenteredAndLeftWithRects.matchQuality, 'context');
 
   // #3: Second-operand char-code constants, signs, nested rvalues, \numexpr, and quotes
   const mathTargetR24 = {
@@ -12729,7 +12729,7 @@ test('synctex-text: Round-25 review fixes (#1, #2, #3, #4)', () => {
   );
   assert.equal(invLeftProseKeptExact.line, 1);
   assert.equal(opaqueProofSrc.slice(invLeftProseKeptExact.fromCol, invLeftProseKeptExact.toCol), 'Proof');
-  assert.equal(invLeftProseKeptExact.matchQuality, 'exact');
+  assert.equal(invLeftProseKeptExact.matchQuality, 'context');
 
   // #2: Repeated rows inside one left-aligned opaque display cannot certify exact on row 2
   const fleqnRepeatedProofPage = {
@@ -12883,6 +12883,300 @@ test('synctex-text: Round-25 review fixes (#1, #2, #3, #4)', () => {
       }).matchQuality,
       'exact',
       `expr=${nestedNumexprOrMultiOpExpr}`,
+    );
+  }
+});
+
+test('synctex-text: Round-26 review fixes (#1, #2, #3, #4, #5)', () => {
+  // #1: Explicit page breaks between display block and prose prevent page-1 formula clicks from matching next-page prose
+  for (const sep of ['\\newpage', '\\clearpage', '\\pagebreak', '\\pagebreak[4]', '\\eject']) {
+    const src = `\\[\\opaqueMacro\\]${sep} Proof complete.`;
+    const centeredP1 = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Proof complete.', left: 265, top: 200, width: 70, height: 10, baselineY: 208, hasEOL: true },
+      ],
+    };
+    const invCenteredP1 = refineInverseSyncTarget(centeredP1, 275, 205, src, 1);
+    assert.equal(invCenteredP1.matchQuality, 'fallback', `centered P1 sep=${sep}`);
+    assert.equal(invCenteredP1.cursorCol, 0);
+
+    const fleqnP1 = {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Proof complete.', left: 72, top: 740, width: 70, height: 10, baselineY: 748, hasEOL: true },
+      ],
+    };
+    const invFleqnP1 = refineInverseSyncTarget(fleqnP1, 85, 745, src, 1);
+    assert.equal(invFleqnP1.matchQuality, 'fallback', `fleqn P1 sep=${sep}`);
+    assert.equal(invFleqnP1.cursorCol, 0);
+
+    // Later page (page 5) centered formula outside \begin{center} or fleqn with preceding line still falls back
+    const centeredP5 = { ...centeredP1, pageNum: 5 };
+    const invCenteredP5 = refineInverseSyncTarget(centeredP5, 275, 205, src, 1);
+    assert.equal(invCenteredP5.matchQuality, 'fallback', `centered P5 sep=${sep}`);
+
+    const fleqnWithBodyAboveP5 = {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Intro text above.', left: 72, top: 680, width: 90, height: 10, baselineY: 688, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 740, width: 70, height: 10, baselineY: 748, hasEOL: true },
+      ],
+    };
+    const invFleqnP5 = refineInverseSyncTarget(fleqnWithBodyAboveP5, 85, 745, src, 1);
+    assert.equal(invFleqnP5.matchQuality, 'fallback', `fleqn P5 sep=${sep}`);
+  }
+
+  // Multi-line page break with pageDisplayLines containing preceding line on page 5 falls back cleanly
+  const multiLinePageBreakSrc = [
+    'Leading body text.',
+    '\\[\\opaqueMacro\\]',
+    '\\newpage',
+    'Proof complete.',
+  ].join('\n');
+  const fleqnMultiLineP5 = {
+    pageNum: 5,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 740, width: 70, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  const invMultiLineP5 = refineInverseSyncTarget(fleqnMultiLineP5, 85, 745, multiLinePageBreakSrc, 2, {
+    pageDisplayLines: [1, 2],
+  });
+  assert.equal(invMultiLineP5.matchQuality, 'fallback');
+  assert.equal(invMultiLineP5.cursorCol, 0);
+
+  // Genuine prose click on page 2 (top of page) still matches word cleanly
+  const invGenuineP2Opaque = refineInverseSyncTarget(
+    {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [{ str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true }],
+    },
+    85,
+    77,
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    1,
+  );
+  assert.equal(invGenuineP2Opaque.line, 1);
+  assert.equal(invGenuineP2Opaque.matchedWord, true);
+  assert.equal(invGenuineP2Opaque.matchQuality, 'context');
+
+  const nonOpaquePageBreakSrc = '\\[x = 1\\]\\newpage Proof complete.';
+  const invGenuineP2NonOpaque = refineInverseSyncTarget(
+    {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [{ str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true }],
+    },
+    85,
+    77,
+    nonOpaquePageBreakSrc,
+    1,
+  );
+  assert.equal(invGenuineP2NonOpaque.line, 1);
+  assert.equal(
+    nonOpaquePageBreakSrc.slice(invGenuineP2NonOpaque.fromCol, invGenuineP2NonOpaque.toCol),
+    'Proof',
+  );
+  assert.equal(invGenuineP2NonOpaque.matchQuality, 'exact');
+
+  // \pagebreak[2] (weak penalty) does NOT block page-1 prose
+  const weakPagebreakSrc = '\\[x = 1\\]\\pagebreak[2] Proof complete.';
+  const invWeakPagebreakP1 = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 240, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 130, width: 70, height: 10, baselineY: 138, hasEOL: true },
+      ],
+    },
+    85,
+    135,
+    weakPagebreakSrc,
+    1,
+  );
+  assert.equal(weakPagebreakSrc.slice(invWeakPagebreakP1.fromCol, invWeakPagebreakP1.toCol), 'Proof');
+  assert.equal(invWeakPagebreakP1.matchQuality, 'exact');
+
+  // Before-display page break: prose before \newpage on P1 resolves, P2 centered formula falls back
+  const preBreakSrc = 'Proof complete.\\newpage\\[\\opaqueMacro\\]';
+  const invPreBreakProseP1 = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [{ str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true }],
+    },
+    85,
+    77,
+    preBreakSrc,
+    1,
+  );
+  assert.equal(invPreBreakProseP1.line, 1);
+  assert.equal(preBreakSrc.slice(invPreBreakProseP1.fromCol, invPreBreakProseP1.toCol), 'Proof');
+  assert.equal(invPreBreakProseP1.matchQuality, 'context');
+
+  const invPreBreakFormulaP2 = refineInverseSyncTarget(
+    {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Proof complete.', left: 265, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+      ],
+    },
+    275,
+    77,
+    preBreakSrc,
+    1,
+  );
+  assert.equal(invPreBreakFormulaP2.matchQuality, 'fallback');
+
+  // \begin{center} preserves centered prose word match at top of page 2 after \newpage
+  const centeredEnvBreakSrc = [
+    '\\begin{center}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{center}',
+  ].join('\n');
+  const invCenteredBreakP2 = refineInverseSyncTarget(
+    {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [{ str: 'Proof complete.', left: 265, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true }],
+    },
+    275,
+    77,
+    centeredEnvBreakSrc,
+    2,
+  );
+  assert.equal(invCenteredBreakP2.line, 2);
+  assert.equal(invCenteredBreakP2.matchedWord, true);
+  assert.equal(invCenteredBreakP2.matchQuality, 'context');
+
+  // #2: Centered a = b above left-aligned Done. inside one opaque display stays context (never exact)
+  const opaqueDoneR26 = '\\[\\opaqueMacro\\] Done.';
+  const centeredAboveLeftInSameDisplayPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b', left: 240, top: 710, width: 28, height: 10, baselineY: 718, hasEOL: true },
+      { str: 'Done.', left: 72, top: 740, width: 26, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  const invLowerOpaqueRow = refineInverseSyncTarget(
+    centeredAboveLeftInSameDisplayPage,
+    85,
+    745,
+    opaqueDoneR26,
+    1,
+    {
+      syncTexLineRects: [
+        { left: 238, top: 709, width: 32, height: 12 },
+        { left: 70, top: 739, width: 30, height: 12 },
+      ],
+    },
+  );
+  assert.equal(invLowerOpaqueRow.line, 1);
+  assert.equal(invLowerOpaqueRow.matchedWord, true);
+  assert.equal(invLowerOpaqueRow.matchQuality, 'context');
+
+  const invNonOpaqueControlR26 = refineInverseSyncTarget(
+    centeredAboveLeftInSameDisplayPage,
+    85,
+    745,
+    '\\[x = 1\\] Done.',
+    1,
+    {
+      syncTexLineRects: [
+        { left: 238, top: 709, width: 32, height: 12 },
+        { left: 70, top: 739, width: 30, height: 12 },
+      ],
+    },
+  );
+  assert.equal(invNonOpaqueControlR26.line, 1);
+  assert.equal(invNonOpaqueControlR26.matchQuality, 'exact');
+
+  // #3, #4, #5: % continuations, conditionals inside numeric operands, and \advance/\multiply/\divide by
+  const mathTargetR26 = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const twoOnlyPageR26 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  for (const scannerCase of [
+    // #3: %-suppressed newline continuations
+    '{\\lccode6%\n5=`} \\drafttrue}',
+    '{\\lccode6%\n% inner comment\n  5=`} \\drafttrue}',
+    '{\\lccode65%\n=`} \\drafttrue}',
+    "{\\lccode65=9%\n7 `{quoted}' \\drafttrue}",
+    // #4: Conditionals inside numeric operands (and skipped false branches)
+    '{\\lccode\\iftrue 65\\else 66\\fi=`} \\drafttrue}',
+    '{\\lccode\\iffalse 66\\else 65\\fi=`} \\drafttrue}',
+    '{\\lccode6\\iftrue 5\\fi=`} \\drafttrue}',
+    '{\\lccode\\ifnum1=1 65\\else 66\\fi=`} \\drafttrue}',
+    '{\\lccode\\ifnum`{=123 65\\fi=`} \\drafttrue}',
+    "{\\lccode65=\\iftrue 97\\else 98\\fi `{quoted}' \\drafttrue}",
+    '{\\lccode65=\\iftrue`}\\else`{\\fi \\drafttrue}',
+    // #5: Register arithmetic with optional by keyword
+    '{\\advance\\count0 by `} \\drafttrue}',
+    '{\\advance\\count0 BY -`} \\drafttrue}',
+    '{\\advance\\count0 `} \\drafttrue}',
+    '{\\multiply\\count0 by `} \\drafttrue}',
+    '{\\divide\\count0 by `} \\drafttrue}',
+    '{\\advance\\mycount by `} \\drafttrue}',
+    '{\\advance\\count0 by \\numexpr 1+`}\\relax \\drafttrue}',
+    '{\\advance\\count\\numexpr0+1\\relax by `} \\drafttrue}',
+    "{\\advance\\count0 by 1 `{quoted}' \\drafttrue}",
+    "{\\advance\\mycount by 10pt `{quoted}' \\drafttrue}",
+  ]) {
+    const decls = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            scannerCase,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR26,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(decls.has('rowgap'), true, `scannerCase=${scannerCase}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR26, 244, 105, mathTargetR26.text, 2, {
+        declaredLengthMacros: decls,
+      }).matchQuality,
+      'exact',
+      `scannerCase=${scannerCase}`,
     );
   }
 });
