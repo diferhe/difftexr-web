@@ -2182,7 +2182,9 @@
     const info = extractProjectDeclaredLengthInfo(textFiles, mainFile, targetPath, targetLine);
     return {
       declaredLengthMacros:
-        info.declaredLengthMacros.size > 0 ? info.declaredLengthMacros : undefined,
+        textFiles.length > 1 || info.declaredLengthMacros.size > 0
+          ? info.declaredLengthMacros
+          : undefined,
       declaredGlueMacros: info.declaredGlueMacros.size > 0 ? info.declaredGlueMacros : undefined,
       isFleqn: info.isFleqn ? true : undefined,
     };

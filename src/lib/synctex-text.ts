@@ -1703,11 +1703,212 @@ const TEX_DIRECT_COUNT_PARAMS = new Set([
   'errorcontextlines',
 ]);
 
+type TexRegisterKind = 'glue' | 'dimen' | 'count' | 'readonlyGlue' | 'readonlyDimen' | 'other';
+
+function isTexGlueKind(kind: TexRegisterKind | null): boolean {
+  return kind === 'glue' || kind === 'readonlyGlue';
+}
+
+function isTexDimenOrGlueKind(kind: TexRegisterKind | null): boolean {
+  return (
+    kind === 'glue' ||
+    kind === 'readonlyGlue' ||
+    kind === 'dimen' ||
+    kind === 'readonlyDimen'
+  );
+}
+
+function isTexAssignableKind(kind: TexRegisterKind | null): boolean {
+  return kind === 'glue' || kind === 'dimen' || kind === 'count';
+}
+
+function isTexBuiltinRegister(cmd: string): boolean {
+  return (
+    TEX_DIRECT_GLUE_PARAMS.has(cmd) ||
+    TEX_READONLY_GLUE_CMDS.has(cmd) ||
+    TEX_DIRECT_DIMEN_PARAMS.has(cmd) ||
+    TEX_READONLY_DIMEN_CMDS.has(cmd) ||
+    TEX_DIRECT_COUNT_PARAMS.has(cmd)
+  );
+}
+
+function resolveTexRegisterKind(
+  cmd: string,
+  declaredLengths?: ReadonlySet<string>,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
+): TexRegisterKind | null {
+  if (registerOverrides?.has(cmd)) {
+    return registerOverrides.get(cmd)!;
+  }
+  if (TEX_DIRECT_GLUE_PARAMS.has(cmd) || declaredGlues?.has(cmd)) {
+    return 'glue';
+  }
+  if (TEX_READONLY_GLUE_CMDS.has(cmd)) {
+    return 'readonlyGlue';
+  }
+  if (TEX_DIRECT_DIMEN_PARAMS.has(cmd) || declaredLengths?.has(cmd)) {
+    return 'dimen';
+  }
+  if (TEX_READONLY_DIMEN_CMDS.has(cmd)) {
+    return 'readonlyDimen';
+  }
+  if (TEX_DIRECT_COUNT_PARAMS.has(cmd)) {
+    return 'count';
+  }
+  return null;
+}
+
+const TEX_SPECIAL_DIMEN_CMDS = new Set([
+  'fontdimen',
+  'fontcharwd',
+  'fontcharht',
+  'fontchardp',
+  'fontcharic',
+  'gluestretch',
+  'glueshrink',
+  'mutoglue',
+  'gluetomu',
+]);
+
+const TEX_FONT_PREFIX_CMDS = new Set(['font', 'nullfont', 'textfont', 'scriptfont', 'scriptscriptfont']);
+
+function matchTexSimpleIntOperand(
+  rawLine: string,
+  startPos: number,
+  end: number,
+): number | null {
+  let p = startPos;
+  const skipWs = (): void => {
+    while (p < end && (rawLine[p] === ' ' || rawLine[p] === '\t' || rawLine[p] === '\r')) {
+      p += 1;
+    }
+  };
+  skipWs();
+  while (p < end && (rawLine[p] === '+' || rawLine[p] === '-')) {
+    p += 1;
+    skipWs();
+  }
+  if (p >= end) return null;
+  const litEnd = matchTexIntegerIndex(rawLine, p, end);
+  if (litEnd !== null) return litEnd;
+  if (rawLine[p] === '\\' && p + 1 < end && (isAsciiLetter(rawLine[p + 1]) || rawLine[p + 1] === '@')) {
+    let cEnd = p + 1;
+    while (cEnd < end && (isAsciiLetter(rawLine[cEnd]) || rawLine[cEnd] === '@')) {
+      cEnd += 1;
+    }
+    const c = rawLine.slice(p + 1, cEnd);
+    if (c === 'count') {
+      return matchTexIntegerIndex(rawLine, cEnd, end);
+    }
+    if (c === 'numexpr') {
+      const relaxMatch = /\\relax(?![a-zA-Z@])/.exec(rawLine.slice(cEnd, end));
+      return relaxMatch ? cEnd + relaxMatch.index + '\\relax'.length : null;
+    }
+    if (
+      NON_ASSIGN_RHS_CMDS.has(c) ||
+      TEX_EXPR_CMDS.has(c) ||
+      TEX_THE_READ_CMDS.has(c) ||
+      TEX_FONT_PREFIX_CMDS.has(c)
+    ) {
+      return null;
+    }
+    return cEnd;
+  }
+  return null;
+}
+
+function matchTexFontOperand(rawLine: string, startPos: number, end: number): number | null {
+  let p = startPos;
+  while (p < end && (rawLine[p] === ' ' || rawLine[p] === '\t' || rawLine[p] === '\r')) {
+    p += 1;
+  }
+  if (p + 1 >= end || rawLine[p] !== '\\' || !(isAsciiLetter(rawLine[p + 1]) || rawLine[p + 1] === '@')) {
+    return null;
+  }
+  let cEnd = p + 1;
+  while (cEnd < end && (isAsciiLetter(rawLine[cEnd]) || rawLine[cEnd] === '@')) {
+    cEnd += 1;
+  }
+  const fontCmd = rawLine.slice(p + 1, cEnd);
+  if (
+    NON_ASSIGN_RHS_CMDS.has(fontCmd) ||
+    TEX_EXPR_CMDS.has(fontCmd) ||
+    TEX_THE_READ_CMDS.has(fontCmd)
+  ) {
+    return null;
+  }
+  if (fontCmd === 'textfont' || fontCmd === 'scriptfont' || fontCmd === 'scriptscriptfont') {
+    return matchTexSimpleIntOperand(rawLine, cEnd, end);
+  }
+  return cEnd;
+}
+
+function matchSpecialInternalDimenRhs(
+  rawLine: string,
+  rhsCmd: string,
+  cEnd: number,
+  end: number,
+  declaredLengths?: ReadonlySet<string>,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
+): { endPos: number; completeGlue: boolean } | null {
+  if (registerOverrides?.has(rhsCmd)) return null;
+  if (rhsCmd === 'fontdimen') {
+    const intEnd = matchTexSimpleIntOperand(rawLine, cEnd, end);
+    if (intEnd === null) return null;
+    const fontEnd = matchTexFontOperand(rawLine, intEnd, end);
+    return fontEnd !== null ? { endPos: fontEnd, completeGlue: false } : null;
+  }
+  if (
+    rhsCmd === 'fontcharwd' ||
+    rhsCmd === 'fontcharht' ||
+    rhsCmd === 'fontchardp' ||
+    rhsCmd === 'fontcharic'
+  ) {
+    const fontEnd = matchTexFontOperand(rawLine, cEnd, end);
+    if (fontEnd === null) return null;
+    const charEnd = matchTexSimpleIntOperand(rawLine, fontEnd, end);
+    return charEnd !== null ? { endPos: charEnd, completeGlue: false } : null;
+  }
+  if (
+    rhsCmd === 'gluestretch' ||
+    rhsCmd === 'glueshrink' ||
+    rhsCmd === 'mutoglue' ||
+    rhsCmd === 'gluetomu'
+  ) {
+    const isComplete = rhsCmd === 'mutoglue' || rhsCmd === 'gluetomu';
+    let p = cEnd;
+    while (p < end && (rawLine[p] === ' ' || rawLine[p] === '\t' || rawLine[p] === '\r')) {
+      p += 1;
+    }
+    if (p + 1 >= end || rawLine[p] !== '\\' || !(isAsciiLetter(rawLine[p + 1]) || rawLine[p + 1] === '@')) {
+      return null;
+    }
+    let gEnd = p + 1;
+    while (gEnd < end && (isAsciiLetter(rawLine[gEnd]) || rawLine[gEnd] === '@')) {
+      gEnd += 1;
+    }
+    const gCmd = rawLine.slice(p + 1, gEnd);
+    if (!registerOverrides?.has(gCmd) && (gCmd === 'skip' || gCmd === 'muskip')) {
+      const idxEnd = matchTexIntegerIndex(rawLine, gEnd, end);
+      return idxEnd !== null ? { endPos: idxEnd, completeGlue: isComplete } : null;
+    }
+    if (isTexGlueKind(resolveTexRegisterKind(gCmd, declaredLengths, declaredGlues, registerOverrides))) {
+      return { endPos: gEnd, completeGlue: isComplete };
+    }
+    return null;
+  }
+  return null;
+}
+
 function matchInternalDimenCmdTail(
   rawLine: string,
   startPos: number,
   end: number,
   declaredLengths?: ReadonlySet<string>,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): number | null {
   let cPos = startPos;
   while (cPos < end && (rawLine[cPos] === ' ' || rawLine[cPos] === '\t' || rawLine[cPos] === '\r')) {
@@ -1725,15 +1926,27 @@ function matchInternalDimenCmdTail(
     cEnd += 1;
   }
   const rhsCmd = rawLine.slice(cPos + 1, cEnd);
+  if (!registerOverrides?.has(rhsCmd) && TEX_SPECIAL_DIMEN_CMDS.has(rhsCmd)) {
+    return (
+      matchSpecialInternalDimenRhs(
+        rawLine,
+        rhsCmd,
+        cEnd,
+        end,
+        declaredLengths,
+        declaredGlues,
+        registerOverrides,
+      )?.endPos ?? null
+    );
+  }
   if (
-    TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-    TEX_READONLY_DIMEN_CMDS.has(rhsCmd) ||
-    TEX_READONLY_GLUE_CMDS.has(rhsCmd) ||
-    declaredLengths?.has(rhsCmd)
+    isTexDimenOrGlueKind(
+      resolveTexRegisterKind(rhsCmd, declaredLengths, declaredGlues, registerOverrides),
+    )
   ) {
     return cEnd;
   }
-  if (TEX_DIMEN_UNIT_CMDS.has(rhsCmd)) {
+  if (!registerOverrides?.has(rhsCmd) && TEX_DIMEN_UNIT_CMDS.has(rhsCmd)) {
     return matchTexIntegerIndex(rawLine, cEnd, end);
   }
   return null;
@@ -1751,6 +1964,8 @@ function matchTexGlueSpecsInfo(
   startPos: number,
   end: number,
   declaredLengths?: ReadonlySet<string>,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): TexGlueSpecsInfo {
   let p = startPos;
   let sawPlus = false;
@@ -1782,7 +1997,14 @@ function matchTexGlueSpecsInfo(
         p = numEnd + glueUnit[0].length;
         continue;
       }
-      const cmdEnd = matchInternalDimenCmdTail(rawLine, numEnd, end, declaredLengths);
+      const cmdEnd = matchInternalDimenCmdTail(
+        rawLine,
+        numEnd,
+        end,
+        declaredLengths,
+        declaredGlues,
+        registerOverrides,
+      );
       if (cmdEnd !== null) {
         if (kw === 'plus') sawPlus = true;
         else sawMinus = true;
@@ -1791,7 +2013,14 @@ function matchTexGlueSpecsInfo(
       }
       break;
     }
-    const directCmdEnd = matchInternalDimenCmdTail(rawLine, gp, end, declaredLengths);
+    const directCmdEnd = matchInternalDimenCmdTail(
+      rawLine,
+      gp,
+      end,
+      declaredLengths,
+      declaredGlues,
+      registerOverrides,
+    );
     if (directCmdEnd !== null) {
       if (kw === 'plus') sawPlus = true;
       else sawMinus = true;
@@ -1810,6 +2039,8 @@ function matchTexDimenTailInfo(
   allowFrac = true,
   declaredLengths?: ReadonlySet<string>,
   allowGlue = false,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): TexGlueSpecsInfo | null {
   let p = startPos;
   if (allowFrac && p < end && (rawLine[p] === '.' || rawLine[p] === ',')) {
@@ -1825,7 +2056,7 @@ function matchTexDimenTailInfo(
   if (!tailMatch) return null;
   p += tailMatch[0].length;
   return allowGlue
-    ? matchTexGlueSpecsInfo(rawLine, p, end, declaredLengths)
+    ? matchTexGlueSpecsInfo(rawLine, p, end, declaredLengths, declaredGlues, registerOverrides)
     : { endPos: p, sawPlus: false, sawMinus: false };
 }
 
@@ -1836,10 +2067,20 @@ function matchTexDimenTail(
   allowFrac = true,
   declaredLengths?: ReadonlySet<string>,
   allowGlue = false,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): number | null {
   return (
-    matchTexDimenTailInfo(rawLine, startPos, end, allowFrac, declaredLengths, allowGlue)?.endPos ??
-    null
+    matchTexDimenTailInfo(
+      rawLine,
+      startPos,
+      end,
+      allowFrac,
+      declaredLengths,
+      allowGlue,
+      declaredGlues,
+      registerOverrides,
+    )?.endPos ?? null
   );
 }
 
@@ -1967,6 +2208,7 @@ function matchDirectTexAssignRhsInfo(
   declaredLengths?: ReadonlySet<string>,
   allowGlue = false,
   declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): TexGlueSpecsInfo | null {
   let p = startPos;
   const skipWs = (): void => {
@@ -2000,39 +2242,83 @@ function matchDirectTexAssignRhsInfo(
       ) {
         return null;
       }
+      const rhsKind = resolveTexRegisterKind(
+        rhsCmd,
+        declaredLengths,
+        declaredGlues,
+        registerOverrides,
+      );
+      const rhsIsNumberedReg =
+        !registerOverrides?.has(rhsCmd) && TEX_NUMBERED_REGISTER_CMDS.has(rhsCmd);
+      const rhsIsSpecialDimen =
+        !registerOverrides?.has(rhsCmd) && TEX_SPECIAL_DIMEN_CMDS.has(rhsCmd);
       if (!sawEq) {
         const validUnassignedRhs = isDimen
-          ? TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-            TEX_READONLY_DIMEN_CMDS.has(rhsCmd) ||
-            TEX_DIRECT_GLUE_PARAMS.has(rhsCmd) ||
-            TEX_READONLY_GLUE_CMDS.has(rhsCmd) ||
-            Boolean(declaredLengths?.has(rhsCmd)) ||
-            TEX_DIMEN_UNIT_CMDS.has(rhsCmd)
-          : TEX_DIRECT_COUNT_PARAMS.has(rhsCmd) || rhsCmd === 'count';
+          ? isTexDimenOrGlueKind(rhsKind) ||
+            (!registerOverrides?.has(rhsCmd) && TEX_DIMEN_UNIT_CMDS.has(rhsCmd)) ||
+            rhsIsSpecialDimen
+          : rhsKind === 'count' || (!registerOverrides?.has(rhsCmd) && rhsCmd === 'count');
         if (!validUnassignedRhs) {
           return null;
         }
       }
-      if (TEX_NUMBERED_REGISTER_CMDS.has(rhsCmd)) {
+      if (rhsIsNumberedReg) {
         const regEnd = matchTexIntegerIndex(rawLine, cEnd, end);
         if (regEnd === null) return null;
         if (isDimen && allowGlue) {
           if (rhsCmd === 'skip' || rhsCmd === 'muskip') {
             return { endPos: regEnd, sawPlus: false, sawMinus: false, completeGlue: true };
           }
-          return matchTexGlueSpecsInfo(rawLine, regEnd, end, declaredLengths);
+          return matchTexGlueSpecsInfo(
+            rawLine,
+            regEnd,
+            end,
+            declaredLengths,
+            declaredGlues,
+            registerOverrides,
+          );
         }
         return { endPos: regEnd, sawPlus: false, sawMinus: false };
       }
-      const rhsIsGlue =
-        TEX_DIRECT_GLUE_PARAMS.has(rhsCmd) ||
-        TEX_READONLY_GLUE_CMDS.has(rhsCmd) ||
-        Boolean(declaredGlues?.has(rhsCmd));
+      if (rhsIsSpecialDimen) {
+        const spec = matchSpecialInternalDimenRhs(
+          rawLine,
+          rhsCmd,
+          cEnd,
+          end,
+          declaredLengths,
+          declaredGlues,
+          registerOverrides,
+        );
+        if (spec === null) return null;
+        if (isDimen && allowGlue) {
+          if (spec.completeGlue) {
+            return { endPos: spec.endPos, sawPlus: false, sawMinus: false, completeGlue: true };
+          }
+          return matchTexGlueSpecsInfo(
+            rawLine,
+            spec.endPos,
+            end,
+            declaredLengths,
+            declaredGlues,
+            registerOverrides,
+          );
+        }
+        return { endPos: spec.endPos, sawPlus: false, sawMinus: false };
+      }
+      const rhsIsGlue = isTexGlueKind(rhsKind);
       if (isDimen && allowGlue) {
         if (rhsIsGlue) {
           return { endPos: cEnd, sawPlus: false, sawMinus: false, completeGlue: true };
         }
-        return matchTexGlueSpecsInfo(rawLine, cEnd, end, declaredLengths);
+        return matchTexGlueSpecsInfo(
+          rawLine,
+          cEnd,
+          end,
+          declaredLengths,
+          declaredGlues,
+          registerOverrides,
+        );
       }
       return { endPos: cEnd, sawPlus: false, sawMinus: false };
     }
@@ -2051,6 +2337,8 @@ function matchDirectTexAssignRhsInfo(
         true,
         declaredLengths,
         allowGlue,
+        declaredGlues,
+        registerOverrides,
       );
       if (unitInfo !== null) return unitInfo;
       if (numEnd < end && (rawLine[numEnd] === '.' || rawLine[numEnd] === ',')) {
@@ -2076,6 +2364,8 @@ function matchDirectTexAssignRhsInfo(
         false,
         declaredLengths,
         allowGlue,
+        declaredGlues,
+        registerOverrides,
       );
       if (unitInfo !== null) return unitInfo;
     } else if (rawLine[numEnd] === '"' || rawLine[numEnd] === "'" || rawLine[numEnd] === '`') {
@@ -2088,16 +2378,32 @@ function matchDirectTexAssignRhsInfo(
         false,
         declaredLengths,
         allowGlue,
+        declaredGlues,
+        registerOverrides,
       );
       if (unitInfo !== null) return unitInfo;
       numEnd = intEnd;
     } else {
       return null;
     }
-    const factorEnd = matchInternalDimenCmdTail(rawLine, numEnd, end, declaredLengths);
+    const factorEnd = matchInternalDimenCmdTail(
+      rawLine,
+      numEnd,
+      end,
+      declaredLengths,
+      declaredGlues,
+      registerOverrides,
+    );
     if (factorEnd !== null) {
       return allowGlue
-        ? matchTexGlueSpecsInfo(rawLine, factorEnd, end, declaredLengths)
+        ? matchTexGlueSpecsInfo(
+            rawLine,
+            factorEnd,
+            end,
+            declaredLengths,
+            declaredGlues,
+            registerOverrides,
+          )
         : { endPos: factorEnd, sawPlus: false, sawMinus: false };
     }
     return null;
@@ -2114,6 +2420,7 @@ function matchDirectTexAssignRhs(
   declaredLengths?: ReadonlySet<string>,
   allowGlue = false,
   declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): number | null {
   return (
     matchDirectTexAssignRhsInfo(
@@ -2124,6 +2431,7 @@ function matchDirectTexAssignRhs(
       declaredLengths,
       allowGlue,
       declaredGlues,
+      registerOverrides,
     )?.endPos ?? null
   );
 }
@@ -2134,6 +2442,8 @@ function matchGlueKeywordWithValidRhs(
   end: number,
   allowPlus: boolean,
   declaredLengths?: ReadonlySet<string>,
+  declaredGlues?: ReadonlySet<string>,
+  registerOverrides?: ReadonlyMap<string, TexRegisterKind>,
 ): { kw: 'plus' | 'minus'; nextPos: number } | null {
   let kwPos = startPos;
   while (
@@ -2173,11 +2483,21 @@ function matchGlueKeywordWithValidRhs(
     const valid =
       TEX_EXPR_CMDS.has(rhsCmd) ||
       TEX_THE_READ_CMDS.has(rhsCmd) ||
-      TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-      TEX_READONLY_DIMEN_CMDS.has(rhsCmd) ||
-      TEX_READONLY_GLUE_CMDS.has(rhsCmd) ||
-      Boolean(declaredLengths?.has(rhsCmd)) ||
-      TEX_DIMEN_UNIT_CMDS.has(rhsCmd);
+      isTexDimenOrGlueKind(
+        resolveTexRegisterKind(rhsCmd, declaredLengths, declaredGlues, registerOverrides),
+      ) ||
+      (!registerOverrides?.has(rhsCmd) &&
+        (TEX_DIMEN_UNIT_CMDS.has(rhsCmd) ||
+          (TEX_SPECIAL_DIMEN_CMDS.has(rhsCmd) &&
+            matchSpecialInternalDimenRhs(
+              rawLine,
+              rhsCmd,
+              cEnd,
+              end,
+              declaredLengths,
+              declaredGlues,
+              registerOverrides,
+            ) !== null)));
     return valid ? { kw, nextPos: afterKw } : null;
   }
   const isNumStart =
@@ -2188,7 +2508,18 @@ function matchGlueKeywordWithValidRhs(
     ch === '"' ||
     ch === '`';
   if (!isNumStart) return null;
-  if (matchDirectTexAssignRhs(rawLine, afterKw, end, true, declaredLengths) !== null) {
+  if (
+    matchDirectTexAssignRhs(
+      rawLine,
+      afterKw,
+      end,
+      true,
+      declaredLengths,
+      false,
+      declaredGlues,
+      registerOverrides,
+    ) !== null
+  ) {
     return { kw, nextPos: afterKw };
   }
   let numEnd: number | null = null;
@@ -2421,6 +2752,7 @@ interface TexGroupUndoFrame {
   condUndo: Map<string, TexCondValue | undefined>;
   setterUndo: Map<string, { flag: string; value: 'true' | 'false' } | undefined>;
   lengthUndo?: Map<string, { inOut: boolean; inGlue: boolean }>;
+  overrideUndo?: Map<string, TexRegisterKind | undefined>;
   centered?: boolean;
   isMulticol?: boolean;
   isUncertainMulticol?: boolean;
@@ -2554,7 +2886,7 @@ interface TexNumCtx {
   allowGlueKeywords?: boolean;
   glueStage?: 'plusOrMinus' | 'minusOnly' | 'done';
   isAdvancePrefix?: boolean;
-  isMuskipDef?: boolean;
+  defTargetKind?: TexRegisterKind;
   isGlobalDef?: boolean;
   hadDimenFactor?: boolean;
 }
@@ -2571,7 +2903,7 @@ function makeTexNumCtx(
   allowGlueKeywords = false,
   glueStage: 'plusOrMinus' | 'minusOnly' | 'done' = 'done',
   isAdvancePrefix = false,
-  isMuskipDef = false,
+  defTargetKind?: TexRegisterKind,
   isGlobalDef = false,
 ): TexNumCtx {
   return {
@@ -2588,7 +2920,7 @@ function makeTexNumCtx(
     allowGlueKeywords,
     glueStage,
     isAdvancePrefix,
-    isMuskipDef,
+    defTargetKind,
     isGlobalDef,
     hadDimenFactor: false,
   };
@@ -2848,10 +3180,101 @@ interface DeclaredLengthMacroMeta {
   allGlues: Set<string>;
   externalLengths: Set<string>;
   externalGlues: Set<string>;
+  externalOverrides?: Map<string, TexRegisterKind>;
+  externalConditionals?: Map<string, TexCondValue>;
+  externalSetters?: Map<string, { flag: string; value: 'true' | 'false' }>;
   externalIsFleqn?: boolean;
+  finalIsFleqn?: boolean;
+  fromProject?: boolean;
+  projectContext?: {
+    fileMap: ReadonlyMap<string, string>;
+    mainDir: string;
+    normTarget: string;
+  };
 }
 
 const DECLARED_LENGTH_META = new WeakMap<ReadonlySet<string>, DeclaredLengthMacroMeta>();
+
+function resolveProjectIncludePath(
+  fileMap: ReadonlyMap<string, string>,
+  mainDir: string,
+  rawSpec: string,
+  currentDir: string,
+  exts: ReadonlyArray<string>,
+): string | null {
+  const cleaned = rawSpec.trim().replace(/^"+|"+$/g, '');
+  if (!cleaned) return null;
+  const baseCandidates: string[] = [];
+  if (mainDir) baseCandidates.push(`${mainDir}/${cleaned}`);
+  if (currentDir && currentDir !== mainDir) baseCandidates.push(`${currentDir}/${cleaned}`);
+  baseCandidates.push(cleaned);
+
+  for (const base of baseCandidates) {
+    for (const ext of exts) {
+      const candidate =
+        ext === '' || base.toLowerCase().endsWith(ext)
+          ? normalizeTexProjectPath(base)
+          : normalizeTexProjectPath(`${base}${ext}`);
+      if (candidate && fileMap.has(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function dispatchProjectInclude(
+  cmd: string,
+  args: ReadonlyArray<string>,
+  curDir: string,
+  fileMap: ReadonlyMap<string, string>,
+  mainDir: string,
+  knownConditionals: Map<string, TexCondValue>,
+  scanChild: (child: string) => void,
+  shouldStop: () => boolean,
+): boolean {
+  if (cmd === 'input' || cmd === 'include' || cmd === 'subfile') {
+    const child = resolveProjectIncludePath(
+      fileMap,
+      mainDir,
+      args[0] ?? '',
+      curDir,
+      TEX_INCLUDE_EXTS,
+    );
+    if (child) scanChild(child);
+  } else if (cmd === 'import' || cmd === 'subimport') {
+    const dirPart = (args[0] ?? '').replace(/\/+$/, '');
+    const filePart = (args[1] ?? '').replace(/^\/+/, '');
+    const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
+    const child = resolveProjectIncludePath(fileMap, mainDir, joined, curDir, TEX_INCLUDE_EXTS);
+    if (child) scanChild(child);
+  } else if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
+    const rawPkgs = args[0] ?? '';
+    const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
+    const isPkgCmd = cmd === 'usepackage' || cmd === 'RequirePackage';
+    for (const entry of rawPkgs.split(',')) {
+      if (isPkgCmd) {
+        const pkgName = entry.trim().replace(/^"+|"+$/g, '').replace(/\.sty$/i, '');
+        const pkgConds = Object.prototype.hasOwnProperty.call(PACKAGE_CONDITIONALS, pkgName)
+          ? PACKAGE_CONDITIONALS[pkgName]
+          : undefined;
+        if (pkgConds) {
+          for (const condName of pkgConds) {
+            if (!knownConditionals.has(condName)) {
+              knownConditionals.set(condName, 'unknown');
+            }
+          }
+        }
+      }
+      const child = resolveProjectIncludePath(fileMap, mainDir, entry, curDir, exts);
+      if (child) {
+        scanChild(child);
+        if (shouldStop()) break;
+      }
+    }
+  }
+  return shouldStop();
+}
 
 function scanLengthDeclarationsCore(
   linesOrText: string | ReadonlyArray<string>,
@@ -2864,6 +3287,7 @@ function scanLengthDeclarationsCore(
   meta?: ScanDocumentMeta,
   declaredGlues: Set<string> = new Set(),
   fleqnState: { root: boolean } = { root: false },
+  registerOverrides: Map<string, TexRegisterKind> = new Map(),
 ): void {
   const lines = typeof linesOrText === 'string' ? linesOrText.split(/\r\n|\r|\n/) : linesOrText;
   const limit =
@@ -2884,7 +3308,7 @@ function scanLengthDeclarationsCore(
   let letIsGlobal = false;
   let expectArgIsDef = false;
   let expectArgIsGlobal = false;
-  let expectArgDeclKind: 'glue' | 'dimen' | 'other' = 'other';
+  let expectArgDeclKind: TexRegisterKind | 'touch' = 'touch';
   let prevLineSuppressedNewline = false;
   let skipNextTokenAsLiteral = false;
   let skipBracedArgState: null | 'awaitOpen' | { depth: number } = null;
@@ -3100,14 +3524,38 @@ function scanLengthDeclarationsCore(
 
   const assignLengthDecl = (
     name: string,
-    action: 'glue' | 'dimen' | 'other' | 'clear',
+    action: TexRegisterKind | 'touch' | 'clear',
     isGlobal: boolean,
     allowOutAdd: boolean,
   ): void => {
     if (!name) return;
+    if (action === 'touch') {
+      if (!allowOutAdd || registerOverrides.has(name) || isTexBuiltinRegister(name)) {
+        return;
+      }
+      if (isGlobal) {
+        for (const frame of groupStack) {
+          frame.lengthUndo?.delete(name);
+        }
+      } else if (groupStack.length > 0) {
+        const top = groupStack[groupStack.length - 1];
+        if (!top.lengthUndo) {
+          top.lengthUndo = new Map();
+        }
+        if (!top.lengthUndo.has(name)) {
+          top.lengthUndo.set(name, {
+            inOut: out.has(name),
+            inGlue: declaredGlues.has(name),
+          });
+        }
+      }
+      out.add(name);
+      return;
+    }
     if (isGlobal) {
       for (const frame of groupStack) {
         frame.lengthUndo?.delete(name);
+        frame.overrideUndo?.delete(name);
       }
     } else if (groupStack.length > 0) {
       const top = groupStack[groupStack.length - 1];
@@ -3120,18 +3568,33 @@ function scanLengthDeclarationsCore(
           inGlue: declaredGlues.has(name),
         });
       }
+      if (!top.overrideUndo) {
+        top.overrideUndo = new Map();
+      }
+      if (!top.overrideUndo.has(name)) {
+        top.overrideUndo.set(name, registerOverrides.get(name));
+      }
     }
-    if (action === 'glue') {
+    if (action === 'glue' || action === 'readonlyGlue') {
       if (allowOutAdd) out.add(name);
       declaredGlues.add(name);
-    } else if (action === 'dimen') {
+      registerOverrides.set(name, action);
+    } else if (action === 'dimen' || action === 'readonlyDimen') {
       if (allowOutAdd) out.add(name);
       declaredGlues.delete(name);
-    } else if (action === 'other') {
-      if (allowOutAdd) out.add(name);
+      registerOverrides.set(name, action);
+    } else if (action === 'count' || action === 'other') {
+      out.delete(name);
+      declaredGlues.delete(name);
+      registerOverrides.set(name, action);
     } else {
       out.delete(name);
       declaredGlues.delete(name);
+      if (isTexBuiltinRegister(name)) {
+        registerOverrides.set(name, 'other');
+      } else {
+        registerOverrides.delete(name);
+      }
     }
   };
 
@@ -3181,6 +3644,12 @@ function scanLengthDeclarationsCore(
         else out.delete(k);
         if (prev.inGlue) declaredGlues.add(k);
         else declaredGlues.delete(k);
+      }
+    }
+    if (top.overrideUndo) {
+      for (const [k, prev] of top.overrideUndo) {
+        if (prev === undefined) registerOverrides.delete(k);
+        else registerOverrides.set(k, prev);
       }
     }
     if (top.isMulticol && multicolDepth > 0) {
@@ -3341,6 +3810,7 @@ function scanLengthDeclarationsCore(
         onIncludeResolved ||
         newifSetters.size > 0 ||
         knownConditionals.size > 0 ||
+        registerOverrides.size > 0 ||
         groupStack.length > 0
       ) {
         if (!hasBrace && !rawLine.includes('\\')) continue;
@@ -3349,6 +3819,7 @@ function scanLengthDeclarationsCore(
         !rawLine.includes('length') &&
         !rawLine.includes('skip') &&
         !rawLine.includes('dimen') &&
+        !rawLine.includes('def') &&
         !rawLine.includes('setto') &&
         !rawLine.includes('fleqn') &&
         !rawLine.includes('mathindent') &&
@@ -3517,7 +3988,16 @@ function scanLengthDeclarationsCore(
             ? curTop.allowGlueKeywords
             : curTop.glueStage && curTop.glueStage !== 'done'),
       );
-      const dimenInfo = matchTexDimenTailInfo(rawLine, pos, end, allowFrac, out, allowGlueHere);
+      const dimenInfo = matchTexDimenTailInfo(
+        rawLine,
+        pos,
+        end,
+        allowFrac,
+        out,
+        allowGlueHere,
+        declaredGlues,
+        registerOverrides,
+      );
       if (dimenInfo !== null) {
         if (curTop && curTop.phase !== 'inNumexpr') {
           if (dimenInfo.sawMinus) {
@@ -3553,14 +4033,23 @@ function scanLengthDeclarationsCore(
           cEnd += 1;
         }
         const rhsCmd = rawLine.slice(mPos + 1, cEnd);
+        const rhsKind = resolveTexRegisterKind(rhsCmd, out, declaredGlues, registerOverrides);
         if (
-          TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-          TEX_READONLY_DIMEN_CMDS.has(rhsCmd) ||
-          TEX_READONLY_GLUE_CMDS.has(rhsCmd) ||
-          out.has(rhsCmd) ||
-          TEX_DIMEN_UNIT_CMDS.has(rhsCmd) ||
-          TEX_DIMEN_EXPR_CMDS.has(rhsCmd) ||
-          TEX_THE_READ_CMDS.has(rhsCmd)
+          isTexDimenOrGlueKind(rhsKind) ||
+          (!registerOverrides.has(rhsCmd) &&
+            (TEX_DIMEN_UNIT_CMDS.has(rhsCmd) ||
+              (TEX_SPECIAL_DIMEN_CMDS.has(rhsCmd) &&
+                matchSpecialInternalDimenRhs(
+                  rawLine,
+                  rhsCmd,
+                  cEnd,
+                  end,
+                  out,
+                  declaredGlues,
+                  registerOverrides,
+                ) !== null) ||
+              TEX_DIMEN_EXPR_CMDS.has(rhsCmd) ||
+              TEX_THE_READ_CMDS.has(rhsCmd)))
         ) {
           if (dPos > pos) {
             pos = dPos;
@@ -4124,6 +4613,7 @@ function scanLengthDeclarationsCore(
                 if (onIncludeResolved && onIncludeResolved(incCmd, capturedArgs)) {
                   return;
                 }
+                recordFleqnChange(lineNum, pos);
               }
               continue;
             }
@@ -4196,6 +4686,7 @@ function scanLengthDeclarationsCore(
             if (onIncludeResolved && onIncludeResolved(incCmd, capturedArgs)) {
               return;
             }
+            recordFleqnChange(lineNum, pos);
           }
           continue;
         }
@@ -4408,31 +4899,26 @@ function scanLengthDeclarationsCore(
               letIsGlobal,
             );
             assignSetter(letTarget, rhsSetter, letIsGlobal);
-            const rhsIsKnownGlue =
-              TEX_DIRECT_GLUE_PARAMS.has(rhsName) ||
-              TEX_READONLY_GLUE_CMDS.has(rhsName) ||
-              declaredGlues.has(rhsName);
-            const rhsIsKnownDimen =
-              !rhsIsKnownGlue &&
-              (TEX_DIRECT_DIMEN_PARAMS.has(rhsName) ||
-                TEX_READONLY_DIMEN_CMDS.has(rhsName) ||
-                out.has(rhsName));
-            if (rhsIsKnownGlue) {
+            const rhsKind = resolveTexRegisterKind(
+              rhsName,
+              out,
+              declaredGlues,
+              registerOverrides,
+            );
+            if (rhsKind !== null && rhsKind !== 'other') {
               assignLengthDecl(
                 letTarget,
-                'glue',
+                rhsKind,
                 letIsGlobal,
                 !meta || lineNum <= meta.lengthMaxLine,
               );
-            } else if (rhsIsKnownDimen) {
-              assignLengthDecl(
-                letTarget,
-                'dimen',
-                letIsGlobal,
-                !meta || lineNum <= meta.lengthMaxLine,
-              );
-            } else if (out.has(letTarget) || declaredGlues.has(letTarget)) {
-              assignLengthDecl(letTarget, 'clear', letIsGlobal, false);
+            } else if (
+              out.has(letTarget) ||
+              declaredGlues.has(letTarget) ||
+              registerOverrides.has(letTarget) ||
+              isTexBuiltinRegister(letTarget)
+            ) {
+              assignLengthDecl(letTarget, 'other', letIsGlobal, false);
             }
           }
           state = 'idle';
@@ -4453,8 +4939,13 @@ function scanLengthDeclarationsCore(
           if (!isSkipping() && letTarget) {
             assignConditional(letTarget, undefined, letIsGlobal);
             assignSetter(letTarget, undefined, letIsGlobal);
-            if (out.has(letTarget) || declaredGlues.has(letTarget)) {
-              assignLengthDecl(letTarget, 'clear', letIsGlobal, false);
+            if (
+              out.has(letTarget) ||
+              declaredGlues.has(letTarget) ||
+              registerOverrides.has(letTarget) ||
+              isTexBuiltinRegister(letTarget)
+            ) {
+              assignLengthDecl(letTarget, 'other', letIsGlobal, false);
             }
           }
           state = 'idle';
@@ -4469,8 +4960,13 @@ function scanLengthDeclarationsCore(
         if (!isSkipping() && letTarget) {
           assignConditional(letTarget, undefined, letIsGlobal);
           assignSetter(letTarget, undefined, letIsGlobal);
-          if (out.has(letTarget) || declaredGlues.has(letTarget)) {
-            assignLengthDecl(letTarget, 'clear', letIsGlobal, false);
+          if (
+            out.has(letTarget) ||
+            declaredGlues.has(letTarget) ||
+            registerOverrides.has(letTarget) ||
+            isTexBuiltinRegister(letTarget)
+          ) {
+            assignLengthDecl(letTarget, 'other', letIsGlobal, false);
           }
         }
         state = 'idle';
@@ -4569,6 +5065,8 @@ function scanLengthDeclarationsCore(
               end,
               top.glueStage === 'plusOrMinus',
               out,
+              declaredGlues,
+              registerOverrides,
             );
             if (glueHit !== null) {
               pos = glueHit.nextPos;
@@ -4592,6 +5090,8 @@ function scanLengthDeclarationsCore(
                 findUnescapedCommentStart(lines[idx + 1]),
                 top.glueStage === 'plusOrMinus',
                 out,
+                declaredGlues,
+                registerOverrides,
               ) !== null
             ) {
               pos += 1;
@@ -4805,6 +5305,8 @@ function scanLengthDeclarationsCore(
                 false,
                 out,
                 Boolean(top.glueStage && top.glueStage !== 'done'),
+                declaredGlues,
+                registerOverrides,
               );
               if (dimenInfo !== null) {
                 if (dimenInfo.sawMinus) {
@@ -4968,14 +5470,23 @@ function scanLengthDeclarationsCore(
                     cEnd += 1;
                   }
                   const rhsCmd = rawLine.slice(la + 1, cEnd);
+                  const rhsKind = resolveTexRegisterKind(rhsCmd, out, declaredGlues, registerOverrides);
                   if (
-                    TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-                    TEX_READONLY_DIMEN_CMDS.has(rhsCmd) ||
-                    TEX_READONLY_GLUE_CMDS.has(rhsCmd) ||
-                    out.has(rhsCmd) ||
-                    TEX_DIMEN_UNIT_CMDS.has(rhsCmd) ||
-                    TEX_EXPR_CMDS.has(rhsCmd) ||
-                    TEX_THE_READ_CMDS.has(rhsCmd)
+                    isTexDimenOrGlueKind(rhsKind) ||
+                    (!registerOverrides.has(rhsCmd) &&
+                      (TEX_DIMEN_UNIT_CMDS.has(rhsCmd) ||
+                        (TEX_SPECIAL_DIMEN_CMDS.has(rhsCmd) &&
+                          matchSpecialInternalDimenRhs(
+                            rawLine,
+                            rhsCmd,
+                            cEnd,
+                            end,
+                            out,
+                            declaredGlues,
+                            registerOverrides,
+                          ) !== null) ||
+                        TEX_EXPR_CMDS.has(rhsCmd) ||
+                        TEX_THE_READ_CMDS.has(rhsCmd)))
                   ) {
                     validGlueRhs = true;
                   }
@@ -5009,6 +5520,8 @@ function scanLengthDeclarationsCore(
                 false,
                 out,
                 Boolean(top.allowGlueKeywords),
+                declaredGlues,
+                registerOverrides,
               );
               if (dimenEnd !== null) {
                 pendingGlobal = false;
@@ -5034,11 +5547,11 @@ function scanLengthDeclarationsCore(
                   cEnd += 1;
                 }
                 const rhsCmd = rawLine.slice(mPos + 1, cEnd);
+                const rhsKind = resolveTexRegisterKind(rhsCmd, out, declaredGlues, registerOverrides);
                 if (
-                  TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-                  TEX_READONLY_DIMEN_CMDS.has(rhsCmd) ||
-                  out.has(rhsCmd) ||
-                  TEX_DIMEN_UNIT_CMDS.has(rhsCmd)
+                  isTexDimenOrGlueKind(rhsKind) ||
+                  (!registerOverrides.has(rhsCmd) &&
+                    (TEX_DIMEN_UNIT_CMDS.has(rhsCmd) || TEX_SPECIAL_DIMEN_CMDS.has(rhsCmd)))
                 ) {
                   pendingGlobal = false;
                   pos = dPos;
@@ -5415,14 +5928,14 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
+      const flushKind = resolveTexRegisterKind(cmd, out, declaredGlues, registerOverrides);
       flushActiveDigits(
-        TEX_DIRECT_DIMEN_PARAMS.has(cmd) ||
-          TEX_READONLY_DIMEN_CMDS.has(cmd) ||
-          TEX_READONLY_GLUE_CMDS.has(cmd) ||
-          out.has(cmd) ||
-          TEX_DIMEN_UNIT_CMDS.has(cmd) ||
-          TEX_DIMEN_EXPR_CMDS.has(cmd) ||
-          TEX_THE_READ_CMDS.has(cmd),
+        isTexDimenOrGlueKind(flushKind) ||
+          (!registerOverrides.has(cmd) &&
+            (TEX_DIMEN_UNIT_CMDS.has(cmd) ||
+              TEX_SPECIAL_DIMEN_CMDS.has(cmd) ||
+              TEX_DIMEN_EXPR_CMDS.has(cmd) ||
+              TEX_THE_READ_CMDS.has(cmd))),
       );
 
       if (cmd === 'relax' && topNumCtx()?.phase === 'inNumexpr') {
@@ -5441,15 +5954,21 @@ function scanLengthDeclarationsCore(
       syncVisMarks(pos);
       const topCtx = topNumCtx();
       if (topCtx?.phase === 'expectDefTarget') {
-        if (topCtx.isMuskipDef) {
+        const defKind = topCtx.defTargetKind ?? 'count';
+        if (
+          defKind === 'glue' ||
+          defKind === 'count' ||
+          out.has(cmd) ||
+          declaredGlues.has(cmd) ||
+          registerOverrides.has(cmd) ||
+          isTexBuiltinRegister(cmd)
+        ) {
           assignLengthDecl(
             cmd,
-            'glue',
+            defKind,
             Boolean(topCtx.isGlobalDef),
             !meta || lineNum <= meta.lengthMaxLine,
           );
-        } else if (out.has(cmd) || declaredGlues.has(cmd)) {
-          assignLengthDecl(cmd, 'clear', Boolean(topCtx.isGlobalDef), false);
         }
         numCtxStack[numCtxStack.length - 1] = makeTexNumCtx(
           'expectNum',
@@ -5481,12 +6000,14 @@ function scanLengthDeclarationsCore(
         }
       };
 
-      if (TEX_CHARCODE_DEF_CMDS.has(cmd)) {
+      if (!registerOverrides.has(cmd) && TEX_CHARCODE_DEF_CMDS.has(cmd)) {
         flushVisMarks(pos);
         recordMetaSpan(meta?.inactiveByLine, lineNum, pos, cmdEnd);
         const defIsGlobal = pendingGlobal;
         pendingGlobal = false;
         numCtxStack.length = 0;
+        const defKind: TexRegisterKind =
+          cmd === 'muskipdef' ? 'glue' : cmd === 'toksdef' ? 'other' : 'count';
         pushNumCtx(
           makeTexNumCtx(
             'expectDefTarget',
@@ -5500,7 +6021,7 @@ function scanLengthDeclarationsCore(
             false,
             'done',
             false,
-            cmd === 'muskipdef',
+            defKind,
             defIsGlobal,
           ),
         );
@@ -5582,8 +6103,9 @@ function scanLengthDeclarationsCore(
         pos = cmdEnd;
         continue;
       }
-      const multiArity =
-        TEX_MULTI_OPERAND_CODE_ARITY[cmd] ?? (TEX_TWO_OPERAND_CODE_CMDS.has(cmd) ? 2 : 0);
+      const multiArity = !registerOverrides.has(cmd)
+        ? (TEX_MULTI_OPERAND_CODE_ARITY[cmd] ?? (TEX_TWO_OPERAND_CODE_CMDS.has(cmd) ? 2 : 0))
+        : 0;
       if (multiArity > 0) {
         pendingGlobal = false;
         if (expectsNumVal) {
@@ -5753,15 +6275,43 @@ function scanLengthDeclarationsCore(
         isMetaBreakCmd ||
         Boolean(onIncludeResolved && makePendingIncludeState(cmd) !== null);
       if (!isTrackedDirective && expectsNumVal) {
+        if (!registerOverrides.has(cmd) && TEX_SPECIAL_DIMEN_CMDS.has(cmd)) {
+          const spec = matchSpecialInternalDimenRhs(
+            rawLine,
+            cmd,
+            cmdEnd,
+            end,
+            out,
+            declaredGlues,
+            registerOverrides,
+          );
+          if (spec !== null) {
+            if (topCtx?.phase === 'expectInternal' && topCtx.isAdvancePrefix) {
+              topCtx.glueStage = 'done';
+              topCtx.allowDimenUnit = true;
+              topCtx.isAdvancePrefix = false;
+            } else if (
+              topCtx &&
+              topCtx.phase !== 'expectInternal' &&
+              topCtx.glueStage === 'plusOrMinus' &&
+              !topCtx.hadDimenFactor &&
+              spec.completeGlue
+            ) {
+              topCtx.glueStage = 'done';
+            }
+            prepareParentForNestedOperand();
+            finishNumOperand();
+            pendingGlobal = false;
+            pos = spec.endPos;
+            continue;
+          }
+        }
+        const cmdKind = resolveTexRegisterKind(cmd, out, declaredGlues, registerOverrides);
         if (topCtx?.phase === 'expectInternal' && topCtx.isAdvancePrefix) {
-          if (TEX_DIRECT_GLUE_PARAMS.has(cmd) || declaredGlues.has(cmd)) {
+          if (cmdKind === 'glue') {
             topCtx.glueStage = 'plusOrMinus';
             topCtx.allowDimenUnit = true;
-          } else if (
-            TEX_DIRECT_DIMEN_PARAMS.has(cmd) ||
-            TEX_READONLY_DIMEN_CMDS.has(cmd) ||
-            out.has(cmd)
-          ) {
+          } else if (cmdKind === 'dimen' || cmdKind === 'readonlyDimen') {
             topCtx.glueStage = 'done';
             topCtx.allowDimenUnit = true;
           } else {
@@ -5773,15 +6323,10 @@ function scanLengthDeclarationsCore(
           topCtx &&
           topCtx.phase !== 'expectInternal' &&
           topCtx.glueStage === 'plusOrMinus' &&
-          !topCtx.hadDimenFactor
+          !topCtx.hadDimenFactor &&
+          isTexGlueKind(cmdKind)
         ) {
-          const rhsIsGlue =
-            TEX_DIRECT_GLUE_PARAMS.has(cmd) ||
-            TEX_READONLY_GLUE_CMDS.has(cmd) ||
-            declaredGlues.has(cmd);
-          if (rhsIsGlue) {
-            topCtx.glueStage = 'done';
-          }
+          topCtx.glueStage = 'done';
         }
         prepareParentForNestedOperand();
         finishNumOperand();
@@ -6069,13 +6614,50 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
-      if (
-        meta !== undefined &&
-        !expectsNumVal &&
-        (TEX_DIRECT_DIMEN_PARAMS.has(cmd) || TEX_DIRECT_COUNT_PARAMS.has(cmd) || out.has(cmd))
-      ) {
-        const isDimenParam = !TEX_DIRECT_COUNT_PARAMS.has(cmd);
-        const isGlueParam = TEX_DIRECT_GLUE_PARAMS.has(cmd) || declaredGlues.has(cmd);
+      if (meta !== undefined && !expectsNumVal && cmd === 'fontdimen' && !registerOverrides.has('fontdimen')) {
+        const fontSpec = matchSpecialInternalDimenRhs(
+          rawLine,
+          cmd,
+          cmdEnd,
+          end,
+          out,
+          declaredGlues,
+          registerOverrides,
+        );
+        if (fontSpec !== null) {
+          const rhsInfo = matchDirectTexAssignRhsInfo(
+            rawLine,
+            fontSpec.endPos,
+            end,
+            true,
+            out,
+            false,
+            declaredGlues,
+            registerOverrides,
+          );
+          if (rhsInfo !== null) {
+            flushVisMarks(pos);
+            recordMetaSpan(meta.inactiveByLine, lineNum, pos, rhsInfo.endPos);
+            pendingGlobal = false;
+            pos = rhsInfo.endPos;
+            continue;
+          }
+          if (hasDirectTexExprOrTheRhs(rawLine, fontSpec.endPos, end)) {
+            flushVisMarks(pos);
+            recordMetaSpan(meta.inactiveByLine, lineNum, pos, fontSpec.endPos);
+            pendingGlobal = false;
+            numCtxStack.length = 0;
+            pushNumCtx(makeTexNumCtx('expectNum', 1, 'none', true, false, true, true, false, false, 'done'));
+            pos = fontSpec.endPos;
+            continue;
+          }
+        }
+      }
+
+      const lhsKind = resolveTexRegisterKind(cmd, out, declaredGlues, registerOverrides);
+      if (meta !== undefined && !expectsNumVal && isTexAssignableKind(lhsKind)) {
+        const isDimenParam = lhsKind !== 'count';
+        const isGlueParam = lhsKind === 'glue';
         const rhsInfo = matchDirectTexAssignRhsInfo(
           rawLine,
           cmdEnd,
@@ -6084,6 +6666,7 @@ function scanLengthDeclarationsCore(
           out,
           isGlueParam,
           declaredGlues,
+          registerOverrides,
         );
         if (rhsInfo !== null) {
           if (cmd === 'mathindent') {
@@ -6102,6 +6685,8 @@ function scanLengthDeclarationsCore(
                 end,
                 nextGlueStage === 'plusOrMinus',
                 out,
+                declaredGlues,
+                registerOverrides,
               ) !== null ||
               (rawLine.slice(pos, end).trim().length === 0 &&
                 idx + 1 < limit &&
@@ -6111,6 +6696,8 @@ function scanLengthDeclarationsCore(
                   findUnescapedCommentStart(lines[idx + 1]),
                   nextGlueStage === 'plusOrMinus',
                   out,
+                  declaredGlues,
+                  registerOverrides,
                 ) !== null);
             if (nextGlueOnLine) {
               numCtxStack.length = 0;
@@ -6174,7 +6761,7 @@ function scanLengthDeclarationsCore(
             ? 'glue'
             : cmd === 'newdimen' || cmd === 'dimendef'
               ? 'dimen'
-              : 'other';
+              : 'touch';
         if (!expectArgIsDef) {
           pendingInactiveArgs = {
             awaitCloseBrace: false,
@@ -6215,6 +6802,8 @@ function scanLengthDeclarationsCore(
             findUnescapedCommentStart(lines[idx + 1]),
             curTop.glueStage === 'plusOrMinus',
             out,
+            declaredGlues,
+            registerOverrides,
           ) !== null;
         flushActiveDigits(false, !nextLineHasValidGlue);
       }
@@ -6236,6 +6825,7 @@ export function extractDeclaredLengthMacros(
   const out = new Set<string>();
   const glueOut = new Set<string>();
   const fleqnState = { root: false };
+  const registerOverrides = new Map<string, TexRegisterKind>();
   scanLengthDeclarationsCore(
     linesOrText,
     maxLine,
@@ -6247,11 +6837,13 @@ export function extractDeclaredLengthMacros(
     undefined,
     glueOut,
     fleqnState,
+    registerOverrides,
   );
   DECLARED_LENGTH_META.set(out, {
     allGlues: glueOut,
     externalLengths: new Set(out),
     externalGlues: new Set(glueOut),
+    externalOverrides: new Map(registerOverrides),
     externalIsFleqn: fleqnState.root,
   });
   return out;
@@ -6277,6 +6869,9 @@ export function extractProjectDeclaredLengthInfo(
   const glueOut = new Set<string>();
   const externalLengths = new Set<string>();
   const externalGlues = new Set<string>();
+  const externalOverrides = new Map<string, TexRegisterKind>();
+  const externalConditionals = new Map<string, TexCondValue>();
+  const externalSetters = new Map<string, { flag: string; value: 'true' | 'false' }>();
   const fleqnState = { root: false };
   let externalIsFleqn = false;
   if (!files || files.length === 0) {
@@ -6293,11 +6888,13 @@ export function extractProjectDeclaredLengthInfo(
   const normMain = normalizeTexProjectPath(mainFile);
   const normTarget = normalizeTexProjectPath(targetFile);
   const mainDir = dirnameTexPath(normMain);
-  const visited = new Set<string>();
+  const activeFiles = new Set<string>();
   const knownConditionals = new Map<string, TexCondValue>();
   const newifSetters = new Map<string, { flag: string; value: 'true' | 'false' }>();
+  const registerOverrides = new Map<string, TexRegisterKind>();
   const groupStack: TexGroupUndoFrame[] = [];
   let reachedTarget = false;
+  let totalScans = 0;
 
   const isCurrentProjectFleqn = (): boolean => {
     for (let i = groupStack.length - 1; i >= 0; i--) {
@@ -6310,123 +6907,58 @@ export function extractProjectDeclaredLengthInfo(
     for (const x of out) externalLengths.add(x);
     externalGlues.clear();
     for (const g of glueOut) externalGlues.add(g);
+    externalOverrides.clear();
+    for (const [k, v] of registerOverrides) externalOverrides.set(k, v);
+    externalConditionals.clear();
+    for (const [k, v] of knownConditionals) externalConditionals.set(k, v);
+    externalSetters.clear();
+    for (const [k, v] of newifSetters) externalSetters.set(k, v);
     externalIsFleqn = isCurrentProjectFleqn();
   };
 
-  const resolveProjectTarget = (
-    rawSpec: string,
-    currentDir: string,
-    exts: ReadonlyArray<string>,
-  ): string | null => {
-    const cleaned = rawSpec.trim().replace(/^"+|"+$/g, '');
-    if (!cleaned) return null;
-    const baseCandidates: string[] = [];
-    if (mainDir) baseCandidates.push(`${mainDir}/${cleaned}`);
-    if (currentDir && currentDir !== mainDir) baseCandidates.push(`${currentDir}/${cleaned}`);
-    baseCandidates.push(cleaned);
-
-    for (const base of baseCandidates) {
-      for (const ext of exts) {
-        const candidate =
-          ext === '' || base.toLowerCase().endsWith(ext)
-            ? normalizeTexProjectPath(base)
-            : normalizeTexProjectPath(`${base}${ext}`);
-        if (candidate && fileMap.has(candidate)) {
-          return candidate;
-        }
-      }
-    }
-    return null;
-  };
-
   const scanFile = (normPath: string): void => {
-    if (reachedTarget || !normPath || visited.has(normPath)) return;
+    if (reachedTarget || !normPath || activeFiles.has(normPath) || totalScans >= 128) return;
     const text = fileMap.get(normPath);
     if (text === undefined) return;
-    visited.add(normPath);
-
-    const isTarget = normPath === normTarget;
-    if (isTarget) {
-      snapshotExternals();
-    }
-    const curDir = dirnameTexPath(normPath);
-    const limit = isTarget ? targetMaxLine : undefined;
-    const scanIncludedChild = (child: string): void => {
-      if (!isTarget) {
-        scanFile(child);
-        return;
+    activeFiles.add(normPath);
+    totalScans += 1;
+    try {
+      const isTarget = normPath === normTarget;
+      if (isTarget) {
+        snapshotExternals();
       }
-      const beforeOut = new Set(out);
-      const beforeGlue = new Set(glueOut);
-      scanFile(child);
-      if (!reachedTarget) {
-        const allKeys = new Set([...beforeOut, ...out, ...beforeGlue, ...glueOut]);
-        for (const k of allKeys) {
-          if (out.has(k) !== beforeOut.has(k) || glueOut.has(k) !== beforeGlue.has(k)) {
-            if (out.has(k)) externalLengths.add(k);
-            else externalLengths.delete(k);
-            if (glueOut.has(k)) externalGlues.add(k);
-            else externalGlues.delete(k);
-          }
-        }
-        if (isCurrentProjectFleqn()) {
-          externalIsFleqn = true;
-        }
+      const curDir = dirnameTexPath(normPath);
+      const limit = isTarget ? targetMaxLine : undefined;
+
+      scanLengthDeclarationsCore(
+        text,
+        limit,
+        out,
+        (cmd, args) =>
+          dispatchProjectInclude(
+            cmd,
+            args,
+            curDir,
+            fileMap,
+            mainDir,
+            knownConditionals,
+            scanFile,
+            () => reachedTarget,
+          ),
+        knownConditionals,
+        newifSetters,
+        groupStack,
+        undefined,
+        glueOut,
+        fleqnState,
+        registerOverrides,
+      );
+
+      if (isTarget) {
+        reachedTarget = true;
       }
-    };
-
-    scanLengthDeclarationsCore(
-      text,
-      limit,
-      out,
-      (cmd, args) => {
-        if (cmd === 'input' || cmd === 'include' || cmd === 'subfile') {
-          const spec = args[0] ?? '';
-          const child = resolveProjectTarget(spec, curDir, TEX_INCLUDE_EXTS);
-          if (child) scanIncludedChild(child);
-        } else if (cmd === 'import' || cmd === 'subimport') {
-          const dirPart = (args[0] ?? '').replace(/\/+$/, '');
-          const filePart = (args[1] ?? '').replace(/^\/+/, '');
-          const joined = dirPart ? `${dirPart}/${filePart}` : filePart;
-          const child = resolveProjectTarget(joined, curDir, TEX_INCLUDE_EXTS);
-          if (child) scanIncludedChild(child);
-        } else if (cmd === 'usepackage' || cmd === 'RequirePackage' || cmd === 'documentclass') {
-          const rawPkgs = args[0] ?? '';
-          const exts = cmd === 'documentclass' ? CLS_INCLUDE_EXTS : STY_INCLUDE_EXTS;
-          const isPkgCmd = cmd === 'usepackage' || cmd === 'RequirePackage';
-          for (const entry of rawPkgs.split(',')) {
-            if (isPkgCmd) {
-              const pkgName = entry.trim().replace(/^"+|"+$/g, '').replace(/\.sty$/i, '');
-              const pkgConds = Object.prototype.hasOwnProperty.call(PACKAGE_CONDITIONALS, pkgName)
-                ? PACKAGE_CONDITIONALS[pkgName]
-                : undefined;
-              if (pkgConds) {
-                for (const condName of pkgConds) {
-                  if (!knownConditionals.has(condName)) {
-                    knownConditionals.set(condName, 'unknown');
-                  }
-                }
-              }
-            }
-            const child = resolveProjectTarget(entry, curDir, exts);
-            if (child) {
-              scanIncludedChild(child);
-              if (reachedTarget) break;
-            }
-          }
-        }
-        return reachedTarget;
-      },
-      knownConditionals,
-      newifSetters,
-      groupStack,
-      undefined,
-      glueOut,
-      fleqnState,
-    );
-
-    if (isTarget) {
-      reachedTarget = true;
+    } finally {
+      activeFiles.delete(normPath);
     }
   };
 
@@ -6434,26 +6966,20 @@ export function extractProjectDeclaredLengthInfo(
     scanFile(normMain);
   }
   if (!reachedTarget && normTarget && fileMap.has(normTarget)) {
-    snapshotExternals();
-    scanLengthDeclarationsCore(
-      fileMap.get(normTarget)!,
-      targetMaxLine,
-      out,
-      undefined,
-      knownConditionals,
-      newifSetters,
-      groupStack,
-      undefined,
-      glueOut,
-      fleqnState,
-    );
+    scanFile(normTarget);
   }
-  const finalFleqn = isCurrentProjectFleqn() || externalIsFleqn;
+  const finalFleqn = isCurrentProjectFleqn();
   DECLARED_LENGTH_META.set(out, {
     allGlues: glueOut,
     externalLengths,
     externalGlues,
-    externalIsFleqn: finalFleqn,
+    externalOverrides,
+    externalConditionals,
+    externalSetters,
+    externalIsFleqn,
+    finalIsFleqn: finalFleqn,
+    fromProject: true,
+    projectContext: { fileMap, mainDir, normTarget },
   });
   return { declaredLengthMacros: out, declaredGlueMacros: glueOut, isFleqn: finalFleqn };
 }
@@ -12804,20 +13330,87 @@ export function refineInverseSyncTarget(
       }
     }
   }
+  const localRegisterOverrides = new Map<string, TexRegisterKind>(
+    declMeta?.externalOverrides ?? [],
+  );
+  const localKnownConditionals = new Map<string, TexCondValue>(
+    declMeta?.externalConditionals ?? [],
+  );
+  const localNewifSetters = new Map<string, { flag: string; value: 'true' | 'false' }>(
+    declMeta?.externalSetters ?? [],
+  );
+  const localGroupStack: TexGroupUndoFrame[] = [];
+  const initialFleqn =
+    opts?.isFleqn === false
+      ? false
+      : declMeta?.fromProject
+        ? opts?.isFleqn === true && !declMeta.finalIsFleqn
+          ? true
+          : Boolean(declMeta.externalIsFleqn)
+        : Boolean(opts?.isFleqn ?? declMeta?.externalIsFleqn);
+  const localFleqnState = { root: initialFleqn };
+
+  const projCtx = declMeta?.projectContext;
+  let replayIncludeHandler: ((cmd: string, args: string[]) => boolean) | undefined;
+  if (projCtx) {
+    const activeReplayFiles = new Set<string>(projCtx.normTarget ? [projCtx.normTarget] : []);
+    let replayCount = 0;
+    const scanReplayChild = (childPath: string): void => {
+      if (!childPath || activeReplayFiles.has(childPath) || replayCount >= 64) return;
+      const childText = projCtx.fileMap.get(childPath);
+      if (childText === undefined) return;
+      activeReplayFiles.add(childPath);
+      replayCount += 1;
+      try {
+        const childDir = dirnameTexPath(childPath);
+        scanLengthDeclarationsCore(
+          childText,
+          undefined,
+          localDeclaredLengths,
+          makeIncludeHandler(childDir),
+          localKnownConditionals,
+          localNewifSetters,
+          localGroupStack,
+          undefined,
+          localDeclaredGlues,
+          localFleqnState,
+          localRegisterOverrides,
+        );
+      } finally {
+        activeReplayFiles.delete(childPath);
+      }
+    };
+    const makeIncludeHandler =
+      (curDir: string) =>
+      (cmd: string, args: string[]): boolean =>
+        dispatchProjectInclude(
+          cmd,
+          args,
+          curDir,
+          projCtx.fileMap,
+          projCtx.mainDir,
+          localKnownConditionals,
+          scanReplayChild,
+          () => false,
+        );
+    replayIncludeHandler = makeIncludeHandler(dirnameTexPath(projCtx.normTarget));
+  }
+
   scanLengthDeclarationsCore(
     lines,
     maxLine,
     localDeclaredLengths,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
+    replayIncludeHandler,
+    localKnownConditionals,
+    localNewifSetters,
+    localGroupStack,
     docMeta,
     localDeclaredGlues,
-    { root: Boolean(opts?.isFleqn ?? declMeta?.externalIsFleqn) },
+    localFleqnState,
+    localRegisterOverrides,
   );
   const effectiveDeclaredLengths =
-    opts?.declaredLengthMacros && opts.declaredLengthMacros.size > 0
+    !declMeta?.fromProject && opts?.declaredLengthMacros && opts.declaredLengthMacros.size > 0
       ? new Set([...localDeclaredLengths, ...opts.declaredLengthMacros])
       : localDeclaredLengths;
   const displayBlockAnalysis = displayBlock
@@ -15850,6 +16443,8 @@ export function refineInverseSyncTarget(
           (proseColSplitX === null ||
             (t.left + t.width * 0.5 < proseColSplitX) === (proseCenter < proseColSplitX));
 
+        const displayBlockHasOpaqueMacro =
+          displayBlockHasUnknownMathMacro || !displayBlockHasEmittedMathTok;
         const mathOnlyPeerLineIndices = new Set<number>();
         const mathOnlyPeerBaselines: number[] = [];
         const isStrongMathTok = (t: PdfMathToken): boolean =>
@@ -16172,6 +16767,41 @@ export function refineInverseSyncTarget(
           }
           return false;
         };
+        const hasAdjacentStackedUnitLine = (sortedIdx: number): boolean => {
+          const cur = clickedColLinesSorted[sortedIdx];
+          const prev = clickedColLinesSorted[sortedIdx - 1];
+          if (!cur || !prev) return false;
+          const dy = cur.baselineY - prev.baselineY;
+          if (dy <= 4 || dy > 22) return false;
+          if (Math.abs(prev.minLeft - cur.minLeft) > 12) return false;
+          if (!prev.sortedBaselineToks.some((t) => isStrongMathTok(t))) return false;
+          const lastW = prev.words[prev.words.length - 1];
+          if (!lastW) return false;
+          let prevT: PdfMathToken | undefined;
+          let nextT: PdfMathToken | undefined;
+          for (let ti = 0; ti < prev.sortedBaselineToks.length; ti++) {
+            const st = prev.sortedBaselineToks[ti];
+            if (st.left + st.width <= lastW.left + 0.5) {
+              prevT = st;
+            } else if (st.left >= lastW.left + lastW.width - 0.5) {
+              nextT = st;
+              break;
+            }
+          }
+          if (!prevT || !/^\d+(?:[.,]\d+)?$/.test(prevT.norm)) return false;
+          if (hasPunctBetweenTokAndWord(prevT, lastW, prev.baselineY)) return false;
+          const lastIsAmbiguousUnit =
+            AMBIGUOUS_PREPOSITION_UNIT_NORMS.has(lastW.norm) &&
+            (nextT === undefined ||
+              hasPunctBetweenWordAndTok(lastW, nextT, prev.baselineY) ||
+              isStrongMathTok(nextT));
+          return (
+            isUppercaseUnitToken(lastW.text) ||
+            LOWERCASE_UNIT_NORMS.has(lastW.norm) ||
+            lastIsAmbiguousUnit ||
+            hasCompoundUnitSuffix(lastW, prev.baselineY)
+          );
+        };
         for (let lineEntryIdx = 0; lineEntryIdx < clickedColLinesSorted.length; lineEntryIdx++) {
           const {
             lineIdx,
@@ -16180,6 +16810,9 @@ export function refineInverseSyncTarget(
             baselineMathToks,
             sortedBaselineToks,
           } = clickedColLinesSorted[lineEntryIdx];
+          const isLastColLine = lineEntryIdx === clickedColLinesSorted.length - 1;
+          const atPageBottomBoundary =
+            unrotPageData.viewportHeight > 0 && baselineY >= unrotPageData.viewportHeight * 0.78;
           let strongMathSymCount = 0;
           let anyMathFontTok = false;
           for (const t of baselineMathToks) {
@@ -16192,6 +16825,7 @@ export function refineInverseSyncTarget(
           }
           let nonMathProseWordCount = 0;
           let mathFontWordCount = 0;
+          let lineConfirmedUnitCount = 0;
           for (let wi = 0; wi < lineWords.length; wi++) {
             const lw = lineWords[wi];
             const overlappingToks = baselineMathToks.filter(
@@ -16234,11 +16868,28 @@ export function refineInverseSyncTarget(
                 s.left + Math.max(0, s.width) >= lw.left - 1 &&
                 s.str.includes('.'),
             );
+            const hasIndependentUnitEvidence =
+              lwHasTrailingPeriod ||
+              lineConfirmedUnitCount > 0 ||
+              hasAdjacentStackedUnitLine(lineEntryIdx);
+            const isExplicitAmbiguousUnit =
+              AMBIGUOUS_PREPOSITION_UNIT_NORMS.has(lw.norm) &&
+              nextTok !== undefined &&
+              (hasPunctBetweenWordAndTok(lw, nextTok, baselineY) || isStrongMathTok(nextTok));
             const isAmbiguousPrepositionUnit =
               AMBIGUOUS_PREPOSITION_UNIT_NORMS.has(lw.norm) &&
               (nextTok === undefined
-                ? !(!lwHasTrailingPeriod && hasWrappedProseNextLine(lineEntryIdx))
-                : hasPunctBetweenWordAndTok(lw, nextTok, baselineY) || isStrongMathTok(nextTok));
+                ? hasIndependentUnitEvidence
+                  ? true
+                  : !isLastColLine
+                    ? !hasWrappedProseNextLine(lineEntryIdx)
+                    : displayBlockHasOpaqueMacro && !atPageBottomBoundary
+                : isExplicitAmbiguousUnit);
+            const isConfirmedUnitWord =
+              isUppercaseUnitToken(lw.text) ||
+              hasCompoundUnitSuffix(lw, baselineY) ||
+              isExplicitAmbiguousUnit ||
+              LOWERCASE_UNIT_NORMS.has(lw.norm);
             const isNumberUnitWord =
               prevIsNumber &&
               !hasPunctAfterNum &&
@@ -16251,6 +16902,9 @@ export function refineInverseSyncTarget(
                     !lwHasTrailingPeriod &&
                     hasWrappedProseNextLine(lineEntryIdx)
                   )));
+            if (prevIsNumber && !hasPunctAfterNum && isConfirmedUnitWord && isNumberUnitWord) {
+              lineConfirmedUnitCount += 1;
+            }
             if (!adjacentToStrongMath) {
               if (!isNumberUnitWord && isPeerProseWord(lw.norm)) {
                 nonMathProseWordCount += 1;
@@ -16578,8 +17232,6 @@ export function refineInverseSyncTarget(
         const clickedInLineRects = hasLineRectsForMatchedLine
           ? wordInLineRects(clickedProseWord)
           : false;
-        const displayBlockHasOpaqueMacro =
-          displayBlockHasUnknownMathMacro || !displayBlockHasEmittedMathTok;
 
         const bestSrcLeft =
           bestProseIdx >= 0 ? collectSameRegionProseNeighbors(bestProseIdx, -1) : [];
@@ -16769,6 +17421,679 @@ export function refineInverseSyncTarget(
               return active;
             };
 
+            const hasUnexplainedDisplayVisualLines = (
+              candidateDisplayVls: ReadonlyArray<(typeof unrotVisualLines)[number]>,
+              side: 'after' | 'before',
+              inTargetCol: (midX: number) => boolean,
+              stopAtAnyCertainBreak: boolean,
+            ): boolean => {
+              if (candidateDisplayVls.length === 0) return false;
+              const seenOtherBlocks = new Set<string>();
+              const nearbyOtherDisplays: Array<{
+                startLine: number;
+                endLine: number;
+                rows: Array<{
+                  norms: Set<string>;
+                  isOpaque: boolean;
+                  sharedLineUncertain: boolean;
+                }>;
+              }> = [];
+              const hasCertainOtherBreakBetweenLines = (
+                aEndLine: number,
+                bStartLine: number,
+              ): boolean =>
+                docMeta.breaks.some(
+                  (brk) =>
+                    brk.certain &&
+                    (stopAtAnyCertainBreak || isStrictBreak(brk)) &&
+                    brk.line > aEndLine &&
+                    brk.endLine < bStartLine,
+                );
+              const collectOtherDisplayBlock = (
+                ob: NonNullable<ReturnType<typeof findEnclosingDisplayMathBlock>>,
+              ): void => {
+                const obAnalysis = analyzeDisplayMathBlock(lines, ob.startLine, ob.endLine, {
+                  envName: ob.envName,
+                  declaredLengthMacros: effectiveDeclaredLengths,
+                });
+                let obHasBodyLineInPageSet = false;
+                if (pageLineSet !== null) {
+                  for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
+                    if (!obAnalysis.byLine.get(ol)?.isNonBody && pageLineSet.has(ol)) {
+                      obHasBodyLineInPageSet = true;
+                      break;
+                    }
+                  }
+                }
+                const rowAppearsOnPage = (rowLines: ReadonlyArray<number>): boolean => {
+                  if (rowLines.length === 0) return true;
+                  let sawKnown = false;
+                  for (const l of rowLines) {
+                    const lp = getPagesForLine(l);
+                    if (lp !== null && lp.length > 0) {
+                      sawKnown = true;
+                      if (lp.includes(P)) return true;
+                    }
+                  }
+                  if (sawKnown) return false;
+                  if (pageLineSet !== null && obHasBodyLineInPageSet) {
+                    return rowLines.some((l) => pageLineSet.has(l));
+                  }
+                  return true;
+                };
+                const rawRows: Array<{
+                  norms: Set<string>;
+                  lines: number[];
+                  isOpaque: boolean;
+                }> = [];
+                const rows: Array<{
+                  norms: Set<string>;
+                  isOpaque: boolean;
+                  sharedLineUncertain: boolean;
+                }> = [];
+                let curRowNorms = new Set<string>();
+                let curRowLines = new Set<number>();
+                let curRowUnknown = false;
+                let curRowOpaque = false;
+                let curRowHasBody = false;
+                let sawAnyBodyRow = false;
+                const finalizeRow = (): void => {
+                  if (!curRowHasBody && curRowNorms.size === 0 && !curRowUnknown && !curRowOpaque) {
+                    curRowLines = new Set<number>();
+                    return;
+                  }
+                  sawAnyBodyRow = true;
+                  const isOpaque = curRowUnknown || curRowOpaque || curRowNorms.size === 0;
+                  rawRows.push({
+                    norms: curRowNorms,
+                    lines: Array.from(curRowLines),
+                    isOpaque,
+                  });
+                  curRowNorms = new Set<string>();
+                  curRowLines = new Set<number>();
+                  curRowUnknown = false;
+                  curRowOpaque = false;
+                  curRowHasBody = false;
+                };
+                const processSlice = (
+                  ln: number,
+                  rawSliceText: string,
+                  maskSliceText: string,
+                  sCol: number,
+                  eCol: number,
+                ): void => {
+                  curRowHasBody = true;
+                  curRowLines.add(ln);
+                  const segToks = tokenizeLatexLine(maskSliceText, ln, {
+                    includeMathSymbols: true,
+                    mathMode: true,
+                    initialInMath: true,
+                    declaredLengthMacros: effectiveDeclaredLengths,
+                    onUnknownMathMacro: () => {
+                      curRowUnknown = true;
+                    },
+                  });
+                  if (sliceMayContainOpaqueMacro(lines, ln, sCol, ln, eCol)) {
+                    curRowOpaque = true;
+                  }
+                  for (const ot of segToks) {
+                    if (ot.kind !== 'macro' && ot.norm.length > 0) {
+                      curRowNorms.add(ot.norm);
+                    }
+                  }
+                  void rawSliceText;
+                };
+                for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
+                  const olInfo = obAnalysis.byLine.get(ol);
+                  if (olInfo?.isNonBody) continue;
+                  const olRaw = lines[ol - 1] ?? '';
+                  const olMask = olInfo?.maskedText ?? olRaw;
+                  const olSegs = olInfo?.segments ?? [];
+                  if (olSegs.length > 0) {
+                    for (const seg of olSegs) {
+                      if (seg.hasBody) {
+                        processSlice(
+                          ol,
+                          olRaw.slice(seg.startCol, seg.endCol),
+                          olMask.slice(seg.startCol, seg.endCol),
+                          seg.startCol,
+                          seg.endCol,
+                        );
+                      }
+                      if (seg.endedByBreak) {
+                        finalizeRow();
+                      }
+                    }
+                  } else {
+                    processSlice(ol, olRaw, olMask, 0, olRaw.length);
+                    if (olInfo?.endsRow) {
+                      finalizeRow();
+                    }
+                  }
+                }
+                finalizeRow();
+                const rowsByLine = new Map<number, number[]>();
+                for (let ri = 0; ri < rawRows.length; ri++) {
+                  for (const ln of rawRows[ri].lines) {
+                    let arr = rowsByLine.get(ln);
+                    if (!arr) {
+                      arr = [];
+                      rowsByLine.set(ln, arr);
+                    }
+                    arr.push(ri);
+                  }
+                }
+                const hasRenderableSliceOnLine = (
+                  ol: number,
+                  sCol: number,
+                  eCol: number,
+                ): boolean => {
+                  const segs = activeLineSegments(ol, sCol, eCol, true);
+                  for (const [a, b] of segs) {
+                    const sl = (lines[ol - 1] ?? '').slice(a, b);
+                    if (!sl.trim()) continue;
+                    if (hasInlineMathSyntax(sl) || /\\\[|\$\$|\\begin\{/.test(sl)) {
+                      return true;
+                    }
+                    if (sliceMayContainOpaqueMacro(lines, ol, a, ol, b)) {
+                      return true;
+                    }
+                    const toks = tokenizeLatexLine(sl, ol, {
+                      includeMathSymbols: true,
+                      mathMode: false,
+                      initialInMath: false,
+                      declaredLengthMacros: effectiveDeclaredLengths,
+                    });
+                    if (toks.some((t) => t.kind !== 'macro' && t.norm.length > 0)) {
+                      return true;
+                    }
+                  }
+                  return false;
+                };
+                const lineExternalContent = new Map<
+                  number,
+                  { before: boolean; after: boolean }
+                >();
+                for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
+                  const olInfo = obAnalysis.byLine.get(ol);
+                  if (!olInfo?.proseRanges || olInfo.proseRanges.length === 0) continue;
+                  const firstBodyStart =
+                    olInfo.segments.find((s) => s.hasBody)?.startCol ??
+                    olInfo.segments[0]?.startCol;
+                  const lastBodyEnd =
+                    [...olInfo.segments].reverse().find((s) => s.hasBody)?.endCol ??
+                    olInfo.segments[olInfo.segments.length - 1]?.endCol;
+                  let before = false;
+                  let after = false;
+                  for (const pr of olInfo.proseRanges) {
+                    if (!hasRenderableSliceOnLine(ol, pr.startCol, pr.endCol)) continue;
+                    if (
+                      pr.startCol === 0 &&
+                      (firstBodyStart === undefined || pr.endCol <= firstBodyStart)
+                    ) {
+                      before = true;
+                    } else if (lastBodyEnd === undefined || pr.startCol >= lastBodyEnd) {
+                      after = true;
+                    }
+                  }
+                  if (before || after) {
+                    lineExternalContent.set(ol, { before, after });
+                  }
+                }
+                for (let ri = 0; ri < rawRows.length; ri++) {
+                  const row = rawRows[ri];
+                  if (!rowAppearsOnPage(row.lines)) continue;
+                  let sawExclusiveKnown = false;
+                  let anyExclusiveHasP = false;
+                  let anyExclusiveLacksP = false;
+                  let anyLineLacksP = false;
+                  let anyLineWithPIsExclusive = false;
+                  let rowHasAnyKnownPage = false;
+                  let rowHasSharedLineInPageSet = false;
+                  let rowHasExclusiveLineInPageSet = false;
+                  let rowHasLineOutsidePageSet = false;
+                  for (const ol of row.lines) {
+                    const isExclusive = (rowsByLine.get(ol)?.length ?? 0) === 1;
+                    const lp = getPagesForLine(ol);
+                    if (lp !== null && lp.length > 0) {
+                      rowHasAnyKnownPage = true;
+                      const hasP = lp.includes(P);
+                      if (!hasP) {
+                        anyLineLacksP = true;
+                      } else if (isExclusive) {
+                        anyLineWithPIsExclusive = true;
+                      }
+                      if (isExclusive) {
+                        sawExclusiveKnown = true;
+                        if (hasP) anyExclusiveHasP = true;
+                        else anyExclusiveLacksP = true;
+                      }
+                    }
+                    if (pageLineSet !== null && obHasBodyLineInPageSet) {
+                      if (pageLineSet.has(ol)) {
+                        if (isExclusive) rowHasExclusiveLineInPageSet = true;
+                        else rowHasSharedLineInPageSet = true;
+                      } else {
+                        rowHasLineOutsidePageSet = true;
+                      }
+                    }
+                  }
+                  if (sawExclusiveKnown && !anyExclusiveHasP) {
+                    continue;
+                  }
+                  let sharedLineUncertain =
+                    anyExclusiveLacksP || (anyLineLacksP && !anyLineWithPIsExclusive);
+                  let excludedByLineMapping = false;
+                  for (const ol of row.lines) {
+                    const lp = getPagesForLine(ol);
+                    const lineRowIdxs = rowsByLine.get(ol) ?? [];
+                    if (
+                      lp !== null &&
+                      lp.length >= 2 &&
+                      lp.includes(P) &&
+                      lineRowIdxs.length >= 2
+                    ) {
+                      const posInLine = lineRowIdxs.indexOf(ri);
+                      const pagesBeforeP = lp.filter((p) => p < P).length;
+                      const pagesAfterP = lp.filter((p) => p > P).length;
+                      const ext = lineExternalContent.get(ol);
+                      const attrPagesBeforeP = ext?.before ? 0 : pagesBeforeP;
+                      const attrPagesAfterP = ext?.after ? 0 : pagesAfterP;
+                      const lastRowMustBeOnP =
+                        pagesBeforeP > 0 &&
+                        pagesAfterP === 0 &&
+                        Boolean(ext?.before) &&
+                        !ext?.after &&
+                        posInLine === lineRowIdxs.length - 1;
+                      const firstRowMustBeOnP =
+                        pagesAfterP > 0 &&
+                        pagesBeforeP === 0 &&
+                        Boolean(ext?.after) &&
+                        !ext?.before &&
+                        posInLine === 0;
+                      if (
+                        attrPagesBeforeP + attrPagesAfterP > 0 &&
+                        attrPagesBeforeP + attrPagesAfterP < lineRowIdxs.length
+                      ) {
+                        if (
+                          posInLine < attrPagesBeforeP ||
+                          posInLine > lineRowIdxs.length - 1 - attrPagesAfterP
+                        ) {
+                          excludedByLineMapping = true;
+                          break;
+                        }
+                        if (
+                          !lastRowMustBeOnP &&
+                          !firstRowMustBeOnP &&
+                          (lineRowIdxs.length - attrPagesBeforeP - attrPagesAfterP >= 2 ||
+                            (ext?.before && pagesBeforeP > 0) ||
+                            (ext?.after && pagesAfterP > 0))
+                        ) {
+                          sharedLineUncertain = true;
+                        }
+                      } else if (!lastRowMustBeOnP && !firstRowMustBeOnP) {
+                        sharedLineUncertain = true;
+                      }
+                    }
+                  }
+                  if (excludedByLineMapping) {
+                    continue;
+                  }
+                  if (
+                    !rowHasAnyKnownPage &&
+                    pageLineSet !== null &&
+                    obHasBodyLineInPageSet &&
+                    rowHasSharedLineInPageSet &&
+                    !rowHasExclusiveLineInPageSet &&
+                    rowHasLineOutsidePageSet
+                  ) {
+                    sharedLineUncertain = true;
+                  }
+                  rows.push({
+                    norms: row.norms,
+                    isOpaque: row.isOpaque,
+                    sharedLineUncertain,
+                  });
+                }
+                if (!sawAnyBodyRow && rows.length === 0) {
+                  rows.push({
+                    norms: new Set<string>(),
+                    isOpaque: true,
+                    sharedLineUncertain: false,
+                  });
+                }
+                if (rows.length === 0) {
+                  return;
+                }
+                nearbyOtherDisplays.push({
+                  startLine: ob.startLine,
+                  endLine: ob.endLine,
+                  rows,
+                });
+              };
+              const minScanLine = Math.max(1, displayBlock.startLine - 30);
+              const maxScanLine = Math.min(lineCount, displayBlock.endLine + 30);
+              const obAppearsOnPage = (startLn: number, endLn: number): boolean => {
+                let sawKnown = false;
+                for (let l = startLn; l <= endLn; l++) {
+                  const lp = getPagesForLine(l);
+                  if (lp !== null && lp.length > 0) {
+                    sawKnown = true;
+                    if (lp.includes(P)) return true;
+                  }
+                }
+                if (sawKnown) return false;
+                if (pageLineSet !== null) {
+                  for (let l = startLn; l <= endLn; l++) {
+                    if (pageLineSet.has(l)) return true;
+                  }
+                  return false;
+                }
+                return true;
+              };
+              if (side === 'after') {
+                for (let ln = displayBlock.startLine - 1; ln >= minScanLine; ln--) {
+                  if (hasCertainOtherBreakBetweenLines(ln, displayBlock.startLine)) {
+                    break;
+                  }
+                  const ob = findDisplayMathBlockInList(allDisplayBlocks, ln);
+                  if (
+                    !ob ||
+                    (ob.startLine === displayBlock.startLine &&
+                      ob.endLine === displayBlock.endLine)
+                  ) {
+                    continue;
+                  }
+                  const key = `${ob.startLine}:${ob.endLine}`;
+                  if (seenOtherBlocks.has(key)) {
+                    ln = Math.min(ln, ob.startLine);
+                    continue;
+                  }
+                  seenOtherBlocks.add(key);
+                  ln = Math.min(ln, ob.startLine);
+                  if (hasCertainOtherBreakBetweenLines(ob.endLine, displayBlock.startLine)) {
+                    break;
+                  }
+                  if (!obAppearsOnPage(ob.startLine, ob.endLine)) {
+                    continue;
+                  }
+                  collectOtherDisplayBlock(ob);
+                }
+              } else {
+                for (let ln = displayBlock.endLine + 1; ln <= maxScanLine; ln++) {
+                  if (hasCertainOtherBreakBetweenLines(displayBlock.endLine, ln)) {
+                    break;
+                  }
+                  const ob = findDisplayMathBlockInList(allDisplayBlocks, ln);
+                  if (
+                    !ob ||
+                    (ob.startLine === displayBlock.startLine &&
+                      ob.endLine === displayBlock.endLine)
+                  ) {
+                    continue;
+                  }
+                  const key = `${ob.startLine}:${ob.endLine}`;
+                  if (seenOtherBlocks.has(key)) {
+                    ln = Math.max(ln, ob.endLine);
+                    continue;
+                  }
+                  seenOtherBlocks.add(key);
+                  ln = Math.max(ln, ob.endLine);
+                  if (hasCertainOtherBreakBetweenLines(displayBlock.endLine, ob.startLine)) {
+                    break;
+                  }
+                  if (!obAppearsOnPage(ob.startLine, ob.endLine)) {
+                    continue;
+                  }
+                  collectOtherDisplayBlock(ob);
+                }
+              }
+              if (opts?.pageDisplayLines) {
+                for (const pdl of opts.pageDisplayLines) {
+                  const onSameFormulaSide =
+                    side === 'after' ? pdl < displayBlock.startLine : pdl > displayBlock.endLine;
+                  if (!onSameFormulaSide) continue;
+                  const pOb = findDisplayMathBlockInList(allDisplayBlocks, pdl);
+                  if (!pOb) continue;
+                  if (
+                    pOb.startLine === displayBlock.startLine &&
+                    pOb.endLine === displayBlock.endLine
+                  ) {
+                    continue;
+                  }
+                  const pKey = `${pOb.startLine}:${pOb.endLine}`;
+                  if (seenOtherBlocks.has(pKey)) continue;
+                  if (
+                    side === 'after'
+                      ? hasCertainOtherBreakBetweenLines(pOb.endLine, displayBlock.startLine)
+                      : hasCertainOtherBreakBetweenLines(displayBlock.endLine, pOb.startLine)
+                  ) {
+                    continue;
+                  }
+                  seenOtherBlocks.add(pKey);
+                  collectOtherDisplayBlock(pOb);
+                }
+              }
+              nearbyOtherDisplays.sort((a, b) => a.startLine - b.startLine);
+              const otherRows: Array<{
+                blockIdx: number;
+                norms: Set<string>;
+                isOpaque: boolean;
+                sharedLineUncertain: boolean;
+              }> = [];
+              for (let bi = 0; bi < nearbyOtherDisplays.length; bi++) {
+                for (const row of nearbyOtherDisplays[bi].rows) {
+                  otherRows.push({
+                    blockIdx: bi,
+                    norms: row.norms,
+                    isOpaque: row.isOpaque,
+                    sharedLineUncertain: row.sharedLineUncertain,
+                  });
+                }
+              }
+              const vlEntries = candidateDisplayVls
+                .map((vl) => {
+                  const vlNorms: string[] = [];
+                  for (const mt of words as PdfMathToken[]) {
+                    if (
+                      !mt.isEquationTag &&
+                      Math.abs(mt.baselineY - vl.baselineY) <= 4 &&
+                      inTargetCol(mt.left + mt.width * 0.5) &&
+                      mt.norm.length > 0
+                    ) {
+                      vlNorms.push(mt.norm);
+                    }
+                  }
+                  return { vl, norms: vlNorms, explained: false };
+                })
+                .sort((a, b) => a.vl.baselineY - b.vl.baselineY);
+              const usedRowIndices = new Set<number>();
+              const matchedRowY = new Map<number, number>();
+              const matchedRowVisualsByBlock = new Map<
+                number,
+                Array<{ baselineY: number; norms: Set<string> }>
+              >();
+              const canMatchSharedUncertainRow = (
+                ri: number,
+                vlIdx: number,
+                direction: 1 | -1,
+              ): boolean => {
+                const rowBlockIdx = otherRows[ri].blockIdx;
+                const remNonOpaqueRows: number[] = [];
+                for (
+                  let rj = ri + direction;
+                  rj >= 0 && rj < otherRows.length && otherRows[rj].blockIdx === rowBlockIdx;
+                  rj += direction
+                ) {
+                  if (!otherRows[rj].isOpaque) {
+                    remNonOpaqueRows.push(rj);
+                  }
+                }
+                if (remNonOpaqueRows.length === 0) return true;
+                let curVi = vlIdx + direction;
+                for (const rj of remNonOpaqueRows) {
+                  let matched = false;
+                  while (curVi >= 0 && curVi < vlEntries.length) {
+                    const ve = vlEntries[curVi];
+                    curVi += direction;
+                    if (
+                      ve.norms.length > 0 &&
+                      ve.norms.every((n) => otherRows[rj].norms.has(n))
+                    ) {
+                      matched = true;
+                      break;
+                    }
+                  }
+                  if (!matched) return false;
+                }
+                return true;
+              };
+              const tryMatchEntryToRow = (vi: number, ri: number): void => {
+                const entry = vlEntries[vi];
+                const row = otherRows[ri];
+                usedRowIndices.add(ri);
+                matchedRowY.set(ri, entry.vl.baselineY);
+                entry.explained = true;
+                let list = matchedRowVisualsByBlock.get(row.blockIdx);
+                if (!list) {
+                  list = [];
+                  matchedRowVisualsByBlock.set(row.blockIdx, list);
+                }
+                list.push({ baselineY: entry.vl.baselineY, norms: row.norms });
+              };
+              if (side === 'after') {
+                let minRowIdx = 0;
+                for (let vi = 0; vi < vlEntries.length; vi++) {
+                  const entry = vlEntries[vi];
+                  if (entry.norms.length === 0) continue;
+                  for (let ri = minRowIdx; ri < otherRows.length; ri++) {
+                    const row = otherRows[ri];
+                    if (
+                      !usedRowIndices.has(ri) &&
+                      !row.isOpaque &&
+                      entry.norms.every((n) => row.norms.has(n)) &&
+                      (!row.sharedLineUncertain || canMatchSharedUncertainRow(ri, vi, 1))
+                    ) {
+                      tryMatchEntryToRow(vi, ri);
+                      minRowIdx = ri + 1;
+                      break;
+                    }
+                  }
+                }
+              } else {
+                let maxRowIdx = otherRows.length - 1;
+                for (let vi = vlEntries.length - 1; vi >= 0; vi--) {
+                  const entry = vlEntries[vi];
+                  if (entry.norms.length === 0) continue;
+                  for (let ri = maxRowIdx; ri >= 0; ri--) {
+                    const row = otherRows[ri];
+                    if (
+                      !usedRowIndices.has(ri) &&
+                      !row.isOpaque &&
+                      entry.norms.every((n) => row.norms.has(n)) &&
+                      (!row.sharedLineUncertain || canMatchSharedUncertainRow(ri, vi, -1))
+                    ) {
+                      tryMatchEntryToRow(vi, ri);
+                      maxRowIdx = ri - 1;
+                      break;
+                    }
+                  }
+                }
+              }
+              for (const entry of vlEntries) {
+                if (entry.explained || entry.norms.length === 0) continue;
+                for (const rowList of matchedRowVisualsByBlock.values()) {
+                  const matchedRow = rowList.find(
+                    (mv) =>
+                      Math.abs(mv.baselineY - entry.vl.baselineY) <= 16 &&
+                      entry.norms.every((n) => mv.norms.has(n)),
+                  );
+                  if (matchedRow) {
+                    entry.explained = true;
+                    rowList.push({ baselineY: entry.vl.baselineY, norms: matchedRow.norms });
+                    break;
+                  }
+                }
+              }
+              const canOpaqueRowConsumeEntry = (
+                ri: number,
+                entry: (typeof vlEntries)[number],
+              ): boolean => {
+                const row = otherRows[ri];
+                if (usedRowIndices.has(ri) || !row.isOpaque) return false;
+                for (const [rj, rY] of matchedRowY) {
+                  if (rj < ri && entry.vl.baselineY < rY + 4) return false;
+                  if (rj > ri && entry.vl.baselineY > rY - 4) return false;
+                }
+                if (!row.sharedLineUncertain) {
+                  return true;
+                }
+                for (const [rj, rY] of matchedRowY) {
+                  if (otherRows[rj].blockIdx !== row.blockIdx) continue;
+                  if (side === 'after' && rj > ri && entry.vl.baselineY < rY - 4) {
+                    return true;
+                  }
+                  if (side === 'before' && rj < ri && entry.vl.baselineY > rY + 4) {
+                    return true;
+                  }
+                }
+                for (
+                  let rj = side === 'after' ? ri + 1 : ri - 1;
+                  rj >= 0 && rj < otherRows.length && otherRows[rj].blockIdx === row.blockIdx;
+                  rj += side === 'after' ? 1 : -1
+                ) {
+                  if (!otherRows[rj].isOpaque && !usedRowIndices.has(rj)) {
+                    return false;
+                  }
+                }
+                const nonOpNorms = Array.from(row.norms).filter(
+                  (n) => n !== '=' && n !== '+' && n !== '-',
+                );
+                return (
+                  nonOpNorms.length > 0 &&
+                  Array.from(row.norms).every((n) => entry.norms.includes(n))
+                );
+              };
+              if (side === 'after') {
+                let minRowIdx = 0;
+                for (let vi = 0; vi < vlEntries.length; vi++) {
+                  const entry = vlEntries[vi];
+                  if (entry.explained) continue;
+                  if (entry.norms.length === 0 && nearbyOtherDisplays.length > 0) continue;
+                  for (let ri = minRowIdx; ri < otherRows.length; ri++) {
+                    if (canOpaqueRowConsumeEntry(ri, entry)) {
+                      usedRowIndices.add(ri);
+                      matchedRowY.set(ri, entry.vl.baselineY);
+                      entry.explained = true;
+                      minRowIdx = ri + 1;
+                      break;
+                    }
+                  }
+                }
+              } else {
+                let maxRowIdx = otherRows.length - 1;
+                for (let vi = vlEntries.length - 1; vi >= 0; vi--) {
+                  const entry = vlEntries[vi];
+                  if (entry.explained) continue;
+                  if (entry.norms.length === 0 && nearbyOtherDisplays.length > 0) continue;
+                  for (let ri = maxRowIdx; ri >= 0; ri--) {
+                    if (canOpaqueRowConsumeEntry(ri, entry)) {
+                      usedRowIndices.add(ri);
+                      matchedRowY.set(ri, entry.vl.baselineY);
+                      entry.explained = true;
+                      maxRowIdx = ri - 1;
+                      break;
+                    }
+                  }
+                }
+              }
+              return vlEntries.some(
+                (entry) =>
+                  !entry.explained &&
+                  !(entry.norms.length === 0 && nearbyOtherDisplays.length > 0),
+              );
+            };
+
             if (!hasStrictPageBreak && proseColSplitX !== null) {
               const clickedInLeftCol = proseCenter < proseColSplitX;
               const inColSide = (midX: number, colSide: 'left' | 'right'): boolean =>
@@ -16936,165 +18261,307 @@ export function refineInverseSyncTarget(
                   ([lineIdx]) => lineIdx === clickedProseWord.lineIndex,
                 );
 
-                if (!flushLeftRulesOutCenteredDisplay) {
-                  const fullSegActive = activeLineSegments(tokLine, segStartCol, segEndCol, false);
-                  const fullSegTokens = proseEvalTokens.filter(
-                    (t) =>
-                      t.kind !== 'macro' &&
-                      t.norm.length > 0 &&
-                      (t.line ?? baseLine) === tokLine &&
-                      fullSegActive.some(([a, b]) => t.startCol >= a && t.endCol <= b),
-                  );
-                  const wordsOnColLine = (lineIdx: number): PdfWord[] =>
-                    proseWordsCache!
+                const hasOppositeColDisplayEvidence = (wrapSide: 'after' | 'before'): boolean => {
+                  const oppositeCol: 'left' | 'right' = wrapSide === 'after' ? 'left' : 'right';
+                  const inOppCol = (midX: number): boolean => inColSide(midX, oppositeCol);
+                  const oppIsLeftTwoCol = oppositeCol === 'left';
+                  let oppObservedMinLeft = Number.POSITIVE_INFINITY;
+                  let oppProseMinLeft = Number.POSITIVE_INFINITY;
+                  let oppObservedMaxRight = Number.NEGATIVE_INFINITY;
+                  const oppLineEntries: Array<{
+                    vl: (typeof unrotVisualLines)[number];
+                    minLeft: number;
+                    maxRight: number;
+                    hasTag: boolean;
+                    isMathOnly: boolean;
+                    oppWords: PdfWord[];
+                  }> = [];
+                  for (const vl of unrotVisualLines) {
+                    const colSpans = vl.spans.filter(
+                      (sp) => sp.str.trim().length > 0 && inOppCol(sp.left + Math.max(0, sp.width) * 0.5),
+                    );
+                    if (colSpans.length === 0) continue;
+                    const oppWords = proseWordsCache!
                       .filter(
                         (w) =>
-                          w.lineIndex === lineIdx && inClickedEffectiveCol(w.left + w.width * 0.5),
+                          Math.abs(w.baselineY - vl.baselineY) <= 4 &&
+                          inOppCol(w.left + w.width * 0.5),
                       )
                       .sort((a, b) => a.left - b.left);
-                  const wordMatchesTok = (w: PdfWord, t: SourceToken): boolean =>
-                    scoreBaseTokenPair(
-                      t,
-                      w.splitJoinedNorm
-                        ? { norm: w.norm, splitJoinedNorm: w.splitJoinedNorm }
-                        : { norm: w.norm },
-                      false,
-                    ) >= 70;
-                  const clickedLineWds = wordsOnColLine(clickedProseWord.lineIndex);
-                  const clickedWordPos = clickedLineWds.indexOf(clickedProseWord);
-                  let anchorSegIdx = fullSegTokens.indexOf(bestProseTok!);
-                  if (anchorSegIdx === -1) {
-                    anchorSegIdx = fullSegTokens.findIndex(
-                      (t) =>
-                        t.startCol === bestProseTok!.startCol &&
-                        t.endCol === bestProseTok!.endCol &&
-                        t.norm === bestProseTok!.norm,
-                    );
-                  }
-                  let clickedMinSegIdx = anchorSegIdx;
-                  let clickedMaxSegIdx = anchorSegIdx;
-                  if (anchorSegIdx !== -1 && clickedWordPos !== -1) {
-                    let si = anchorSegIdx - 1;
-                    for (let wi = clickedWordPos - 1; wi >= 0 && si >= 0; wi--) {
-                      for (let look = si; look >= Math.max(0, si - 2); look--) {
-                        if (wordMatchesTok(clickedLineWds[wi], fullSegTokens[look])) {
-                          clickedMinSegIdx = look;
-                          si = look - 1;
-                          break;
-                        }
-                      }
+                    const oppMathToks = (words as PdfMathToken[])
+                      .filter(
+                        (t) =>
+                          !t.isEquationTag &&
+                          Math.abs(t.baselineY - vl.baselineY) <= 4 &&
+                          inOppCol(t.left + t.width * 0.5),
+                      )
+                      .sort((a, b) => a.left - b.left);
+                    const minLeft = Math.min(...colSpans.map((sp) => sp.left));
+                    const maxRight = Math.max(...colSpans.map((sp) => sp.left + Math.max(0, sp.width)));
+                    if (minLeft < oppObservedMinLeft) oppObservedMinLeft = minLeft;
+                    if (maxRight > oppObservedMaxRight) oppObservedMaxRight = maxRight;
+                    let strongMathSymCount = 0;
+                    let anyMathFontTok = false;
+                    for (const t of oppMathToks) {
+                      if (isStrongMathTok(t)) strongMathSymCount += 1;
+                      if (mathFontRe.test(t.fontName ?? '')) anyMathFontTok = true;
                     }
-                    si = anchorSegIdx + 1;
-                    for (
-                      let wi = clickedWordPos + 1;
-                      wi < clickedLineWds.length && si < fullSegTokens.length;
-                      wi++
-                    ) {
-                      for (let look = si; look < Math.min(fullSegTokens.length, si + 2); look++) {
-                        if (wordMatchesTok(clickedLineWds[wi], fullSegTokens[look])) {
-                          clickedMaxSegIdx = look;
-                          si = look + 1;
-                          break;
-                        }
-                      }
-                    }
-                  }
-                  const matchSeqOnSlice = (
-                    wds: ReadonlyArray<PdfWord>,
-                    segFrom: number,
-                    segTo: number,
-                  ): { count: number; firstIdx: number; lastIdx: number } => {
-                    let sPtr = Math.max(0, segFrom);
-                    const sEnd = Math.min(fullSegTokens.length, segTo);
-                    let count = 0;
-                    let firstIdx = -1;
-                    let lastIdx = -1;
-                    for (const w of wds) {
-                      for (let si = sPtr; si < sEnd; si++) {
-                        if (wordMatchesTok(w, fullSegTokens[si])) {
-                          count += 1;
-                          if (firstIdx === -1) firstIdx = si;
-                          lastIdx = si;
-                          sPtr = si + 1;
-                          break;
-                        }
-                      }
-                    }
-                    return { count, firstIdx, lastIdx };
-                  };
-                  let hasOtherWrappedProseLineFromTokLine = false;
-                  if (clickedBandIdx !== -1 && fullSegTokens.length > 0) {
-                    const clickedBaselineY = colLineBounds.get(clickedProseWord.lineIndex)!.baselineY;
-                    let prevDownY = clickedBaselineY;
-                    for (let bi = clickedBandIdx + 1; bi < clickedSideCols.length; bi++) {
-                      const [bLineIdx, bBound] = clickedSideCols[bi];
-                      const gapY = bBound.baselineY - prevDownY;
-                      if (gapY <= 4 || gapY > 22) break;
-                      if (Math.abs(bBound.minLeft - runMinLeft) > 24) break;
-                      prevDownY = bBound.baselineY;
-                      const lineWds = wordsOnColLine(bLineIdx);
-                      const segFrom = clickedMaxSegIdx !== -1 ? clickedMaxSegIdx + 1 : 0;
-                      const m = matchSeqOnSlice(lineWds, segFrom, fullSegTokens.length);
-                      const lastClicked = clickedLineWds[clickedLineWds.length - 1];
-                      const hyphenSplitJoin = Boolean(
-                        lastClicked?.endsWithHyphen &&
-                          lastClicked.splitJoinedNorm &&
-                          lineWds[0]?.splitJoinedNorm === lastClicked.splitJoinedNorm &&
-                          clickedMaxSegIdx !== -1 &&
-                          fullSegTokens[clickedMaxSegIdx] &&
-                          wordMatchesTok(lineWds[0], fullSegTokens[clickedMaxSegIdx]),
+                    let nonMathProseWordCount = 0;
+                    let mathFontWordCount = 0;
+                    for (const ow of oppWords) {
+                      const overlappingToks = oppMathToks.filter(
+                        (t) => t.left < ow.left + ow.width - 0.5 && t.left + t.width > ow.left + 0.5,
                       );
-                      if (
-                        m.count >= 2 ||
-                        hyphenSplitJoin ||
-                        (lineWds.length === 1 &&
-                          m.count === 1 &&
-                          isUnambiguousProseNorm(lineWds[0].norm) &&
-                          clickedMaxSegIdx !== -1 &&
-                          m.firstIdx === clickedMaxSegIdx + 1)
-                      ) {
-                        hasOtherWrappedProseLineFromTokLine = true;
-                        break;
+                      if (overlappingToks.some((t) => mathFontRe.test(t.fontName ?? ''))) {
+                        mathFontWordCount += 1;
+                        continue;
+                      }
+                      let prevT: PdfMathToken | undefined;
+                      let nextT: PdfMathToken | undefined;
+                      for (let ti = 0; ti < oppMathToks.length; ti++) {
+                        const st = oppMathToks[ti];
+                        if (st.left + st.width <= ow.left + 0.5) prevT = st;
+                        else if (st.left >= ow.left + ow.width - 0.5) {
+                          nextT = st;
+                          break;
+                        }
+                      }
+                      const adjStrong = Boolean(
+                        (prevT && isStrongMathTok(prevT)) || (nextT && isStrongMathTok(nextT)),
+                      );
+                      const prevIsNum = Boolean(prevT && /^\d+(?:[.,]\d+)?$/.test(prevT.norm));
+                      const isUnit =
+                        prevIsNum &&
+                        prevT &&
+                        !hasPunctBetweenTokAndWord(prevT, ow, vl.baselineY) &&
+                        (isUppercaseUnitToken(ow.text) ||
+                          LOWERCASE_UNIT_NORMS.has(ow.norm) ||
+                          hasCompoundUnitSuffix(ow, vl.baselineY));
+                      if (!adjStrong && !isUnit && isPeerProseWord(ow.norm)) {
+                        nonMathProseWordCount += 1;
                       }
                     }
-                    if (!hasOtherWrappedProseLineFromTokLine) {
-                      let prevUpY = clickedBaselineY;
-                      for (let bi = clickedBandIdx - 1; bi >= 0; bi--) {
-                        const [bLineIdx, bBound] = clickedSideCols[bi];
-                        const gapY = prevUpY - bBound.baselineY;
-                        if (gapY <= 4 || gapY > 22) break;
-                        if (Math.abs(bBound.minLeft - runMinLeft) > 24) break;
-                        prevUpY = bBound.baselineY;
-                        const lineWds = wordsOnColLine(bLineIdx);
-                        const segTo = clickedMinSegIdx !== -1 ? clickedMinSegIdx : fullSegTokens.length;
-                        const m = matchSeqOnSlice(lineWds, 0, segTo);
-                        const lastOther = lineWds[lineWds.length - 1];
-                        const hyphenSplitJoin = Boolean(
-                          lastOther?.endsWithHyphen &&
-                            lastOther.splitJoinedNorm &&
-                            clickedLineWds[0]?.splitJoinedNorm === lastOther.splitJoinedNorm &&
-                            clickedMinSegIdx !== -1 &&
-                            fullSegTokens[clickedMinSegIdx] &&
-                            wordMatchesTok(lastOther, fullSegTokens[clickedMinSegIdx]),
+                    const oppHasTaggedTok = (words as PdfMathToken[]).some(
+                      (t) =>
+                        t.isEquationTag &&
+                        Math.abs(t.baselineY - vl.baselineY) <= 4 &&
+                        inOppCol(t.left + t.width * 0.5),
+                    );
+                    const isMathOnly =
+                      (strongMathSymCount > 0 || mathFontWordCount > 0 || anyMathFontTok) &&
+                      nonMathProseWordCount === 0;
+                    if (!isMathOnly && !oppHasTaggedTok && minLeft < oppProseMinLeft) {
+                      oppProseMinLeft = minLeft;
+                    }
+                    oppLineEntries.push({
+                      vl,
+                      minLeft,
+                      maxRight,
+                      hasTag: oppHasTaggedTok,
+                      isMathOnly,
+                      oppWords,
+                    });
+                  }
+                  if (oppLineEntries.length === 0) return false;
+                  const oppColStart = !oppIsLeftTwoCol
+                    ? Math.max(
+                        proseColSplitX!,
+                        Math.min(oppObservedMinLeft, Math.max(proseColSplitX! + vw * 0.04, vw * 0.54)),
+                      )
+                    : Math.min(oppObservedMinLeft, vw * 0.12);
+                  const oppColEnd = oppIsLeftTwoCol
+                    ? Math.min(
+                        proseColSplitX!,
+                        Math.max(oppObservedMaxRight, Math.min(proseColSplitX! - vw * 0.04, vw * 0.46)),
+                      )
+                    : Math.min(vw, Math.max(proseColSplitX!, oppObservedMaxRight, vw * 0.88));
+                  const oppColSpan = Math.max(0, oppColEnd - oppColStart);
+                  const oppColMid = oppColStart + oppColSpan * 0.5;
+                  const oppProseBounds: Array<{ minLeft: number; maxRight: number; baselineY: number }> =
+                    [];
+                  for (const entry of oppLineEntries) {
+                    if (!entry.hasTag) {
+                      const nonTagSpans = entry.vl.spans.filter((sp) => {
+                        if (!sp.str.trim()) return false;
+                        if (!inOppCol(sp.left + Math.max(0, sp.width) * 0.5)) return false;
+                        return !/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(sp.str.trim());
+                      });
+                      const contentLeft =
+                        nonTagSpans.length > 0
+                          ? Math.min(...nonTagSpans.map((sp) => sp.left))
+                          : entry.minLeft;
+                      const contentRight =
+                        nonTagSpans.length > 0
+                          ? Math.max(...nonTagSpans.map((sp) => sp.left + Math.max(0, sp.width)))
+                          : entry.maxRight;
+                      entry.hasTag = entry.vl.spans.some((s) => {
+                        const trimmed = s.str.trim();
+                        if (!/^\(\d+(?:\.\d+)*[a-z]?\)$/i.test(trimmed)) return false;
+                        const sLeft = s.left;
+                        const sRight = s.left + Math.max(0, s.width);
+                        if (!inOppCol((sLeft + sRight) * 0.5)) return false;
+                        return (
+                          (sLeft >= contentRight + 24 && sRight >= oppColEnd - oppColSpan * 0.25) ||
+                          (sRight <= contentLeft - 24 && sLeft <= oppColStart + oppColSpan * 0.25)
                         );
+                      });
+                    }
+                    if (!entry.isMathOnly && !entry.hasTag) {
+                      oppProseBounds.push({
+                        minLeft: entry.minLeft,
+                        maxRight: entry.maxRight,
+                        baselineY: entry.vl.baselineY,
+                      });
+                    }
+                  }
+                  const hasOppFlushLeftPeer = (rangeMinLeft: number, excludeY: number): boolean => {
+                    for (const pb of oppProseBounds) {
+                      if (Math.abs(pb.baselineY - excludeY) <= 4) continue;
+                      if (Number.isFinite(oppProseMinLeft) && pb.minLeft - oppProseMinLeft > 45) {
+                        continue;
+                      }
+                      if (pb.minLeft <= rangeMinLeft + 4 && rangeMinLeft - pb.minLeft <= 45) {
+                        return true;
+                      }
+                    }
+                    return false;
+                  };
+                  const oppDisplayMarked = oppLineEntries.map((entry) => {
+                    const isCenteredOpp =
+                      !effectiveIsFleqn &&
+                      !hasDisplayCenteringCtx() &&
+                      !entry.isMathOnly &&
+                      !entry.hasTag &&
+                      oppColSpan >= minCenterSpan &&
+                      !(oppObservedMinLeft < entry.minLeft && entry.minLeft - oppObservedMinLeft <= 45) &&
+                      !hasOppFlushLeftPeer(entry.minLeft, entry.vl.baselineY) &&
+                      entry.minLeft - oppColStart > oppColSpan * leftClearanceFrac &&
+                      Math.abs((entry.minLeft + entry.maxRight) * 0.5 - oppColMid) <= oppColSpan * 0.18;
+                    const isDisplayLike = entry.hasTag || entry.isMathOnly || isCenteredOpp;
+                    const isProseLike =
+                      !isDisplayLike && entry.oppWords.some((w) => isPeerProseWord(w.norm));
+                    return { ...entry, isDisplayLike, isProseLike };
+                  });
+                  const betweenNorms = new Set<string>();
+                  let betweenHasOpaque = false;
+                  const addBetweenSlice = (ln: number, sCol: number, eCol: number): void => {
+                    if (eCol <= sCol) return;
+                    const segs = activeLineSegments(ln, sCol, eCol, false);
+                    for (const [a, b] of segs) {
+                      if (sliceMayContainOpaqueMacro(lines, ln, a, ln, b)) {
+                        betweenHasOpaque = true;
+                      }
+                      const segToks = tokenizeLatexLine((lines[ln - 1] ?? '').slice(a, b), ln, {
+                        includeMathSymbols: true,
+                        mathMode: false,
+                        initialInMath: false,
+                        declaredLengthMacros: effectiveDeclaredLengths,
+                      });
+                      for (const st of segToks) {
+                        if (st.kind !== 'macro' && st.norm.length > 0) {
+                          betweenNorms.add(st.norm);
+                        }
+                      }
+                    }
+                  };
+                  if (wrapSide === 'after') {
+                    const endLineInfo = displayBlockAnalysis?.byLine.get(displayBlock.endLine);
+                    const endBodySegs = endLineInfo?.segments.filter((s) => s.hasBody);
+                    const lastBodyEnd =
+                      endBodySegs && endBodySegs.length > 0
+                        ? endBodySegs[endBodySegs.length - 1].endCol
+                        : undefined;
+                    let bFromLine = displayBlock.endLine + 1;
+                    let bFromCol = 0;
+                    if (endLineInfo?.proseRanges && endLineInfo.proseRanges.length > 0) {
+                      let minTrail = Number.POSITIVE_INFINITY;
+                      for (const pr of endLineInfo.proseRanges) {
+                        if (lastBodyEnd !== undefined) {
+                          if (pr.endCol > lastBodyEnd) {
+                            minTrail = Math.min(minTrail, Math.max(pr.startCol, lastBodyEnd));
+                          }
+                        } else if (pr.startCol > 0 || displayBlock.startLine < displayBlock.endLine) {
+                          minTrail = Math.min(minTrail, pr.startCol);
+                        }
+                      }
+                      if (Number.isFinite(minTrail)) {
+                        bFromLine = displayBlock.endLine;
+                        bFromCol = minTrail;
+                      }
+                    }
+                    const bToLine = breakInfo.nearestBreak.line;
+                    const bToCol = breakInfo.nearestBreak.col;
+                    for (let ln = bFromLine; ln <= bToLine; ln++) {
+                      const raw = lines[ln - 1] ?? '';
+                      const sCol = ln === bFromLine ? Math.max(0, bFromCol) : 0;
+                      const eCol = ln === bToLine ? Math.min(raw.length, bToCol) : raw.length;
+                      addBetweenSlice(ln, sCol, eCol);
+                    }
+                  } else {
+                    const bFromLine = breakInfo.nearestBreak.endLine;
+                    const bFromCol = breakInfo.nearestBreak.endCol;
+                    const startLineInfo = displayBlockAnalysis?.byLine.get(displayBlock.startLine);
+                    const startBodySegs = startLineInfo?.segments.filter((s) => s.hasBody);
+                    const firstBodyStart =
+                      startBodySegs && startBodySegs.length > 0
+                        ? startBodySegs[0].startCol
+                        : undefined;
+                    const startRawLen = (lines[displayBlock.startLine - 1] ?? '').length;
+                    let bToLine = displayBlock.startLine - 1;
+                    let bToCol = bToLine >= 1 ? (lines[bToLine - 1] ?? '').length : 0;
+                    if (startLineInfo?.proseRanges && startLineInfo.proseRanges.length > 0) {
+                      let maxLead = -1;
+                      for (const pr of startLineInfo.proseRanges) {
+                        if (firstBodyStart !== undefined) {
+                          if (pr.startCol < firstBodyStart) {
+                            maxLead = Math.max(maxLead, Math.min(pr.endCol, firstBodyStart));
+                          }
+                        } else if (pr.endCol < startRawLen || displayBlock.startLine < displayBlock.endLine) {
+                          maxLead = Math.max(maxLead, pr.endCol);
+                        }
+                      }
+                      if (maxLead >= 0) {
+                        bToLine = displayBlock.startLine;
+                        bToCol = maxLead;
+                      }
+                    }
+                    for (let ln = bFromLine; ln <= bToLine; ln++) {
+                      const raw = lines[ln - 1] ?? '';
+                      const sCol = ln === bFromLine ? Math.max(0, bFromCol) : 0;
+                      const eCol = ln === bToLine ? Math.min(raw.length, bToCol) : raw.length;
+                      addBetweenSlice(ln, sCol, eCol);
+                    }
+                  }
+                  const validOppDisplayVls: Array<(typeof unrotVisualLines)[number]> = [];
+                  for (const item of oppDisplayMarked) {
+                    if (!item.isDisplayLike) continue;
+                    let invalidBoundary = false;
+                    if (!betweenHasOpaque) {
+                      for (const other of oppDisplayMarked) {
+                        if (!other.isProseLike) continue;
+                        const onBreakSide =
+                          wrapSide === 'after'
+                            ? other.vl.baselineY > item.vl.baselineY + 4
+                            : other.vl.baselineY < item.vl.baselineY - 4;
+                        if (!onBreakSide) continue;
                         if (
-                          m.count >= 2 ||
-                          hyphenSplitJoin ||
-                          (lineWds.length === 1 &&
-                            m.count === 1 &&
-                            isUnambiguousProseNorm(lineWds[0].norm) &&
-                            clickedMinSegIdx !== -1 &&
-                            m.lastIdx === clickedMinSegIdx - 1)
+                          betweenNorms.size === 0 ||
+                          !other.oppWords.some((w) => betweenNorms.has(w.norm))
                         ) {
-                          hasOtherWrappedProseLineFromTokLine = true;
+                          invalidBoundary = true;
                           break;
                         }
                       }
                     }
+                    if (!invalidBoundary) {
+                      validOppDisplayVls.push(item.vl);
+                    }
                   }
-                  if (!hasOtherWrappedProseLineFromTokLine) {
-                    return false;
-                  }
+                  return hasUnexplainedDisplayVisualLines(validOppDisplayVls, wrapSide, inOppCol, true);
+                };
+
+                if (!flushLeftRulesOutCenteredDisplay && !hasOppositeColDisplayEvidence(side)) {
+                  return false;
                 }
 
                 if (
@@ -17505,588 +18972,9 @@ export function refineInverseSyncTarget(
                       vl.baselineY,
                     );
                   });
-                  if (formulaSideDisplayVls.length > 0) {
-                    const seenOtherBlocks = new Set<string>();
-                    const nearbyOtherDisplays: Array<{
-                      startLine: number;
-                      endLine: number;
-                      rows: Array<{
-                        norms: Set<string>;
-                        isOpaque: boolean;
-                        sharedLineUncertain: boolean;
-                      }>;
-                    }> = [];
-                    const hasCertainStrictBreakBetweenLines = (
-                      aEndLine: number,
-                      bStartLine: number,
-                    ): boolean =>
-                      docMeta.breaks.some(
-                        (brk) =>
-                          brk.certain &&
-                          isStrictBreak(brk) &&
-                          brk.line > aEndLine &&
-                          brk.endLine < bStartLine,
-                      );
-                    const collectOtherDisplayBlock = (
-                      ob: NonNullable<ReturnType<typeof findEnclosingDisplayMathBlock>>,
-                    ): void => {
-                      const obAnalysis = analyzeDisplayMathBlock(lines, ob.startLine, ob.endLine, {
-                        envName: ob.envName,
-                        declaredLengthMacros: effectiveDeclaredLengths,
-                      });
-                      let obHasBodyLineInPageSet = false;
-                      if (pageLineSet !== null) {
-                        for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
-                          if (!obAnalysis.byLine.get(ol)?.isNonBody && pageLineSet.has(ol)) {
-                            obHasBodyLineInPageSet = true;
-                            break;
-                          }
-                        }
-                      }
-                      const rowAppearsOnPage = (rowLines: ReadonlyArray<number>): boolean => {
-                        if (rowLines.length === 0) return true;
-                        let sawKnown = false;
-                        for (const l of rowLines) {
-                          const lp = getPagesForLine(l);
-                          if (lp !== null && lp.length > 0) {
-                            sawKnown = true;
-                            if (lp.includes(P)) return true;
-                          }
-                        }
-                        if (sawKnown) return false;
-                        if (pageLineSet !== null && obHasBodyLineInPageSet) {
-                          return rowLines.some((l) => pageLineSet.has(l));
-                        }
-                        return true;
-                      };
-                      const rawRows: Array<{
-                        norms: Set<string>;
-                        lines: number[];
-                        isOpaque: boolean;
-                      }> = [];
-                      const rows: Array<{
-                        norms: Set<string>;
-                        isOpaque: boolean;
-                        sharedLineUncertain: boolean;
-                      }> = [];
-                      let curRowNorms = new Set<string>();
-                      let curRowLines = new Set<number>();
-                      let curRowUnknown = false;
-                      let curRowOpaque = false;
-                      let curRowHasBody = false;
-                      let sawAnyBodyRow = false;
-                      const finalizeRow = (): void => {
-                        if (!curRowHasBody && curRowNorms.size === 0 && !curRowUnknown && !curRowOpaque) {
-                          curRowLines = new Set<number>();
-                          return;
-                        }
-                        sawAnyBodyRow = true;
-                        const isOpaque = curRowUnknown || curRowOpaque || curRowNorms.size === 0;
-                        rawRows.push({
-                          norms: curRowNorms,
-                          lines: Array.from(curRowLines),
-                          isOpaque,
-                        });
-                        curRowNorms = new Set<string>();
-                        curRowLines = new Set<number>();
-                        curRowUnknown = false;
-                        curRowOpaque = false;
-                        curRowHasBody = false;
-                      };
-                      const processSlice = (
-                        ln: number,
-                        rawSliceText: string,
-                        maskSliceText: string,
-                        sCol: number,
-                        eCol: number,
-                      ): void => {
-                        curRowHasBody = true;
-                        curRowLines.add(ln);
-                        const segToks = tokenizeLatexLine(maskSliceText, ln, {
-                          includeMathSymbols: true,
-                          mathMode: true,
-                          initialInMath: true,
-                          declaredLengthMacros: effectiveDeclaredLengths,
-                          onUnknownMathMacro: () => {
-                            curRowUnknown = true;
-                          },
-                        });
-                        if (sliceMayContainOpaqueMacro(lines, ln, sCol, ln, eCol)) {
-                          curRowOpaque = true;
-                        }
-                        for (const ot of segToks) {
-                          if (ot.kind !== 'macro' && ot.norm.length > 0) {
-                            curRowNorms.add(ot.norm);
-                          }
-                        }
-                        void rawSliceText;
-                      };
-                      for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
-                        const olInfo = obAnalysis.byLine.get(ol);
-                        if (olInfo?.isNonBody) continue;
-                        const olRaw = lines[ol - 1] ?? '';
-                        const olMask = olInfo?.maskedText ?? olRaw;
-                        const olSegs = olInfo?.segments ?? [];
-                        if (olSegs.length > 0) {
-                          for (const seg of olSegs) {
-                            if (seg.hasBody) {
-                              processSlice(
-                                ol,
-                                olRaw.slice(seg.startCol, seg.endCol),
-                                olMask.slice(seg.startCol, seg.endCol),
-                                seg.startCol,
-                                seg.endCol,
-                              );
-                            }
-                            if (seg.endedByBreak) {
-                              finalizeRow();
-                            }
-                          }
-                        } else {
-                          processSlice(ol, olRaw, olMask, 0, olRaw.length);
-                          if (olInfo?.endsRow) {
-                            finalizeRow();
-                          }
-                        }
-                      }
-                      finalizeRow();
-                      const rowsByLine = new Map<number, number[]>();
-                      for (let ri = 0; ri < rawRows.length; ri++) {
-                        for (const ln of rawRows[ri].lines) {
-                          let arr = rowsByLine.get(ln);
-                          if (!arr) {
-                            arr = [];
-                            rowsByLine.set(ln, arr);
-                          }
-                          arr.push(ri);
-                        }
-                      }
-                      const hasRenderableSliceOnLine = (
-                        ol: number,
-                        sCol: number,
-                        eCol: number,
-                      ): boolean => {
-                        const segs = activeLineSegments(ol, sCol, eCol, true);
-                        for (const [a, b] of segs) {
-                          const sl = (lines[ol - 1] ?? '').slice(a, b);
-                          if (!sl.trim()) continue;
-                          if (hasInlineMathSyntax(sl) || /\\\[|\$\$|\\begin\{/.test(sl)) {
-                            return true;
-                          }
-                          if (sliceMayContainOpaqueMacro(lines, ol, a, ol, b)) {
-                            return true;
-                          }
-                          const toks = tokenizeLatexLine(sl, ol, {
-                            includeMathSymbols: true,
-                            mathMode: false,
-                            initialInMath: false,
-                            declaredLengthMacros: effectiveDeclaredLengths,
-                          });
-                          if (toks.some((t) => t.kind !== 'macro' && t.norm.length > 0)) {
-                            return true;
-                          }
-                        }
-                        return false;
-                      };
-                      const lineExternalContent = new Map<
-                        number,
-                        { before: boolean; after: boolean }
-                      >();
-                      for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
-                        const olInfo = obAnalysis.byLine.get(ol);
-                        if (!olInfo?.proseRanges || olInfo.proseRanges.length === 0) continue;
-                        const firstBodyStart =
-                          olInfo.segments.find((s) => s.hasBody)?.startCol ??
-                          olInfo.segments[0]?.startCol;
-                        const lastBodyEnd =
-                          [...olInfo.segments].reverse().find((s) => s.hasBody)?.endCol ??
-                          olInfo.segments[olInfo.segments.length - 1]?.endCol;
-                        let before = false;
-                        let after = false;
-                        for (const pr of olInfo.proseRanges) {
-                          if (!hasRenderableSliceOnLine(ol, pr.startCol, pr.endCol)) continue;
-                          if (
-                            pr.startCol === 0 &&
-                            (firstBodyStart === undefined || pr.endCol <= firstBodyStart)
-                          ) {
-                            before = true;
-                          } else if (lastBodyEnd === undefined || pr.startCol >= lastBodyEnd) {
-                            after = true;
-                          }
-                        }
-                        if (before || after) {
-                          lineExternalContent.set(ol, { before, after });
-                        }
-                      }
-                      for (let ri = 0; ri < rawRows.length; ri++) {
-                        const row = rawRows[ri];
-                        if (!rowAppearsOnPage(row.lines)) continue;
-                        let sawExclusiveKnown = false;
-                        let anyExclusiveHasP = false;
-                        let anyExclusiveLacksP = false;
-                        let anyLineLacksP = false;
-                        let anyLineWithPIsExclusive = false;
-                        let rowHasAnyKnownPage = false;
-                        let rowHasSharedLineInPageSet = false;
-                        let rowHasExclusiveLineInPageSet = false;
-                        let rowHasLineOutsidePageSet = false;
-                        for (const ol of row.lines) {
-                          const isExclusive = (rowsByLine.get(ol)?.length ?? 0) === 1;
-                          const lp = getPagesForLine(ol);
-                          if (lp !== null && lp.length > 0) {
-                            rowHasAnyKnownPage = true;
-                            const hasP = lp.includes(P);
-                            if (!hasP) {
-                              anyLineLacksP = true;
-                            } else if (isExclusive) {
-                              anyLineWithPIsExclusive = true;
-                            }
-                            if (isExclusive) {
-                              sawExclusiveKnown = true;
-                              if (hasP) anyExclusiveHasP = true;
-                              else anyExclusiveLacksP = true;
-                            }
-                          }
-                          if (pageLineSet !== null && obHasBodyLineInPageSet) {
-                            if (pageLineSet.has(ol)) {
-                              if (isExclusive) rowHasExclusiveLineInPageSet = true;
-                              else rowHasSharedLineInPageSet = true;
-                            } else {
-                              rowHasLineOutsidePageSet = true;
-                            }
-                          }
-                        }
-                        if (sawExclusiveKnown && !anyExclusiveHasP) {
-                          continue;
-                        }
-                        let sharedLineUncertain =
-                          anyExclusiveLacksP || (anyLineLacksP && !anyLineWithPIsExclusive);
-                        let excludedByLineMapping = false;
-                        for (const ol of row.lines) {
-                          const lp = getPagesForLine(ol);
-                          const lineRowIdxs = rowsByLine.get(ol) ?? [];
-                          if (
-                            lp !== null &&
-                            lp.length >= 2 &&
-                            lp.includes(P) &&
-                            lineRowIdxs.length >= 2
-                          ) {
-                            const posInLine = lineRowIdxs.indexOf(ri);
-                            const pagesBeforeP = lp.filter((p) => p < P).length;
-                            const pagesAfterP = lp.filter((p) => p > P).length;
-                            const ext = lineExternalContent.get(ol);
-                            const attrPagesBeforeP = ext?.before ? 0 : pagesBeforeP;
-                            const attrPagesAfterP = ext?.after ? 0 : pagesAfterP;
-                            if (
-                              attrPagesBeforeP + attrPagesAfterP > 0 &&
-                              attrPagesBeforeP + attrPagesAfterP < lineRowIdxs.length
-                            ) {
-                              if (
-                                posInLine < attrPagesBeforeP ||
-                                posInLine > lineRowIdxs.length - 1 - attrPagesAfterP
-                              ) {
-                                excludedByLineMapping = true;
-                                break;
-                              }
-                              if (
-                                lineRowIdxs.length - attrPagesBeforeP - attrPagesAfterP >= 2 ||
-                                (ext?.before && pagesBeforeP > 0) ||
-                                (ext?.after && pagesAfterP > 0)
-                              ) {
-                                sharedLineUncertain = true;
-                              }
-                            } else {
-                              sharedLineUncertain = true;
-                            }
-                          }
-                        }
-                        if (excludedByLineMapping) {
-                          continue;
-                        }
-                        if (
-                          !rowHasAnyKnownPage &&
-                          pageLineSet !== null &&
-                          obHasBodyLineInPageSet &&
-                          rowHasSharedLineInPageSet &&
-                          !rowHasExclusiveLineInPageSet &&
-                          rowHasLineOutsidePageSet
-                        ) {
-                          sharedLineUncertain = true;
-                        }
-                        rows.push({
-                          norms: row.norms,
-                          isOpaque: row.isOpaque,
-                          sharedLineUncertain,
-                        });
-                      }
-                      if (!sawAnyBodyRow && rows.length === 0) {
-                        rows.push({
-                          norms: new Set<string>(),
-                          isOpaque: true,
-                          sharedLineUncertain: false,
-                        });
-                      }
-                      if (rows.length === 0) {
-                        return;
-                      }
-                      nearbyOtherDisplays.push({
-                        startLine: ob.startLine,
-                        endLine: ob.endLine,
-                        rows,
-                      });
-                    };
-                    const minScanLine = Math.max(1, displayBlock.startLine - 30);
-                    const maxScanLine = Math.min(lineCount, displayBlock.endLine + 30);
-                    const obAppearsOnPage = (startLn: number, endLn: number): boolean => {
-                      let sawKnown = false;
-                      for (let l = startLn; l <= endLn; l++) {
-                        const lp = getPagesForLine(l);
-                        if (lp !== null && lp.length > 0) {
-                          sawKnown = true;
-                          if (lp.includes(P)) return true;
-                        }
-                      }
-                      if (sawKnown) return false;
-                      if (pageLineSet !== null) {
-                        for (let l = startLn; l <= endLn; l++) {
-                          if (pageLineSet.has(l)) return true;
-                        }
-                        return false;
-                      }
-                      return true;
-                    };
-                    if (breakInfo.side === 'after') {
-                      for (let ln = displayBlock.startLine - 1; ln >= minScanLine; ln--) {
-                        if (hasCertainStrictBreakBetweenLines(ln, displayBlock.startLine)) {
-                          break;
-                        }
-                        const ob = findDisplayMathBlockInList(allDisplayBlocks, ln);
-                        if (
-                          !ob ||
-                          (ob.startLine === displayBlock.startLine &&
-                            ob.endLine === displayBlock.endLine)
-                        ) {
-                          continue;
-                        }
-                        const key = `${ob.startLine}:${ob.endLine}`;
-                        if (seenOtherBlocks.has(key)) {
-                          ln = Math.min(ln, ob.startLine);
-                          continue;
-                        }
-                        seenOtherBlocks.add(key);
-                        ln = Math.min(ln, ob.startLine);
-                        if (hasCertainStrictBreakBetweenLines(ob.endLine, displayBlock.startLine)) {
-                          break;
-                        }
-                        if (!obAppearsOnPage(ob.startLine, ob.endLine)) {
-                          continue;
-                        }
-                        collectOtherDisplayBlock(ob);
-                      }
-                    } else {
-                      for (let ln = displayBlock.endLine + 1; ln <= maxScanLine; ln++) {
-                        if (hasCertainStrictBreakBetweenLines(displayBlock.endLine, ln)) {
-                          break;
-                        }
-                        const ob = findDisplayMathBlockInList(allDisplayBlocks, ln);
-                        if (
-                          !ob ||
-                          (ob.startLine === displayBlock.startLine &&
-                            ob.endLine === displayBlock.endLine)
-                        ) {
-                          continue;
-                        }
-                        const key = `${ob.startLine}:${ob.endLine}`;
-                        if (seenOtherBlocks.has(key)) {
-                          ln = Math.max(ln, ob.endLine);
-                          continue;
-                        }
-                        seenOtherBlocks.add(key);
-                        ln = Math.max(ln, ob.endLine);
-                        if (hasCertainStrictBreakBetweenLines(displayBlock.endLine, ob.startLine)) {
-                          break;
-                        }
-                        if (!obAppearsOnPage(ob.startLine, ob.endLine)) {
-                          continue;
-                        }
-                        collectOtherDisplayBlock(ob);
-                      }
-                    }
-                    if (opts?.pageDisplayLines) {
-                      for (const pdl of opts.pageDisplayLines) {
-                        const onSameFormulaSide =
-                          breakInfo.side === 'after'
-                            ? pdl < displayBlock.startLine
-                            : pdl > displayBlock.endLine;
-                        if (!onSameFormulaSide) continue;
-                        const pOb = findDisplayMathBlockInList(allDisplayBlocks, pdl);
-                        if (!pOb) continue;
-                        if (
-                          pOb.startLine === displayBlock.startLine &&
-                          pOb.endLine === displayBlock.endLine
-                        ) {
-                          continue;
-                        }
-                        const pKey = `${pOb.startLine}:${pOb.endLine}`;
-                        if (seenOtherBlocks.has(pKey)) continue;
-                        if (
-                          breakInfo.side === 'after'
-                            ? hasCertainStrictBreakBetweenLines(pOb.endLine, displayBlock.startLine)
-                            : hasCertainStrictBreakBetweenLines(displayBlock.endLine, pOb.startLine)
-                        ) {
-                          continue;
-                        }
-                        seenOtherBlocks.add(pKey);
-                        collectOtherDisplayBlock(pOb);
-                      }
-                    }
-                    nearbyOtherDisplays.sort((a, b) => a.startLine - b.startLine);
-                    const otherRows: Array<{
-                      blockIdx: number;
-                      norms: Set<string>;
-                      isOpaque: boolean;
-                      sharedLineUncertain: boolean;
-                    }> = [];
-                    for (let bi = 0; bi < nearbyOtherDisplays.length; bi++) {
-                      for (const row of nearbyOtherDisplays[bi].rows) {
-                        otherRows.push({
-                          blockIdx: bi,
-                          norms: row.norms,
-                          isOpaque: row.isOpaque,
-                          sharedLineUncertain: row.sharedLineUncertain,
-                        });
-                      }
-                    }
-                    const vlEntries = formulaSideDisplayVls
-                      .map((vl) => {
-                        const vlNorms: string[] = [];
-                        for (const mt of words as PdfMathToken[]) {
-                          if (
-                            !mt.isEquationTag &&
-                            Math.abs(mt.baselineY - vl.baselineY) <= 4 &&
-                            inClickedEffectiveCol(mt.left + mt.width * 0.5) &&
-                            mt.norm.length > 0
-                          ) {
-                            vlNorms.push(mt.norm);
-                          }
-                        }
-                        return { vl, norms: vlNorms, explained: false };
-                      })
-                      .sort((a, b) => a.vl.baselineY - b.vl.baselineY);
-                    const usedRowIndices = new Set<number>();
-                    const matchedRowVisualsByBlock = new Map<
-                      number,
-                      Array<{ baselineY: number; norms: Set<string> }>
-                    >();
-                    const canMatchSharedUncertainRow = (
-                      ri: number,
-                      vlIdx: number,
-                      direction: 1 | -1,
-                    ): boolean => {
-                      const rowBlockIdx = otherRows[ri].blockIdx;
-                      const remNonOpaqueRows: number[] = [];
-                      for (
-                        let rj = ri + direction;
-                        rj >= 0 && rj < otherRows.length && otherRows[rj].blockIdx === rowBlockIdx;
-                        rj += direction
-                      ) {
-                        if (!otherRows[rj].isOpaque) {
-                          remNonOpaqueRows.push(rj);
-                        }
-                      }
-                      if (remNonOpaqueRows.length === 0) return true;
-                      let curVi = vlIdx + direction;
-                      for (const rj of remNonOpaqueRows) {
-                        let matched = false;
-                        while (curVi >= 0 && curVi < vlEntries.length) {
-                          const ve = vlEntries[curVi];
-                          curVi += direction;
-                          if (
-                            ve.norms.length > 0 &&
-                            ve.norms.every((n) => otherRows[rj].norms.has(n))
-                          ) {
-                            matched = true;
-                            break;
-                          }
-                        }
-                        if (!matched) return false;
-                      }
-                      return true;
-                    };
-                    const tryMatchEntryToRow = (vi: number, ri: number): void => {
-                      const entry = vlEntries[vi];
-                      const row = otherRows[ri];
-                      usedRowIndices.add(ri);
-                      entry.explained = true;
-                      let list = matchedRowVisualsByBlock.get(row.blockIdx);
-                      if (!list) {
-                        list = [];
-                        matchedRowVisualsByBlock.set(row.blockIdx, list);
-                      }
-                      list.push({ baselineY: entry.vl.baselineY, norms: row.norms });
-                    };
-                    if (breakInfo.side === 'after') {
-                      let minRowIdx = 0;
-                      for (let vi = 0; vi < vlEntries.length; vi++) {
-                        const entry = vlEntries[vi];
-                        if (entry.norms.length === 0) continue;
-                        for (let ri = minRowIdx; ri < otherRows.length; ri++) {
-                          const row = otherRows[ri];
-                          if (
-                            !usedRowIndices.has(ri) &&
-                            !row.isOpaque &&
-                            entry.norms.every((n) => row.norms.has(n)) &&
-                            (!row.sharedLineUncertain || canMatchSharedUncertainRow(ri, vi, 1))
-                          ) {
-                            tryMatchEntryToRow(vi, ri);
-                            minRowIdx = ri + 1;
-                            break;
-                          }
-                        }
-                      }
-                    } else {
-                      let maxRowIdx = otherRows.length - 1;
-                      for (let vi = vlEntries.length - 1; vi >= 0; vi--) {
-                        const entry = vlEntries[vi];
-                        if (entry.norms.length === 0) continue;
-                        for (let ri = maxRowIdx; ri >= 0; ri--) {
-                          const row = otherRows[ri];
-                          if (
-                            !usedRowIndices.has(ri) &&
-                            !row.isOpaque &&
-                            entry.norms.every((n) => row.norms.has(n)) &&
-                            (!row.sharedLineUncertain || canMatchSharedUncertainRow(ri, vi, -1))
-                          ) {
-                            tryMatchEntryToRow(vi, ri);
-                            maxRowIdx = ri - 1;
-                            break;
-                          }
-                        }
-                      }
-                    }
-                    for (const entry of vlEntries) {
-                      if (entry.explained || entry.norms.length === 0) continue;
-                      for (const rowList of matchedRowVisualsByBlock.values()) {
-                        const matchedRow = rowList.find(
-                          (mv) =>
-                            Math.abs(mv.baselineY - entry.vl.baselineY) <= 16 &&
-                            entry.norms.every((n) => mv.norms.has(n)),
-                        );
-                        if (matchedRow) {
-                          entry.explained = true;
-                          rowList.push({ baselineY: entry.vl.baselineY, norms: matchedRow.norms });
-                          break;
-                        }
-                      }
-                    }
-                    const opaqueRowBudget = otherRows.filter((r) => r.isOpaque).length;
-                    const unexplainedEntries = vlEntries.filter(
-                      (entry) =>
-                        !entry.explained &&
-                        !(entry.norms.length === 0 && nearbyOtherDisplays.length > 0),
-                    );
-                    hasSamePageFormulaSideEvidence = unexplainedEntries.length > opaqueRowBudget;
-                    }
+                  if (hasUnexplainedDisplayVisualLines(formulaSideDisplayVls, breakInfo.side, inClickedEffectiveCol, false)) {
+                    hasSamePageFormulaSideEvidence = true;
+                  }
                   }
                 }
                 if (!hasSamePageFormulaSideEvidence) {
