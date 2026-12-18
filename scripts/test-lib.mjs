@@ -12094,3 +12094,233 @@ test('synctex-text: Round-22 review fixes (#1, #2, #3, #4)', () => {
   );
   assert.equal(globalWithBraceLetDeclared.has('rowgap'), true);
 });
+
+test('synctex-text: Round-23 review fixes (#1, #2, #3, #4)', () => {
+  // #1: Off-page row (line 4) cannot count toward page-constrained [2, 3] threshold
+  const threeRowPartialSrcR23 = [
+    '\\begin{align}',
+    '  \\opaqueMacro \\\\',
+    '  c &= d \\\\',
+    '  c &= e',
+    '\\end{align}',
+  ].join('\n');
+  const partialOppPageR23 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = d', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = e', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invPartialConstrained = refineInverseSyncTarget(
+    partialOppPageR23,
+    278,
+    105,
+    threeRowPartialSrcR23,
+    2,
+    { pageDisplayLines: [2, 3] },
+  );
+  assert.equal(invPartialConstrained.matchQuality, 'context');
+
+  const threeRowFullSrcR23 = [
+    '\\begin{align}',
+    '  a &= b \\\\',
+    '  c &= d \\\\',
+    '  c &= e',
+    '\\end{align}',
+  ].join('\n');
+  const onPageTwoConstrainedPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'a = b', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = d', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invConstrainedFullExact = refineInverseSyncTarget(
+    onPageTwoConstrainedPage,
+    278,
+    105,
+    threeRowFullSrcR23,
+    2,
+    { pageDisplayLines: [2, 3] },
+  );
+  assert.equal(invConstrainedFullExact.line, 2);
+  assert.equal(invConstrainedFullExact.matchQuality, 'exact');
+
+  // #2: getSyncTexLineRectsOnPage filters by page before selectHighlightNodes
+  const sp = (pts) => Math.round(pts * 65781.76);
+  const mixedNodeSample = [
+    'SyncTeX Version:1',
+    'Input:1:/work/main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '{1',
+    `(1,10:${sp(72)},${sp(100)}:${sp(40)},${sp(10)},0`,
+    `x1,10:${sp(72)},=`,
+    ')',
+    '}1',
+    '{2',
+    `(1,10:${sp(80)},${sp(100)}:${sp(40)},${sp(10)},0`,
+    ')',
+    '}2',
+    'Postamble:',
+    'Count:3',
+  ].join('\n');
+  const mixedIdx = parseSyncTex(mixedNodeSample, '');
+  assert.ok(mixedIdx !== null);
+  const p1Rects = getSyncTexLineRectsOnPage(mixedIdx, 'main.tex', 10, 1);
+  const p2Rects = getSyncTexLineRectsOnPage(mixedIdx, 'main.tex', 10, 2);
+  assert.equal(p1Rects.length, 1);
+  assert.equal(p2Rects.length, 1);
+  assert.ok(Math.abs(p1Rects[0].left - 72) < 5);
+  assert.ok(Math.abs(p2Rects[0].left - 80) < 5);
+
+  // #3: Opaque fleqn \text{Done.} at bottom of page when prose wraps to next page downgrades to context
+  const opaqueFleqnWrapSrc = '\\[\\opaqueMacro\\] Done.';
+  const bottomFormulaOnlyPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: 'Done.', left: 72, top: 740, width: 26, height: 10, baselineY: 748, hasEOL: true }],
+  };
+  const invBottomNoRects = refineInverseSyncTarget(
+    bottomFormulaOnlyPage,
+    85,
+    745,
+    opaqueFleqnWrapSrc,
+    1,
+  );
+  assert.notEqual(invBottomNoRects.matchQuality, 'exact');
+
+  const invBottomWithRects = refineInverseSyncTarget(
+    bottomFormulaOnlyPage,
+    85,
+    745,
+    opaqueFleqnWrapSrc,
+    1,
+    { syncTexLineRects: [{ left: 70, top: 739, width: 30, height: 12 }] },
+  );
+  assert.notEqual(invBottomWithRects.matchQuality, 'exact');
+
+  const bottomWithEarlierEqPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b', left: 72, top: 710, width: 28, height: 10, baselineY: 718, hasEOL: true },
+      { str: 'Done.', left: 72, top: 740, width: 26, height: 10, baselineY: 748, hasEOL: true },
+    ],
+  };
+  const invBottomEarlierEqOnlyRect = refineInverseSyncTarget(
+    bottomWithEarlierEqPage,
+    85,
+    745,
+    opaqueFleqnWrapSrc,
+    1,
+    { syncTexLineRects: [{ left: 70, top: 739, width: 30, height: 12 }] },
+  );
+  assert.notEqual(invBottomEarlierEqOnlyRect.matchQuality, 'exact');
+
+  // Control: non-opaque display split across page break stays exact for single prose Done.
+  const nonOpaqueWrapSrc = '\\[x = 1\\] Done.';
+  const invNonOpaqueSplit = refineInverseSyncTarget(
+    {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [{ str: 'Done.', left: 72, top: 72, width: 26, height: 10, baselineY: 80, hasEOL: true }],
+    },
+    85,
+    77,
+    nonOpaqueWrapSrc,
+    1,
+  );
+  assert.equal(invNonOpaqueSplit.line, 1);
+  assert.equal(nonOpaqueWrapSrc.slice(invNonOpaqueSplit.fromCol, invNonOpaqueSplit.toCol), 'Done');
+  assert.equal(invNonOpaqueSplit.matchQuality, 'exact');
+
+  // #4: TeX opening quotes (`{quoted}' / ``{quoted}'') do not skip group brace,
+  // while character-code contexts (\catcode`{=1 / \chardef\lb=`{ / \ifnum`{=123) still skip `{
+  const mathTargetR23 = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const twoOnlyPageR23 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  for (const quotePrefix of ["`{quoted}'", "``{quoted}''"]) {
+    const quotedGroupDeclared = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            `{ ${quotePrefix} \\drafttrue }`,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR23,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(quotedGroupDeclared.has('rowgap'), true, `quotePrefix=${quotePrefix}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR23, 244, 105, mathTargetR23.text, 2, {
+        declaredLengthMacros: quotedGroupDeclared,
+      }).matchQuality,
+      'exact',
+      `quotePrefix=${quotePrefix}`,
+    );
+  }
+
+  for (const charcodeExpr of [
+    '\\begingroup \\catcode`{=1 \\drafttrue \\endgroup',
+    '\\begingroup \\chardef\\lb=`{ \\drafttrue \\endgroup',
+    '\\begingroup \\ifnum`{=123 \\drafttrue \\fi \\endgroup',
+  ]) {
+    const charcodeDeclared = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            charcodeExpr,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR23,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(charcodeDeclared.has('rowgap'), true, `charcodeExpr=${charcodeExpr}`);
+  }
+});

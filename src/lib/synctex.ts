@@ -1246,9 +1246,11 @@ export function getSyncTexLineRectsOnPage(
   if (!resolvedFile) return [];
   const rawNodes = index.byFileLine.get(resolvedFile)?.get(Math.floor(line));
   if (!rawNodes || rawNodes.length === 0) return [];
-  const onPage = selectHighlightNodes(rawNodes).filter((n) => n.page === page);
-  if (onPage.length === 0) return [];
-  return mergeLineRects(onPage);
+  const pageNodes = rawNodes.filter((n) => n.page === page);
+  if (pageNodes.length === 0) return [];
+  const selected = selectHighlightNodes(pageNodes);
+  if (selected.length === 0) return [];
+  return mergeLineRects(selected);
 }
 
 export interface ForwardRangeOptions {

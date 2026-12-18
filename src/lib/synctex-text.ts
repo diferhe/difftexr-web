@@ -1605,6 +1605,20 @@ interface TexGroupUndoFrame {
   setterUndo: Map<string, { flag: string; value: 'true' | 'false' } | undefined>;
 }
 
+const TEX_CHARCODE_PREFIX_CMDS = new Set([
+  'catcode',
+  'mathcode',
+  'delcode',
+  'sfcode',
+  'lccode',
+  'uccode',
+  'char',
+  'number',
+  'ifnum',
+  'ifcase',
+  'numexpr',
+]);
+
 function scanLengthDeclarationsCore(
   linesOrText: string | ReadonlyArray<string>,
   maxLine: number | undefined,
@@ -1631,6 +1645,7 @@ function scanLengthDeclarationsCore(
   let letSawEq = false;
   let pendingGlobal = false;
   let letIsGlobal = false;
+  let charCodeCtx: 'none' | 'direct' | 'afterDefTarget' = 'none';
   let pendingInclude: PendingIncludeState | null = null;
   let activeVerbatimEnv: string | null = null;
   const condStack: TexCondValue[] = [];
@@ -1712,6 +1727,7 @@ function scanLengthDeclarationsCore(
     if (
       state === 'idle' &&
       !pendingGlobal &&
+      charCodeCtx === 'none' &&
       pendingInclude === null &&
       condStack.length === 0
     ) {
@@ -1751,6 +1767,7 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
+        charCodeCtx = 'none';
         pendingInclude = null;
         pos = verbEnd;
         continue;
@@ -2028,16 +2045,19 @@ function scanLengthDeclarationsCore(
 
       if (ch !== '\\') {
         if (
+          charCodeCtx === 'direct' &&
           ch === '`' &&
           pos + 1 < end &&
           (rawLine[pos + 1] === '{' || rawLine[pos + 1] === '}')
         ) {
           pendingGlobal = false;
+          charCodeCtx = 'none';
           pos += 2;
           continue;
         }
         if (ch === '{') {
           pendingGlobal = false;
+          charCodeCtx = 'none';
           if (!isSkipping()) {
             groupStack.push({ kind: 'brace', condUndo: new Map(), setterUndo: new Map() });
           }
@@ -2046,6 +2066,7 @@ function scanLengthDeclarationsCore(
         }
         if (ch === '}') {
           pendingGlobal = false;
+          charCodeCtx = 'none';
           if (!isSkipping()) {
             popGroup('brace');
           }
@@ -2054,17 +2075,22 @@ function scanLengthDeclarationsCore(
         }
         if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
           pendingGlobal = false;
+          if (!(charCodeCtx === 'direct' && ch === '=')) {
+            charCodeCtx = 'none';
+          }
         }
         pos += 1;
         continue;
       }
       if (pos + 1 >= end) {
         pendingGlobal = false;
+        charCodeCtx = 'none';
         pos += 1;
         continue;
       }
       if (!isAsciiLetter(rawLine[pos + 1]) && rawLine[pos + 1] !== '@') {
         pendingGlobal = false;
+        charCodeCtx = 'none';
         pos += 2;
         continue;
       }
@@ -2079,6 +2105,7 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
+        charCodeCtx = 'none';
         pendingInclude = null;
         condStack.push('false');
         pos = cmdEnd;
@@ -2090,6 +2117,7 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
+        charCodeCtx = 'none';
         pendingInclude = null;
         condStack.push('true');
         pos = cmdEnd;
@@ -2107,6 +2135,7 @@ function scanLengthDeclarationsCore(
           letSawEq = false;
           pendingInclude = null;
         }
+        charCodeCtx = !isSkipping() && (cmd === 'ifnum' || cmd === 'ifcase') ? 'direct' : 'none';
         condStack.push(knownCondVal);
         pos = cmdEnd;
         continue;
@@ -2117,6 +2146,7 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
+        charCodeCtx = 'none';
         pendingInclude = null;
         if (condStack.length > 0) {
           const top = condStack[condStack.length - 1];
@@ -2132,6 +2162,7 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
+        charCodeCtx = 'none';
         pendingInclude = null;
         if (condStack.length > 0) {
           condStack.pop();
@@ -2144,6 +2175,26 @@ function scanLengthDeclarationsCore(
         pos = cmdEnd;
         continue;
       }
+
+      if (charCodeCtx === 'afterDefTarget') {
+        charCodeCtx = 'direct';
+        pendingGlobal = false;
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'chardef' || cmd === 'mathchardef') {
+        pendingGlobal = false;
+        charCodeCtx = 'afterDefTarget';
+        pos = cmdEnd;
+        continue;
+      }
+      if (TEX_CHARCODE_PREFIX_CMDS.has(cmd)) {
+        pendingGlobal = false;
+        charCodeCtx = 'direct';
+        pos = cmdEnd;
+        continue;
+      }
+      charCodeCtx = 'none';
 
       if (cmd === 'global') {
         pendingGlobal = true;
@@ -3689,6 +3740,19 @@ function splitGraphemes(s: string): string[] {
   return graphemes;
 }
 
+const STANDARD_NON_OPAQUE_MATH_MACROS = new Set([
+  'frac', 'dfrac', 'tfrac', 'cfrac', 'binom', 'dbinom', 'tbinom', 'sqrt',
+  'overline', 'underline', 'widehat', 'widetilde', 'hat', 'bar', 'tilde',
+  'vec', 'dot', 'ddot', 'dddot', 'check', 'breve', 'acute', 'grave',
+  'stackrel', 'overset', 'underset', 'substack', 'limits', 'nolimits',
+  'displaystyle', 'textstyle', 'scriptstyle', 'scriptscriptstyle',
+  'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr',
+  'biggl', 'biggr', 'Biggl', 'Biggr', 'bigm', 'Bigm', 'biggm', 'Biggm',
+  'middle', 'not', 'smash', 'mathclap', 'mathllap', 'mathrlap',
+  'mathbin', 'mathrel', 'mathord', 'mathopen', 'mathclose', 'mathpunct',
+  'mathop', 'operatorname',
+]);
+
 /**
  * Tokenize a single line of LaTeX source into word, number, macro, and optional math tokens
  * with exact 0-based raw `[startCol, endCol]` character offsets.
@@ -3702,6 +3766,7 @@ export function tokenizeLatexLine(
     initialInMath?: boolean;
     allowSpaceBeforeRowSpacing?: boolean;
     declaredLengthMacros?: ReadonlySet<string>;
+    onUnknownMathMacro?: (cmd: string) => void;
   },
 ): SourceToken[] {
   const tokens: SourceToken[] = [];
@@ -4266,6 +4331,14 @@ export function tokenizeLatexLine(
         }
 
         // Unknown macro: skip only \name (and optional *), letting any following {...} unwrap naturally
+        if (
+          includeMath &&
+          inMath &&
+          opts?.onUnknownMathMacro &&
+          !STANDARD_NON_OPAQUE_MATH_MACROS.has(cmd)
+        ) {
+          opts.onUnknownMathMacro(cmd);
+        }
         i = cmdEnd;
         if (i < end && lineText[i] === '*') i++;
         continue;
@@ -8729,6 +8802,8 @@ export function refineInverseSyncTarget(
   const windowTokens: SourceToken[] = [];
   const adjacentProseTokens: SourceToken[] = [];
   const nonDisplayProseTokens: SourceToken[] = [];
+  let displayBlockHasUnknownMathMacro = false;
+  let displayBlockHasEmittedMathTok = false;
 
   for (let ln = minLine; ln <= maxLine; ln++) {
     const lineText = lines[ln - 1] ?? '';
@@ -8770,6 +8845,11 @@ export function refineInverseSyncTarget(
             mathMode: lineInDisplayMath,
             initialInMath: Boolean(lineInDisplayMath && displayBlock && ln > displayBlock.startLine),
             declaredLengthMacros: effectiveDeclaredLengths,
+            onUnknownMathMacro: lineInDisplayMath
+              ? () => {
+                  displayBlockHasUnknownMathMacro = true;
+                }
+              : undefined,
           }
         : effectiveDeclaredLengths.size > 0
           ? { declaredLengthMacros: effectiveDeclaredLengths }
@@ -8781,6 +8861,9 @@ export function refineInverseSyncTarget(
         lineTokens = lineTokens.filter((tok) =>
           bodySegs.some((s) => tok.startCol >= s.startCol && tok.startCol < s.endCol),
         );
+      }
+      if (lineTokens.some((t) => t.kind !== 'macro' && t.norm.length > 0)) {
+        displayBlockHasEmittedMathTok = true;
       }
     } else {
       nonDisplayProseTokens.push(...lineTokens);
@@ -9203,7 +9286,15 @@ export function refineInverseSyncTarget(
         const nearSideBands = sideBands
           .filter((b) => Math.abs(b.baselineY - clickedMathTok.baselineY) <= 120)
           .sort((a, b) => a.baselineY - b.baselineY);
-        const rowToksList = tagCandidateRows.map((row) =>
+        const scopedStackRows =
+          sol.effectiveTagLines && sol.effectiveTagLines.size > 0
+            ? tagCandidateRows.filter((r) =>
+                r.lines.some((ln) => sol.effectiveTagLines!.has(ln)),
+              )
+            : tagCandidateRows;
+        const effectiveStackRows =
+          scopedStackRows.length > 0 ? scopedStackRows : tagCandidateRows;
+        const rowToksList = effectiveStackRows.map((row) =>
           collectDisplayRowTokens(row, tokensByLine),
         );
         const bandMatchesRow = (
@@ -9256,7 +9347,7 @@ export function refineInverseSyncTarget(
         const bandCount = nearSideBands.length;
         const rowCount = rowToksList.length;
         const tagBandIdx = sol.tagBand ? nearSideBands.indexOf(sol.tagBand) : -1;
-        const pickedRowIdx = sol.tagScan.row ? tagCandidateRows.indexOf(sol.tagScan.row) : -1;
+        const pickedRowIdx = sol.tagScan.row ? effectiveStackRows.indexOf(sol.tagScan.row) : -1;
         let matchedBlockRows = 0;
         if (tagBandIdx !== -1 && pickedRowIdx !== -1) {
           const anchorOk = bandMatchesRow(
@@ -9267,7 +9358,7 @@ export function refineInverseSyncTarget(
             (anchorOk ? 1 : 0) +
             countOrderedMatches(0, tagBandIdx, 0, pickedRowIdx) +
             countOrderedMatches(tagBandIdx + 1, bandCount, pickedRowIdx + 1, rowCount);
-        } else {
+        } else if (sol.tagScan.row === null) {
           matchedBlockRows = countOrderedMatches(0, bandCount, 0, rowCount);
         }
         const exactExplicit =
@@ -9275,12 +9366,7 @@ export function refineInverseSyncTarget(
         const explicitAndStack =
           sol.tagScan.pickedHasExplicitTagMatch && sol.hasFullOrdinalStack ? 1 : 0;
         const hasExplicit = sol.tagScan.pickedHasExplicitTagMatch ? 1 : 0;
-        const expectedFullRows =
-          sol.effectiveTagLines && sol.effectiveTagLines.size > 0
-            ? tagCandidateRows.filter((r) =>
-                r.lines.some((ln) => sol.effectiveTagLines!.has(ln)),
-              ).length
-            : tagCandidateRows.length;
+        const expectedFullRows = effectiveStackRows.length;
         const fullStack =
           sol.hasFullOrdinalStack &&
           expectedFullRows >= 2 &&
@@ -10597,6 +10683,21 @@ export function refineInverseSyncTarget(
         const clickedInLineRects = hasLineRectsForMatchedLine
           ? wordInLineRects(clickedProseWord)
           : false;
+        const displayBlockHasOpaqueMacro =
+          displayBlockHasUnknownMathMacro || !displayBlockHasEmittedMathTok;
+        const clickedMidY = clickedProseWord.top + clickedProseWord.height * 0.5;
+        const hasFormulaSideSyncTexRect =
+          hasLineRectsForMatchedLine &&
+          unrotSyncTexLineRects !== null &&
+          unrotSyncTexLineRects.some((r) => {
+            const rMidY = r.top + r.height * 0.5;
+            return prosePosition === 'after'
+              ? rMidY < clickedMidY - 6
+              : prosePosition === 'before'
+                ? rMidY > clickedMidY + 6
+                : false;
+          });
+        let hasFormulaSideSameWordLine = false;
         if (bestProseIdx >= 0) {
           const bestSrcLeft = collectSameRegionProseNeighbors(bestProseIdx, -1);
           const bestSrcRight = collectSameRegionProseNeighbors(bestProseIdx, 1);
@@ -10612,6 +10713,17 @@ export function refineInverseSyncTarget(
               ? { norm: other.norm, splitJoinedNorm: other.splitJoinedNorm }
               : { norm: other.norm };
             if (scoreBaseTokenPair(bestProseTok, otherActive, false) < 70) continue;
+
+            if (
+              (prosePosition === 'after' &&
+                clickedProseWord.baselineY - other.baselineY > 6 &&
+                clickedProseWord.baselineY - other.baselineY <= 60) ||
+              (prosePosition === 'before' &&
+                other.baselineY - clickedProseWord.baselineY > 6 &&
+                other.baselineY - clickedProseWord.baselineY <= 60)
+            ) {
+              hasFormulaSideSameWordLine = true;
+            }
 
             const {
               run: otherRun,
@@ -10704,6 +10816,32 @@ export function refineInverseSyncTarget(
                 }
               }
             }
+          }
+        }
+
+        if (
+          !hasBetterProseOccurrenceOnPage &&
+          displayBlockHasOpaqueMacro &&
+          !clickedHasIndependentProseWord &&
+          bestProseContextScore < 20 &&
+          !hasAdjacentWrappedProseMatch &&
+          (prosePosition === 'after' || prosePosition === 'before')
+        ) {
+          const hasFormulaSideEvidence = hasLineRectsForMatchedLine
+            ? hasFormulaSideSyncTexRect
+            : hasFormulaSideDisplayLine || hasFormulaSideSameWordLine;
+          if (!hasFormulaSideEvidence) {
+            proseAmbiguousOccurrence = true;
+          } else if (
+            !hasLineRectsForMatchedLine &&
+            unrotSyncTexLineRects &&
+            unrotSyncTexLineRects.length > 0 &&
+            baseLine >= displayBlock.startLine &&
+            baseLine <= displayBlock.endLine &&
+            !(displayBlockAnalysis?.byLine.get(baseLine)?.proseRanges?.length) &&
+            wordInLineRects(clickedProseWord)
+          ) {
+            proseAmbiguousOccurrence = true;
           }
         }
 
