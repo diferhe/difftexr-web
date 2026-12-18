@@ -37,6 +37,7 @@ export interface PageTextLease {
 
 export interface PageTextExtractorOptions {
   maxConcurrent?: number;
+  cleanupPage?: boolean;
   createAbortReason?: () => Error;
   onSlotAvailable?: () => void;
 }
@@ -463,7 +464,7 @@ export function createPageTextExtractor(opts?: PageTextExtractorOptions): PageTe
         caughtError = err;
       } finally {
         job.cancelReader = null;
-        if (page && typeof page.cleanup === 'function') {
+        if (opts?.cleanupPage !== false && page && typeof page.cleanup === 'function') {
           try {
             page.cleanup();
           } catch {

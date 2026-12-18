@@ -1,10 +1,11 @@
 import { extractCitedKeys } from './bib-merge.ts';
 import type { BibBackend, CompileResult, EngineKind } from './types';
 
-export const LIVE_DIFF_DEBOUNCE_MS = 90;
-export const LIVE_DRAFT_COMPILE_DEBOUNCE_MS = 110;
+export const LIVE_DIFF_DEBOUNCE_MS = 50;
+export const LIVE_DRAFT_COMPILE_DEBOUNCE_MS = 0;
 export const LIVE_FINALIZE_IDLE_MS = 1500;
 export const LIVE_CURSOR_FOLLOW_DEBOUNCE_MS = 120;
+export const LIVE_SHARPEN_IDLE_MS = 280;
 export const MAX_AUX_CACHE_FILES = 32;
 export const MAX_AUX_CACHE_TOTAL_BYTES = 4 * 1024 * 1024;
 

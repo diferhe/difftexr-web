@@ -1,11 +1,13 @@
 import {
   AbortException,
   GlobalWorkerOptions,
+  PDFWorker,
   RenderingCancelledException,
   TextLayer,
   getDocument,
   type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
+  type PDFPageProxy,
   type PageViewport,
   type RenderTask,
 } from 'pdfjs-dist';
@@ -34,9 +36,42 @@ export {
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-export type { PDFDocumentProxy, PageViewport };
+export type { PDFDocumentProxy, PDFPageProxy, PDFWorker, PageViewport };
 
 const MAX_CANVAS_PIXELS = 4_000_000;
+const MAX_SCRATCH_POOL_SIZE = 2;
+const scratchCanvasPool: HTMLCanvasElement[] = [];
+
+function acquireScratchCanvas(): HTMLCanvasElement {
+  return scratchCanvasPool.pop() ?? document.createElement('canvas');
+}
+
+function releaseScratchCanvas(canvas: HTMLCanvasElement): void {
+  if (scratchCanvasPool.length >= MAX_SCRATCH_POOL_SIZE) {
+    canvas.width = 0;
+    canvas.height = 0;
+    return;
+  }
+  scratchCanvasPool.push(canvas);
+}
+
+/**
+ * Zero backing dimensions for all pooled scratch canvases and clear the pool.
+ */
+export function clearPdfScratchCanvasPool(): void {
+  for (const canvas of scratchCanvasPool) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+  scratchCanvasPool.length = 0;
+}
+
+/**
+ * Create a persistent PDF.js worker instance for reuse across document loads.
+ */
+export function createPdfWorker(): PDFWorker {
+  return new PDFWorker();
+}
 
 const createTextAbortReason = (): Error =>
   new AbortException('Text extraction cancelled.') as unknown as Error;
@@ -46,10 +81,12 @@ const createTextAbortReason = (): Error =>
  */
 export function createPdfPageTextExtractor(opts?: {
   maxConcurrent?: number;
+  cleanupPage?: boolean;
   onSlotAvailable?: () => void;
 }): PageTextExtractor {
   return createPageTextExtractor({
     maxConcurrent: opts?.maxConcurrent,
+    cleanupPage: opts?.cleanupPage,
     createAbortReason: createTextAbortReason,
     onSlotAvailable: opts?.onSlotAvailable,
   });
@@ -75,6 +112,7 @@ export interface PendingRasterPayload {
   pixelWidth: number;
   pixelHeight: number;
   baseViewport: PageViewport;
+  page?: PDFPageProxy;
   takeOwnership: () => void;
 }
 
@@ -129,9 +167,12 @@ export interface PdfTextHandle {
  * Load a PDF document from raw bytes with an explicit cancellable handle.
  * Copies the input buffer so PDF.js worker transfer never detaches the caller's Uint8Array.
  */
-export function loadPdfDocument(data: Uint8Array): PdfLoadHandle {
+export function loadPdfDocument(data: Uint8Array, worker?: PDFWorker): PdfLoadHandle {
   const copy = data.slice();
-  const loadingTask: PDFDocumentLoadingTask = getDocument({ data: copy });
+  const loadingTask: PDFDocumentLoadingTask = getDocument({
+    data: copy,
+    ...(worker && !worker.destroyed ? { worker } : {}),
+  });
   let destroyed = false;
 
   const cancel = async (): Promise<void> => {
@@ -156,12 +197,32 @@ export function loadPdfDocument(data: Uint8Array): PdfLoadHandle {
 export async function getPdfPageViewport(
   doc: PDFDocumentProxy,
   pageNum = 1,
+  opts?: { cleanup?: boolean },
 ): Promise<PageViewport> {
   const page = await doc.getPage(pageNum);
   try {
     return page.getViewport({ scale: 1 });
   } finally {
+    if (opts?.cleanup !== false) {
+      page.cleanup();
+    }
+  }
+}
+
+/**
+ * Fetch a PDF page proxy along with its unscaled (`scale = 1`) viewport without cleaning up the page.
+ */
+export async function getPdfPageWithViewport(
+  doc: PDFDocumentProxy,
+  pageNum = 1,
+): Promise<{ page: PDFPageProxy; viewport: PageViewport }> {
+  const page = await doc.getPage(pageNum);
+  try {
+    const viewport = page.getViewport({ scale: 1 });
+    return { page, viewport };
+  } catch (err) {
     page.cleanup();
+    throw err;
   }
 }
 
@@ -224,11 +285,12 @@ async function renderPageRasterPhase(
   scratch: HTMLCanvasElement,
   isCancelled: () => boolean,
   setActiveTask: (task: RenderTask | null) => void,
+  opts?: { maxDpr?: number },
 ): Promise<RasterPhaseOutput | null> {
   if (isCancelled()) return null;
 
   const baseViewport = page.getViewport({ scale: 1 });
-  const rawDpr = Math.min(window.devicePixelRatio || 1, 3);
+  const rawDpr = Math.min(window.devicePixelRatio || 1, Math.max(1, opts?.maxDpr ?? 3));
   const viewport = page.getViewport({ scale });
   const cssArea = Math.max(1, viewport.width * viewport.height);
   const maxDprForBudget = Math.sqrt(MAX_CANVAS_PIXELS / cssArea);
@@ -237,15 +299,27 @@ async function renderPageRasterPhase(
   const pixelWidth = Math.max(1, Math.floor(viewport.width * dpr));
   const pixelHeight = Math.max(1, Math.floor(viewport.height * dpr));
 
-  // Double-buffer offscreen so the visible page canvas never clears or flashes mid-compile.
-  scratch.width = pixelWidth;
-  scratch.height = pixelHeight;
+  const resized = scratch.width !== pixelWidth || scratch.height !== pixelHeight;
+  if (resized) {
+    // Double-buffer offscreen so the visible page canvas never clears or flashes mid-compile.
+    scratch.width = pixelWidth;
+    scratch.height = pixelHeight;
+  }
 
   // Check getContext('2d') before calling page.render(). pdfjs-dist v5 registers `canvas`
   // in InternalRenderTask.#canvasInUse before requesting a context, so a null context would
   // leave the canvas stuck as busy on later retries.
-  if (!scratch.getContext('2d', { alpha: false })) {
+  const ctx = scratch.getContext('2d', { alpha: false });
+  if (!ctx) {
     throw new Error('Unable to acquire 2D canvas context for PDF rendering');
+  }
+  if (!resized) {
+    // Reused pooled canvases keep previous pixels when dimensions match; clear to white first.
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pixelWidth, pixelHeight);
+    ctx.restore();
   }
 
   const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
@@ -426,6 +500,7 @@ export function renderPdfPageRaster(
   pageNum: number,
   scale: number,
   onRasterReady: (raster: PendingRasterPayload) => void,
+  opts?: { maxDpr?: number; cleanup?: boolean; useScratchPool?: boolean },
 ): PdfRasterHandle {
   let cancelled = false;
   const activeState: { task: RenderTask | null } = { task: null };
@@ -451,8 +526,11 @@ export function renderPdfPageRaster(
 
   const promise = (async (): Promise<RenderedPageRasterResult> => {
     const page = await doc.getPage(pageNum);
-    const scratch = document.createElement('canvas');
+    const scratch = opts?.useScratchPool
+      ? acquireScratchCanvas()
+      : document.createElement('canvas');
     let ownsScratch = true;
+    let completedCleanly = false;
     const takeOwnership = () => {
       ownsScratch = false;
     };
@@ -465,6 +543,7 @@ export function renderPdfPageRaster(
         (t) => {
           activeState.task = t;
         },
+        { maxDpr: opts?.maxDpr },
       );
       if (!raster) {
         return cancelledResult();
@@ -477,12 +556,15 @@ export function renderPdfPageRaster(
         pixelWidth: raster.pixelWidth,
         pixelHeight: raster.pixelHeight,
         baseViewport: raster.baseViewport,
+        page,
         takeOwnership,
       });
 
       if (cancelled) {
         return cancelledResult();
       }
+
+      completedCleanly = true;
 
       return {
         width: raster.viewport.width,
@@ -510,10 +592,16 @@ export function renderPdfPageRaster(
     } finally {
       activeState.task = null;
       if (ownsScratch) {
-        scratch.width = 0;
-        scratch.height = 0;
+        if (opts?.useScratchPool && completedCleanly && !cancelled) {
+          releaseScratchCanvas(scratch);
+        } else {
+          scratch.width = 0;
+          scratch.height = 0;
+        }
       }
-      page.cleanup();
+      if (opts?.cleanup !== false) {
+        page.cleanup();
+      }
     }
   })();
 

@@ -19,6 +19,16 @@ export { decodeSyncTexPayload } from './synctex.ts';
 export const PRECOMPILED_FMT_DIR = '/tmp/difftexr_fmt';
 import type { BibBackend, BusyTexStage, CompileResult, Diagnostic, EngineKind } from './types';
 
+export interface EarlyPdfPayload {
+  pdf: Uint8Array;
+  rawSyncTexBytes: Uint8Array | null;
+  compileMs: number;
+  log: string;
+  isDraft: boolean;
+  usedCachedAux: boolean;
+  usedPrecompiledPreamble: boolean;
+}
+
 export interface CompileTexOptions {
   engine: EngineKind;
   mainTexPath?: string;
@@ -31,6 +41,7 @@ export interface CompileTexOptions {
   cachedAuxFiles?: ReadonlyArray<CachedAuxFile>;
   captureAux?: boolean;
   accelerate?: boolean;
+  onPdfReady?: (early: EarlyPdfPayload) => void;
 }
 
 export interface DiagnosticParseContext {
@@ -2025,72 +2036,148 @@ export class TexCompiler {
 
       const compileMs = performance.now() - start;
       const rawLog = selectFinalTexLog(rawResult);
+      const rawSyncTexBytes =
+        success && rawResult.synctex && rawResult.synctex.byteLength > 0
+          ? new Uint8Array(rawResult.synctex)
+          : null;
+
+      if (success && pdfBytes) {
+        // PDF compilation succeeded; disarm the compile deadline and notify early consumers
+        // before running log rewriting and MEMFS aux capture concurrently.
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+        try {
+          opts.onPdfReady?.({
+            pdf: pdfBytes,
+            rawSyncTexBytes,
+            compileMs,
+            log: rawLog,
+            isDraft,
+            usedCachedAux,
+            usedPrecompiledPreamble,
+          });
+        } catch {
+          // Ignore synchronous callback errors so log rewriting and aux capture complete cleanly.
+        }
+        if (gen !== this.runnerGeneration) {
+          return makeAbortResult('Compilation cancelled', performance.now() - start);
+        }
+      }
 
       let rewrittenLog = rawLog;
-      if (opts.lineMapText && opts.rewriteLog && rawLog) {
-        const rewritePromise = opts.rewriteLog(rawLog, opts.lineMapText, rewriteAc.signal).catch(
-          (err) => {
+      let auxFiles: CachedAuxFile[] | undefined;
+      let auxTruncated = false;
+      let retiredForAuxTimeout = false;
+
+      const rewriteTask = (async () => {
+        if (!(opts.lineMapText && opts.rewriteLog && rawLog)) {
+          return;
+        }
+        if (success) {
+          let rewriteTimer: ReturnType<typeof setTimeout> | null = null;
+          let rewriteTimedOut = false;
+          const rewriteTimeoutPromise = new Promise<string>((resolve) => {
+            rewriteTimer = setTimeout(() => {
+              rewriteTimedOut = true;
+              rewriteAc.abort();
+              resolve(rawLog);
+            }, 5_000);
+          });
+          const rewritePromise = opts
+            .rewriteLog(rawLog, opts.lineMapText, rewriteAc.signal)
+            .catch((err) => {
+              if (rewriteTimedOut) {
+                return rawLog;
+              }
+              if (err instanceof CompileAbortedError && err.isCancellation) {
+                throw err;
+              }
+              if (
+                rewriteAc.signal.aborted &&
+                rewriteAc.signal.reason instanceof CompileAbortedError &&
+                rewriteAc.signal.reason.isCancellation
+              ) {
+                throw rewriteAc.signal.reason;
+              }
+              if (!retiredForAuxTimeout && gen !== this.runnerGeneration) {
+                throw err instanceof CompileAbortedError
+                  ? err
+                  : new CompileAbortedError('Compilation cancelled', true);
+              }
+              return rawLog;
+            });
+          try {
+            rewrittenLog = await Promise.race([
+              rewritePromise,
+              rewriteTimeoutPromise,
+              abortPromise,
+            ]);
+          } finally {
+            if (rewriteTimer !== null) {
+              clearTimeout(rewriteTimer);
+              rewriteTimer = null;
+            }
+          }
+          return;
+        }
+
+        const rewritePromise = opts
+          .rewriteLog(rawLog, opts.lineMapText, rewriteAc.signal)
+          .catch((err) => {
             if (rewriteAc.signal.aborted || gen !== this.runnerGeneration) {
               throw err;
             }
             return rawLog;
-          },
-        );
+          });
         rewrittenLog = await Promise.race([rewritePromise, timeoutPromise, abortPromise]);
-      }
+      })();
 
-      if (gen !== this.runnerGeneration) {
-        return makeAbortResult('Compilation cancelled', performance.now() - start);
-      }
+      const auxTask = (async () => {
+        if (!(success && opts.captureAux)) {
+          return;
+        }
+        if (!workerHookArmed || !this.runner?.isInitialized()) {
+          auxTruncated = true;
+          return;
+        }
+        try {
+          const captureRes = await this.captureBoundedAuxFiles(gen, mainTexPath, abortPromise);
+          if (captureRes.timedOut) {
+            retiredForAuxTimeout = true;
+            auxFiles = undefined;
+            auxTruncated = true;
+            if (gen === this.runnerGeneration) {
+              this.terminateRunner();
+              this.emitStatus(
+                'idle',
+                'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
+              );
+            }
+          } else {
+            auxFiles = captureRes.files;
+            auxTruncated = captureRes.truncated;
+          }
+        } catch (auxErr) {
+          if (auxErr instanceof CompileAbortedError && auxErr.isCancellation) {
+            throw auxErr;
+          }
+          auxFiles = undefined;
+          auxTruncated = true;
+        }
+      })();
 
-      // PDF compilation and log rewriting succeeded; disarm the compile deadline before aux capture.
+      await Promise.all([rewriteTask, auxTask]);
+
       if (timeoutHandle !== null) {
         clearTimeout(timeoutHandle);
         timeoutHandle = null;
       }
 
-      let auxFiles: CachedAuxFile[] | undefined;
-      let auxTruncated = false;
-      let retiredForAuxTimeout = false;
-      if (success && opts.captureAux) {
-        if (!workerHookArmed || !this.runner?.isInitialized()) {
-          auxTruncated = true;
-        } else {
-          try {
-            const captureRes = await this.captureBoundedAuxFiles(gen, mainTexPath, abortPromise);
-            if (captureRes.timedOut) {
-              retiredForAuxTimeout = true;
-              auxFiles = undefined;
-              auxTruncated = true;
-              if (gen === this.runnerGeneration) {
-                this.terminateRunner();
-                this.emitStatus(
-                  'idle',
-                  'TeX engine reset after aux capture timeout (will reinitialize on next compile)',
-                );
-              }
-            } else {
-              auxFiles = captureRes.files;
-              auxTruncated = captureRes.truncated;
-            }
-          } catch (auxErr) {
-            if (auxErr instanceof CompileAbortedError && auxErr.isCancellation) {
-              throw auxErr;
-            }
-            auxFiles = undefined;
-            auxTruncated = true;
-          }
-        }
-      }
-
       if (!retiredForAuxTimeout && gen !== this.runnerGeneration) {
         return makeAbortResult('Compilation cancelled', performance.now() - start);
       }
-
-      const rawSyncTexBytes =
-        success && rawResult.synctex && rawResult.synctex.byteLength > 0
-          ? new Uint8Array(rawResult.synctex)
-          : null;
 
       const knownFiles = new Set<string>([
         mainTexPath.replace(/\\/g, '/').replace(/^\.\//, ''),

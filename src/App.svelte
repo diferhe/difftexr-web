@@ -14,7 +14,7 @@
   } from './lib/archive';
   import { resolveActiveBibPathsForTree, supplementBibFiles } from './lib/bib-merge';
   import { DiffClient } from './lib/difftexr-client';
-  import { TexCompiler, collectReachableTexSources } from './lib/busytex';
+  import { TexCompiler, collectReachableTexSources, type EarlyPdfPayload } from './lib/busytex';
   import { DEMO_PRESETS } from './lib/examples';
   import {
     LIVE_CURSOR_FOLLOW_DEBOUNCE_MS,
@@ -57,6 +57,7 @@
     DEFAULT_DIFF_OPTIONS,
     type BibBackend,
     type BusyTexStage,
+    type CompileResult,
     type Diagnostic,
     type DiffOptions,
     type DiffResult,
@@ -1059,6 +1060,8 @@
 
     abortPendingSyncTex();
     const myCompileSeq = ++compileSeq;
+    let earlyPdfPublished = false;
+    let earlySyncTexStarted = false;
     inFlightCompileMeta = {
       revision: targetRevision,
       engine: activeEngine,
@@ -1068,6 +1071,126 @@
       auxGen: startAuxGen,
     };
     isCompiling = true;
+
+    const canPublishIntermediateLivePdf = (): boolean =>
+      (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
+      livePreview &&
+      shouldPublishIntermediateLivePdf({
+        targetRevision,
+        currentPdfRevision: pdfRevision,
+        activeEngine,
+        currentEngine: engine,
+        activeBibBackend,
+        currentBibBackend: bibBackend,
+        targetProjectGen: startProjectGen,
+        currentProjectGen: projectGeneration,
+        targetAuxGen: startAuxGen,
+        currentAuxGen: auxGeneration,
+      });
+
+    const publishPdfState = (params: {
+      pdf: Uint8Array;
+      compileMsVal: number;
+      log: string;
+      usedPrecompiled: boolean;
+      startSyncTex: boolean;
+      rawSyncTexBytes?: Uint8Array | null;
+    }): void => {
+      abortPendingSyncTex();
+      syncRequestSeq += 1;
+      const myPdfCompileId = pdfCompileId + 1;
+      pdfCompileId = myPdfCompileId;
+      pdfLoadedCompileId = 0;
+      latestPdfBytes = params.pdf;
+      pdfRevision = targetRevision;
+      pdfEngine = activeEngine;
+      pdfBibBackend = activeBibBackend;
+      sourceSyncTexIndex = null;
+      diffSyncTexIndex = null;
+      syncTexPageMediaBoxes = [];
+      syncTexMediaBoxesIncomplete = false;
+      syncTexDiffPath = mainTexPath;
+      clearSyncFeedback();
+      compileMs = params.compileMsVal;
+      rawLog = params.log;
+      usedPrecompiledPreamble = params.usedPrecompiled;
+      compileError = null;
+      isTransientLiveError = false;
+      if (params.startSyncTex) {
+        startSyncTexIndexing(
+          params.rawSyncTexBytes,
+          params.pdf,
+          snap.result.lineMapText,
+          snap.mainDir,
+          targetRevision,
+          myPdfCompileId,
+        );
+      }
+    };
+
+    const applyAuxAndFinalizeState = (res: CompileResult, sameCacheScope: boolean): boolean => {
+      let auxChanged = false;
+      let latestTruncated = Boolean(res.auxTruncated || (res.isDraft && draftUsedPartialAux));
+      if (res.auxFiles && sameCacheScope) {
+        const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
+        const merged = mergeUpdatedAuxCache(
+          prevFiles,
+          res.auxFiles,
+          Boolean(res.isDraft),
+          undefined,
+          undefined,
+          mainTexPath,
+        );
+        const draftCompare = res.isDraft
+          ? mergeUpdatedAuxCache(
+              draftInputAux,
+              res.auxFiles,
+              true,
+              undefined,
+              undefined,
+              mainTexPath,
+            )
+          : merged;
+        auxChanged = draftCompare.auxChanged;
+        latestTruncated = Boolean(latestTruncated || merged.truncated || draftCompare.truncated);
+        auxCache = {
+          scopeKey,
+          files: merged.nextCache,
+          bibFingerprint: bibFp,
+          truncated: Boolean(res.auxTruncated || merged.truncated || (res.isDraft && draftUsedPartialAux)),
+        };
+      } else if (!res.isDraft && sameCacheScope && !res.auxFiles) {
+        auxCache = null;
+      } else if (sameCacheScope && res.auxTruncated && auxCache && auxCache.scopeKey === scopeKey) {
+        auxCache = {
+          ...auxCache,
+          truncated: true,
+        };
+      }
+
+      const bibChangedSinceFull =
+        lastFullBibFingerprint === null || lastFullBibFingerprint !== bibFp;
+      const needsFinalize = Boolean(
+        res.isDraft &&
+          (pendingFinalizeScopeKey === scopeKey ||
+            !res.auxFiles ||
+            latestTruncated ||
+            logIndicatesRerunOrUnresolved(res.log) ||
+            auxChanged ||
+            bibChangedSinceFull),
+      );
+      if (sameCacheScope) {
+        if (res.isDraft) {
+          if (needsFinalize) {
+            pendingFinalizeScopeKey = scopeKey;
+          }
+        } else {
+          pendingFinalizeScopeKey = null;
+          lastFullBibFingerprint = bibFp;
+        }
+      }
+      return needsFinalize;
+    };
 
     try {
       const res = await texCompiler.compile(snap.result.compilableText, {
@@ -1081,6 +1204,39 @@
         cachedAuxFiles: useDraft ? draftInputAux : undefined,
         captureAux: livePreview,
         accelerate: true,
+        onPdfReady: (early: EarlyPdfPayload) => {
+          if (unmounted || earlyPdfPublished || startCancelEpoch !== cancelEpoch) {
+            return;
+          }
+          const isLatestSeqEarly = myCompileSeq === compileSeq;
+          if (isLatestSeqEarly && targetRevision === sourceRevision) {
+            earlyPdfPublished = true;
+            earlySyncTexStarted = true;
+            publishPdfState({
+              pdf: early.pdf,
+              compileMsVal: early.compileMs,
+              log: early.log,
+              usedPrecompiled: Boolean(early.usedPrecompiledPreamble),
+              startSyncTex: true,
+              rawSyncTexBytes: early.rawSyncTexBytes,
+            });
+            if (!early.isDraft) {
+              isDraftPdf = false;
+            }
+          } else if (canPublishIntermediateLivePdf()) {
+            earlyPdfPublished = true;
+            publishPdfState({
+              pdf: early.pdf,
+              compileMsVal: early.compileMs,
+              log: early.log,
+              usedPrecompiled: Boolean(early.usedPrecompiledPreamble),
+              startSyncTex: false,
+            });
+            if (!early.isDraft) {
+              isDraftPdf = false;
+            }
+          }
+        },
       });
 
       if (unmounted) {
@@ -1094,109 +1250,37 @@
       }
 
       if (!isLatestSeq || targetRevision !== sourceRevision) {
-        const allowIntermediatePublish =
-          res.success &&
-          res.pdf &&
-          (effectiveOrigin === 'live-draft' || effectiveOrigin === 'live-finalize') &&
-          livePreview &&
-          shouldPublishIntermediateLivePdf({
-            targetRevision,
-            currentPdfRevision: pdfRevision,
-            activeEngine,
-            currentEngine: engine,
-            activeBibBackend,
-            currentBibBackend: bibBackend,
-            targetProjectGen: startProjectGen,
-            currentProjectGen: projectGeneration,
-            targetAuxGen: startAuxGen,
-            currentAuxGen: auxGeneration,
-          }) &&
-          (!res.isDraft || livePreview);
-
-        if (allowIntermediatePublish && res.pdf) {
+        if (res.success && res.pdf) {
           const sameCacheScope =
             startProjectGen === projectGeneration && startAuxGen === auxGeneration;
-          let auxChangedFromInput = false;
-          let intermediateTruncated = Boolean(res.auxTruncated || (res.isDraft && draftUsedPartialAux));
-          if (res.auxFiles && sameCacheScope) {
-            const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
-            const merged = mergeUpdatedAuxCache(
-              prevFiles,
-              res.auxFiles,
-              Boolean(res.isDraft),
-              undefined,
-              undefined,
-              mainTexPath,
-            );
-            const draftCompare = res.isDraft
-              ? mergeUpdatedAuxCache(
-                  draftInputAux,
-                  res.auxFiles,
-                  true,
-                  undefined,
-                  undefined,
-                  mainTexPath,
-                )
-              : merged;
-            auxChangedFromInput = draftCompare.auxChanged;
-            intermediateTruncated = Boolean(
-              intermediateTruncated || merged.truncated || draftCompare.truncated,
-            );
-            auxCache = {
-              scopeKey,
-              files: merged.nextCache,
-              bibFingerprint: bibFp,
-              truncated: Boolean(res.auxTruncated || merged.truncated || (res.isDraft && draftUsedPartialAux)),
-            };
-          } else if (sameCacheScope && res.auxTruncated && auxCache && auxCache.scopeKey === scopeKey) {
-            auxCache = {
-              ...auxCache,
-              truncated: true,
-            };
-          }
-          const bibChangedSinceFull =
-            lastFullBibFingerprint === null || lastFullBibFingerprint !== bibFp;
-          let intermediateNeedsFinalize = false;
-          if (sameCacheScope) {
-            if (res.isDraft) {
-              intermediateNeedsFinalize = Boolean(
-                pendingFinalizeScopeKey === scopeKey ||
-                  !res.auxFiles ||
-                  intermediateTruncated ||
-                  auxChangedFromInput ||
-                  logIndicatesRerunOrUnresolved(res.log) ||
-                  bibChangedSinceFull,
-              );
-              if (intermediateNeedsFinalize) {
-                pendingFinalizeScopeKey = scopeKey;
-              }
+          const shouldFinalizeEarlyPublished =
+            earlyPdfPublished &&
+            sameCacheScope &&
+            pdfRevision === targetRevision &&
+            pdfEngine === activeEngine &&
+            pdfBibBackend === activeBibBackend;
+          const allowIntermediatePublish =
+            !earlyPdfPublished && canPublishIntermediateLivePdf() && (!res.isDraft || livePreview);
+
+          if (shouldFinalizeEarlyPublished || allowIntermediatePublish) {
+            const intermediateNeedsFinalize = applyAuxAndFinalizeState(res, sameCacheScope);
+            if (!earlyPdfPublished) {
+              publishPdfState({
+                pdf: res.pdf,
+                compileMsVal: res.compileMs,
+                log: res.log,
+                usedPrecompiled: Boolean(res.usedPrecompiledPreamble),
+                startSyncTex: false,
+              });
             } else {
-              pendingFinalizeScopeKey = null;
-              lastFullBibFingerprint = bibFp;
+              compileMs = res.compileMs;
+              usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
             }
+            isDraftPdf = sameCacheScope ? intermediateNeedsFinalize : false;
+            rawLog = res.log;
+            rewrittenLog = res.rewrittenLog;
+            diagnostics = res.diagnostics;
           }
-          abortPendingSyncTex();
-          syncRequestSeq += 1;
-          pdfCompileId += 1;
-          pdfLoadedCompileId = 0;
-          latestPdfBytes = res.pdf;
-          pdfRevision = targetRevision;
-          pdfEngine = activeEngine;
-          pdfBibBackend = activeBibBackend;
-          isDraftPdf = intermediateNeedsFinalize;
-          usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
-          sourceSyncTexIndex = null;
-          diffSyncTexIndex = null;
-          syncTexPageMediaBoxes = [];
-          syncTexMediaBoxesIncomplete = false;
-          syncTexDiffPath = mainTexPath;
-          clearSyncFeedback();
-          compileMs = res.compileMs;
-          rawLog = res.log;
-          rewrittenLog = res.rewrittenLog;
-          diagnostics = res.diagnostics;
-          compileError = null;
-          isTransientLiveError = false;
         }
         return;
       }
@@ -1206,99 +1290,35 @@
       diagnostics = res.diagnostics;
 
       if (res.success && res.pdf) {
-        compileMs = res.compileMs;
         const sameCacheScope =
           startProjectGen === projectGeneration && startAuxGen === auxGeneration;
-        let auxChanged = false;
-        let latestTruncated = Boolean(res.auxTruncated || (res.isDraft && draftUsedPartialAux));
-        if (res.auxFiles && sameCacheScope) {
-          const prevFiles = auxCache && auxCache.scopeKey === scopeKey ? auxCache.files : [];
-          const merged = mergeUpdatedAuxCache(
-            prevFiles,
-            res.auxFiles,
-            Boolean(res.isDraft),
-            undefined,
-            undefined,
-            mainTexPath,
+        const needsFinalize = applyAuxAndFinalizeState(res, sameCacheScope);
+
+        if (!earlyPdfPublished) {
+          publishPdfState({
+            pdf: res.pdf,
+            compileMsVal: res.compileMs,
+            log: res.log,
+            usedPrecompiled: Boolean(res.usedPrecompiledPreamble),
+            startSyncTex: false,
+          });
+        } else {
+          compileMs = res.compileMs;
+          usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
+        }
+
+        if (!earlySyncTexStarted) {
+          startSyncTexIndexing(
+            res.rawSyncTexBytes,
+            res.pdf,
+            snap.result.lineMapText,
+            snap.mainDir,
+            targetRevision,
+            pdfCompileId,
           );
-          const draftCompare = res.isDraft
-            ? mergeUpdatedAuxCache(
-                draftInputAux,
-                res.auxFiles,
-                true,
-                undefined,
-                undefined,
-                mainTexPath,
-              )
-            : merged;
-          auxChanged = draftCompare.auxChanged;
-          latestTruncated = Boolean(latestTruncated || merged.truncated || draftCompare.truncated);
-          auxCache = {
-            scopeKey,
-            files: merged.nextCache,
-            bibFingerprint: bibFp,
-            truncated: Boolean(res.auxTruncated || merged.truncated || (res.isDraft && draftUsedPartialAux)),
-          };
-        } else if (!res.isDraft && sameCacheScope && !res.auxFiles) {
-          auxCache = null;
-        } else if (sameCacheScope && res.auxTruncated && auxCache && auxCache.scopeKey === scopeKey) {
-          auxCache = {
-            ...auxCache,
-            truncated: true,
-          };
         }
-
-        const bibChangedSinceFull =
-          lastFullBibFingerprint === null || lastFullBibFingerprint !== bibFp;
-        const needsFinalize = Boolean(
-          res.isDraft &&
-            (pendingFinalizeScopeKey === scopeKey ||
-              !res.auxFiles ||
-              latestTruncated ||
-              logIndicatesRerunOrUnresolved(res.log) ||
-              auxChanged ||
-              bibChangedSinceFull),
-        );
-        if (sameCacheScope) {
-          if (res.isDraft) {
-            if (needsFinalize) {
-              pendingFinalizeScopeKey = scopeKey;
-            }
-          } else {
-            pendingFinalizeScopeKey = null;
-            lastFullBibFingerprint = bibFp;
-          }
-        }
-
-        abortPendingSyncTex();
-        syncRequestSeq += 1;
-        const myPdfCompileId = pdfCompileId + 1;
-        pdfCompileId = myPdfCompileId;
-        pdfLoadedCompileId = 0;
-        latestPdfBytes = res.pdf;
-        pdfRevision = targetRevision;
-        pdfEngine = activeEngine;
-        pdfBibBackend = activeBibBackend;
-        sourceSyncTexIndex = null;
-        diffSyncTexIndex = null;
-        syncTexPageMediaBoxes = [];
-        syncTexMediaBoxesIncomplete = false;
-        syncTexDiffPath = mainTexPath;
-        clearSyncFeedback();
-        compileError = null;
-        isTransientLiveError = false;
-
-        startSyncTexIndexing(
-          res.rawSyncTexBytes,
-          res.pdf,
-          snap.result.lineMapText,
-          snap.mainDir,
-          targetRevision,
-          myPdfCompileId,
-        );
 
         isDraftPdf = needsFinalize;
-        usedPrecompiledPreamble = Boolean(res.usedPrecompiledPreamble);
         if (needsFinalize) {
           if (livePreview && autoCompile) {
             scheduleFinalizeCompile(LIVE_FINALIZE_IDLE_MS);

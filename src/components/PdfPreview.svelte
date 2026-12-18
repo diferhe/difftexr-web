@@ -1,12 +1,17 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
+    clearPdfScratchCanvasPool,
     createPdfPageTextExtractor,
+    createPdfWorker,
     getPdfPageViewport,
+    getPdfPageWithViewport,
     loadPdfDocument,
     renderPdfPageRaster,
     renderPdfPageText,
     type PDFDocumentProxy,
+    type PDFPageProxy,
+    type PDFWorker,
     type PageTextLease,
     type PageViewport,
     type PdfLoadHandle,
@@ -15,7 +20,7 @@
     type PendingRasterPayload,
     type PendingTextLayerPayload,
   } from '../lib/pdf';
-  import { computeGentleScrollTarget } from '../lib/live-preview';
+  import { LIVE_SHARPEN_IDLE_MS, computeGentleScrollTarget } from '../lib/live-preview';
   import { syncTexRectToViewportRect, viewportPointToSyncTexPoint } from '../lib/synctex';
   import type {
     BusyTexStage,
@@ -99,6 +104,7 @@
   let pdfRenderError = $state<string | null>(null);
   let hasFailedPages = $state(false);
   let docVersion = $state(0);
+  let observerLayoutVersion = $state(0);
   let deferredRemovedMaxPage = $state(0);
   let retainedRemovedPageSizes = $state<Record<number, { width: number; height: number }>>({});
   let retainedRemovedPageViewports = $state<Record<number, PageViewport | undefined>>({});
@@ -123,19 +129,24 @@
   }
 
   let currentDoc: PDFDocumentProxy | null = null;
+  let pdfWorker: PDFWorker | null = null;
   let activeLoadHandle: PdfLoadHandle | null = null;
   let intersectionObserver: IntersectionObserver | null = null;
+  const pendingDestroyDocs = new Set<PDFDocumentProxy>();
+  let pendingDestroyTimer: ReturnType<typeof setTimeout> | undefined;
+  let activePages = new Map<number, PDFPageProxy>();
 
   const nearPages = new Set<number>();
   const renderedScaleByPage = new Map<number, number>();
   const rasteredScaleByPage = new Map<number, number>();
+  const rasteredQualityByPage = new Map<number, 'draft' | 'full'>();
   const pageTextDataCache = new Map<number, PdfPageTextData>();
   const failedPages = new Set<number>();
   const measuredPageViewports = new Map<number, PageViewport>();
   const deferredReloadPages = new Set<number>();
   const inFlightRasters = new Map<
     number,
-    { scale: number; docVersion: number; handle: PdfRasterHandle }
+    { scale: number; docVersion: number; quality: 'draft' | 'full'; handle: PdfRasterHandle }
   >();
   const inFlightTexts = new Map<
     number,
@@ -143,12 +154,16 @@
   >();
   const textExtractor = createPdfPageTextExtractor({
     maxConcurrent: MAX_CONCURRENT_TEXTS,
+    cleanupPage: false,
     onSlotAvailable: () => {
       if (!unmounted && visible) {
         pumpRenderQueue();
       }
     },
   });
+  let preferDraftDprDocVersion = 0;
+  let sharpenPromotedForDoc = false;
+  let sharpenTimer: ReturnType<typeof setTimeout> | undefined;
   let activeSyncTextLease: { docVersion: number; gentle: boolean; lease: PageTextLease } | null =
     null;
   const pendingPageCommits = new Map<number, PendingPageCommit>();
@@ -457,11 +472,18 @@
     disposePendingCommit(pageNum);
     deferredReloadPages.delete(pageNum);
     rasteredScaleByPage.delete(pageNum);
+    rasteredQualityByPage.delete(pageNum);
     renderedScaleByPage.delete(pageNum);
     delete renderedPageScales[pageNum];
     delete committedTextGeom[pageNum];
     delete committedTextRotations[pageNum];
     delete committedTextDocVersions[pageNum];
+    try {
+      activePages.get(pageNum)?.cleanup();
+    } catch {
+      // Ignore cleanup errors on already destroyed pages
+    }
+    activePages.delete(pageNum);
     const layerEl = textLayerEls[pageNum];
     if (layerEl) {
       clearTextLayerElement(layerEl);
@@ -497,6 +519,99 @@
     } finally {
       textExtractor.releaseDestroyedDocument(doc);
     }
+  }
+
+  function ensurePdfWorker(): PDFWorker {
+    if (!pdfWorker || pdfWorker.destroyed) {
+      pdfWorker = createPdfWorker();
+    }
+    return pdfWorker;
+  }
+
+  function flushPendingDestroyDocs(): void {
+    if (pendingDestroyTimer !== undefined) {
+      clearTimeout(pendingDestroyTimer);
+      pendingDestroyTimer = undefined;
+    }
+    if (pendingDestroyDocs.size === 0) return;
+    const docs = Array.from(pendingDestroyDocs);
+    pendingDestroyDocs.clear();
+    for (const doc of docs) {
+      void destroyDoc(doc);
+    }
+  }
+
+  function queueDeferredDestroyDoc(doc: PDFDocumentProxy | null): void {
+    if (!doc) return;
+    if (unmounted) {
+      void destroyDoc(doc);
+      return;
+    }
+    pendingDestroyDocs.add(doc);
+    while (pendingDestroyDocs.size > 1) {
+      const oldest = pendingDestroyDocs.values().next().value;
+      if (!oldest) break;
+      pendingDestroyDocs.delete(oldest);
+      void destroyDoc(oldest);
+    }
+    if (pendingDestroyTimer !== undefined) {
+      clearTimeout(pendingDestroyTimer);
+    }
+    pendingDestroyTimer = setTimeout(() => {
+      pendingDestroyTimer = undefined;
+      flushPendingDestroyDocs();
+    }, 500);
+  }
+
+  function clearSharpenTimer(): void {
+    if (sharpenTimer !== undefined) {
+      clearTimeout(sharpenTimer);
+      sharpenTimer = undefined;
+    }
+  }
+
+  function maybeScheduleSharpen(): void {
+    if (
+      unmounted ||
+      preferDraftDprDocVersion !== docVersion ||
+      sharpenPromotedForDoc ||
+      !livePreview ||
+      isCompiling ||
+      isStale ||
+      !visible ||
+      !currentDoc ||
+      pageCount === 0 ||
+      nearPages.size === 0
+    ) {
+      return;
+    }
+    const targetScale = effectiveScale;
+    for (const p of nearPages) {
+      if (rasteredScaleByPage.get(p) !== targetScale) {
+        return;
+      }
+    }
+    if (sharpenTimer !== undefined) {
+      return;
+    }
+    const scheduledDocVersion = docVersion;
+    sharpenTimer = setTimeout(() => {
+      sharpenTimer = undefined;
+      if (
+        unmounted ||
+        docVersion !== scheduledDocVersion ||
+        preferDraftDprDocVersion !== scheduledDocVersion ||
+        sharpenPromotedForDoc ||
+        !livePreview ||
+        isCompiling ||
+        isStale ||
+        !visible
+      ) {
+        return;
+      }
+      sharpenPromotedForDoc = true;
+      pumpRenderQueue();
+    }, LIVE_SHARPEN_IDLE_MS);
   }
 
   function evictDistantPages(): void {
@@ -601,12 +716,15 @@
     pageNum: number,
     renderDocVersion: number,
     targetScale: number,
+    quality: 'draft' | 'full',
   ): void {
     const renderUserUnit =
       measuredPageViewports.get(pageNum)?.userUnit ??
       pageBaseViewports[pageNum - 1]?.userUnit ??
       1;
     let myHandle: PdfRasterHandle | null = null;
+    let skippedSharpenDueToSelection = false;
+    let wasSharpenOnlyPass = false;
     const isCurrentRaster = () =>
       Boolean(
         myHandle &&
@@ -617,40 +735,69 @@
           effectiveScale === targetScale,
       );
 
-    myHandle = renderPdfPageRaster(doc, pageNum, targetScale, (raster: PendingRasterPayload) => {
-      if (!isCurrentRaster()) return;
-      measuredPageViewports.set(pageNum, raster.baseViewport);
-      const actualUserUnit = raster.baseViewport.userUnit ?? renderUserUnit;
-      if (isPageInActiveSelection(pageNum)) {
-        raster.takeOwnership();
-        setPendingCommit(pageNum, {
-          docVersion: renderDocVersion,
-          scale: targetScale,
-          userUnit: actualUserUnit,
-          rasterCanvas: raster.scratch,
-          pixelWidth: raster.pixelWidth,
-          pixelHeight: raster.pixelHeight,
-          baseViewport: raster.baseViewport,
-          textReady: false,
-          payload: null,
-          textData: null,
-          textLayerFailed: false,
-          rasterApplied: false,
-        });
-        return;
-      }
-      disposePendingCommit(pageNum);
-      deferredReloadPages.delete(pageNum);
-      paintCanvasFromScratch(pageNum, raster.scratch, raster.pixelWidth, raster.pixelHeight, false);
-      applyPageViewportMetadata(pageNum, raster.baseViewport);
-      if (renderedScaleByPage.get(pageNum) !== targetScale) {
-        renderedScaleByPage.delete(pageNum);
-        delete renderedPageScales[pageNum];
-      }
-      clearStaleTextLayerForDoc(pageNum, renderDocVersion);
-    });
+    myHandle = renderPdfPageRaster(
+      doc,
+      pageNum,
+      targetScale,
+      (raster: PendingRasterPayload) => {
+        if (!isCurrentRaster()) return;
+        if (raster.page && currentDoc === doc) {
+          activePages.set(pageNum, raster.page);
+        }
+        measuredPageViewports.set(pageNum, raster.baseViewport);
+        const actualUserUnit = raster.baseViewport.userUnit ?? renderUserUnit;
+        const isSharpenOnlyPass =
+          quality === 'full' &&
+          renderedScaleByPage.get(pageNum) === targetScale &&
+          committedTextDocVersions[pageNum] === renderDocVersion;
+        if (isSharpenOnlyPass) {
+          wasSharpenOnlyPass = true;
+        }
+        if (isPageInActiveSelection(pageNum)) {
+          if (isSharpenOnlyPass) {
+            skippedSharpenDueToSelection = true;
+            return;
+          }
+          raster.takeOwnership();
+          setPendingCommit(pageNum, {
+            docVersion: renderDocVersion,
+            scale: targetScale,
+            userUnit: actualUserUnit,
+            rasterCanvas: raster.scratch,
+            pixelWidth: raster.pixelWidth,
+            pixelHeight: raster.pixelHeight,
+            baseViewport: raster.baseViewport,
+            textReady: false,
+            payload: null,
+            textData: null,
+            textLayerFailed: false,
+            rasterApplied: false,
+          });
+          return;
+        }
+        disposePendingCommit(pageNum);
+        deferredReloadPages.delete(pageNum);
+        paintCanvasFromScratch(pageNum, raster.scratch, raster.pixelWidth, raster.pixelHeight, false);
+        applyPageViewportMetadata(pageNum, raster.baseViewport);
+        if (renderedScaleByPage.get(pageNum) !== targetScale) {
+          renderedScaleByPage.delete(pageNum);
+          delete renderedPageScales[pageNum];
+        }
+        clearStaleTextLayerForDoc(pageNum, renderDocVersion);
+      },
+      {
+        maxDpr: quality === 'draft' ? 1 : 3,
+        cleanup: false,
+        useScratchPool: true,
+      },
+    );
     const handle = myHandle;
-    inFlightRasters.set(pageNum, { scale: targetScale, docVersion: renderDocVersion, handle });
+    inFlightRasters.set(pageNum, {
+      scale: targetScale,
+      docVersion: renderDocVersion,
+      quality,
+      handle,
+    });
 
     void handle.promise
       .then((res) => {
@@ -672,6 +819,9 @@
         }
         if (!res.cancelled) {
           rasteredScaleByPage.set(pageNum, targetScale);
+          if (!skippedSharpenDueToSelection) {
+            rasteredQualityByPage.set(pageNum, quality);
+          }
           if (res.baseViewport && res.baseViewport.width > 0 && res.baseViewport.height > 0) {
             measuredPageViewports.set(pageNum, res.baseViewport);
             if (!isPageDisplayGeometryDeferred(pageNum)) {
@@ -694,9 +844,18 @@
               pageBaseSizes[pageNum - 1] = { width: unscaledW, height: unscaledH };
             }
           }
-          scheduleSyncOrReloadScrollAfterRaster(pageNum);
+          if (!wasSharpenOnlyPass) {
+            scheduleSyncOrReloadScrollAfterRaster(pageNum);
+          }
           if (failedPages.size === 0) {
             pdfRenderError = null;
+          }
+          const allNearRastered =
+            nearPages.size > 0 &&
+            Array.from(nearPages).every((p) => rasteredScaleByPage.get(p) === targetScale);
+          if (allNearRastered) {
+            flushPendingDestroyDocs();
+            maybeScheduleSharpen();
           }
         }
         pumpRenderQueue();
@@ -857,11 +1016,16 @@
     const doc = currentDoc;
     const targetScale = effectiveScale;
     const renderDocVersion = docVersion;
+    const desiredQuality: 'draft' | 'full' =
+      preferDraftDprDocVersion === renderDocVersion && livePreview && !sharpenPromotedForDoc
+        ? 'draft'
+        : 'full';
     const bucketKey = `${renderDocVersion}:${targetScale}`;
     if (failedBucketKey !== bucketKey) {
       failedBucketKey = bucketKey;
       failedPages.clear();
       hasFailedPages = false;
+      clearSharpenTimer();
     }
 
     // Cancel any in-flight raster or text jobs from a previous zoom scale or document
@@ -880,12 +1044,17 @@
     // Discard superseded deferred commits when zoom/doc reverts or advances
     for (const [pageNum, entry] of Array.from(pendingPageCommits.entries())) {
       if (entry.docVersion !== renderDocVersion || entry.scale !== targetScale) {
+        const hadAppliedRaster = entry.rasterApplied;
         disposePendingCommit(pageNum);
         const committedScale = renderedScaleByPage.get(pageNum);
         if (committedScale !== undefined) {
           rasteredScaleByPage.set(pageNum, committedScale);
+          if (!hadAppliedRaster) {
+            rasteredQualityByPage.delete(pageNum);
+          }
         } else {
           rasteredScaleByPage.delete(pageNum);
+          rasteredQualityByPage.delete(pageNum);
         }
       }
     }
@@ -904,10 +1073,19 @@
       if (inFlightRasters.has(pageNum) || inFlightTexts.has(pageNum) || failedPages.has(pageNum)) {
         continue;
       }
-      if (
-        renderedScaleByPage.get(pageNum) === targetScale ||
-        rasteredScaleByPage.get(pageNum) === targetScale
-      ) {
+      const currentQuality = rasteredQualityByPage.get(pageNum);
+      const qualitySatisfied = currentQuality === 'full' || desiredQuality === 'draft';
+      if (rasteredScaleByPage.get(pageNum) === targetScale && qualitySatisfied) {
+        continue;
+      }
+      if (renderedScaleByPage.get(pageNum) === targetScale && qualitySatisfied) {
+        continue;
+      }
+      const isSharpenOnly =
+        desiredQuality === 'full' &&
+        currentQuality === 'draft' &&
+        renderedScaleByPage.get(pageNum) === targetScale;
+      if (isSharpenOnly && isPageInActiveSelection(pageNum)) {
         continue;
       }
       const existingPending = pendingPageCommits.get(pageNum);
@@ -921,7 +1099,7 @@
       if (!canvasEls[pageNum]) {
         continue;
       }
-      startRasterJob(doc, pageNum, renderDocVersion, targetScale);
+      startRasterJob(doc, pageNum, renderDocVersion, targetScale, desiredQuality);
     }
 
     // Queue 2: Page text extraction & TextLayer construction (runs only after raster for that page)
@@ -1114,11 +1292,16 @@
 
       if (!bytes || bytes.byteLength === 0) {
         disconnectPageObserver();
+        observerLayoutVersion += 1;
+        clearSharpenTimer();
+        preferDraftDprDocVersion = 0;
+        sharpenPromotedForDoc = true;
         cancelAllInFlightRenders();
         cancelActiveSyncTextLease(false);
         disposeAllPendingCommits();
         nearPages.clear();
         rasteredScaleByPage.clear();
+        rasteredQualityByPage.clear();
         renderedScaleByPage.clear();
         pageTextDataCache.clear();
         selectedProtectedPages.clear();
@@ -1143,6 +1326,8 @@
         pendingSyncTarget = null;
         pdfRenderError = null;
         docVersion = 0;
+        flushPendingDestroyDocs();
+        activePages.clear();
         const oldDoc = currentDoc;
         currentDoc = null;
         if (oldDoc) {
@@ -1152,7 +1337,7 @@
         return;
       }
 
-      const loadHandle = loadPdfDocument(bytes);
+      const loadHandle = loadPdfDocument(bytes, ensurePdfWorker());
       activeLoadHandle = loadHandle;
 
       void (async () => {
@@ -1169,29 +1354,39 @@
           }
 
           const preservedVisible = visible ? computeCurrentlyVisiblePages(loadedDoc.numPages) : [1];
-
-          const firstViewport = await getPdfPageViewport(loadedDoc, 1);
-          if (unmounted || myLoadSeq !== loadSeq) {
-            return;
-          }
-
+          const uniquePreMeasurePages = Array.from(
+            new Set([
+              1,
+              ...(visible
+                ? preservedVisible.filter((p) => p >= 1 && p <= loadedDoc!.numPages && p !== 1)
+                : []),
+            ]),
+          );
           const preMeasured = new Map<number, PageViewport>();
-          preMeasured.set(1, firstViewport);
-          if (visible) {
-            for (const p of preservedVisible) {
-              if (p === 1 || p < 1 || p > loadedDoc.numPages) continue;
+          const nextActivePages = new Map<number, PDFPageProxy>();
+          let firstViewport!: PageViewport;
+          await Promise.all(
+            uniquePreMeasurePages.map(async (p) => {
               try {
-                const vp = await getPdfPageViewport(loadedDoc, p);
-                if (unmounted || myLoadSeq !== loadSeq) {
-                  return;
+                const { page, viewport } = await getPdfPageWithViewport(loadedDoc!, p);
+                nextActivePages.set(p, page);
+                if (p === 1) {
+                  firstViewport = viewport;
+                  preMeasured.set(1, viewport);
+                } else if (viewport.width > 0 && viewport.height > 0) {
+                  preMeasured.set(p, viewport);
                 }
-                if (vp.width > 0 && vp.height > 0) {
-                  preMeasured.set(p, vp);
+              } catch (err) {
+                if (p === 1) {
+                  throw err;
                 }
-              } catch {
                 // Fall back to preserved or default viewport when pre-measurement fails
               }
-            }
+            }),
+          );
+          if (unmounted || myLoadSeq !== loadSeq) {
+            nextActivePages.clear();
+            return;
           }
 
           // Snapshot active selections synchronously after all viewport awaits so selections
@@ -1204,7 +1399,9 @@
           const getPrevPageSize = (p: number) => prevSizes[p - 1] ?? prevRetainedSizes[p];
           const getPrevPageViewport = (p: number) =>
             prevViewports[p - 1] ?? prevRetainedViewports[p];
-          const prevSlotCount = Math.max(pageCount, deferredRemovedMaxPage);
+          const prevPageCount = pageCount;
+          const prevDeferredRemovedMaxPage = deferredRemovedMaxPage;
+          const prevSlotCount = Math.max(prevPageCount, prevDeferredRemovedMaxPage);
           const selectedOnReload = new Set<number>();
           for (let p = 1; p <= prevSlotCount; p++) {
             if (isPageInActiveSelection(p)) {
@@ -1234,15 +1431,33 @@
           }
           const maxKeptPage = Math.max(loadedDoc.numPages, maxSelectedRemoved);
 
-          disconnectPageObserver();
+          const canReuseObserver = Boolean(
+            visible &&
+              intersectionObserver &&
+              prevPageCount === loadedDoc.numPages &&
+              maxSelectedRemoved === 0 &&
+              prevDeferredRemovedMaxPage === 0,
+          );
+          if (!canReuseObserver) {
+            disconnectPageObserver();
+            observerLayoutVersion += 1;
+          }
           cancelAllInFlightRenders();
           cancelActiveSyncTextLease(false);
           disposeAllPendingCommits();
-          nearPages.clear();
-          for (const p of preservedVisible) {
-            nearPages.add(p);
+          if (!canReuseObserver) {
+            nearPages.clear();
+            for (const p of preservedVisible) {
+              nearPages.add(p);
+            }
+          } else if (nearPages.size === 0) {
+            for (const p of preservedVisible) {
+              nearPages.add(p);
+            }
           }
+          clearSharpenTimer();
           rasteredScaleByPage.clear();
+          rasteredQualityByPage.clear();
           renderedScaleByPage.clear();
           pageTextDataCache.clear();
           selectedProtectedPages.clear();
@@ -1273,8 +1488,11 @@
           const oldDoc = currentDoc;
           currentDoc = loadedDoc;
           transferredOwnership = true;
+          activePages.clear();
+          activePages = nextActivePages;
           if (oldDoc) {
             textExtractor.disposeDocument(oldDoc);
+            queueDeferredDestroyDoc(oldDoc);
           }
 
           const w = firstViewport.width > 0 ? firstViewport.width : 612;
@@ -1307,12 +1525,40 @@
               nextViewports.push(firstViewport);
             }
           }
+          const geometryStable =
+            canReuseObserver &&
+            anchor !== null &&
+            anchor.page <= nextSizes.length &&
+            nextSizes.slice(0, anchor.page).every((sz, idx) => {
+              const prev = prevSizes[idx];
+              return (
+                Boolean(prev) &&
+                Math.abs(sz.width - prev.width) <= 0.5 &&
+                Math.abs(sz.height - prev.height) <= 0.5
+              );
+            });
           pageBaseSizes = nextSizes;
           pageBaseViewports = nextViewports;
           pdfRenderError = null;
+          const prevDocVersion = docVersion;
+          if (
+            prevDocVersion > 0 &&
+            livePreview &&
+            typeof window !== 'undefined' &&
+            (window.devicePixelRatio || 1) > 1.1
+          ) {
+            preferDraftDprDocVersion = myLoadSeq;
+            sharpenPromotedForDoc = false;
+          } else {
+            preferDraftDprDocVersion = 0;
+            sharpenPromotedForDoc = true;
+          }
           docVersion = myLoadSeq;
           loadedPdfId = targetPdfId;
           onpdfLoaded?.(targetPdfId);
+          if (canReuseObserver) {
+            pumpRenderQueue();
+          }
 
           if (pendingSyncTarget && pendingSyncTarget.pdfId === targetPdfId) {
             const queued = pendingSyncTarget;
@@ -1328,7 +1574,13 @@
                 isCurrent: queued.isCurrent,
               });
             }
-          } else if (anchor && !activeSyncAnchor && visible && userScrollGen === startUserScrollGen) {
+          } else if (
+            !geometryStable &&
+            anchor &&
+            !activeSyncAnchor &&
+            visible &&
+            userScrollGen === startUserScrollGen
+          ) {
             const storedAnchor = {
               loadSeq: myLoadSeq,
               ...anchor,
@@ -1349,17 +1601,31 @@
               restoreScrollAnchor(storedAnchor);
             }
           }
-
-          await destroyDoc(oldDoc);
         } catch (err) {
           if (activeLoadHandle === loadHandle) {
             activeLoadHandle = null;
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (
+            pdfWorker?.destroyed ||
+            /worker\b.*\b(?:destroyed|terminated)|\b(?:destroyed|terminated)\b.*\bworker/i.test(
+              errMsg,
+            )
+          ) {
+            if (pdfWorker && !pdfWorker.destroyed) {
+              try {
+                pdfWorker.destroy();
+              } catch {
+                // Ignore cleanup errors on failed worker
+              }
+            }
+            pdfWorker = null;
           }
           if (!unmounted && myLoadSeq === loadSeq) {
             loadedPdfId = 0;
             pendingSyncTarget = null;
             reloadScrollAnchor = null;
-            pdfRenderError = err instanceof Error ? err.message : String(err);
+            pdfRenderError = errMsg;
             onpdfLoaded?.(0);
           }
         } finally {
@@ -1395,7 +1661,7 @@
   }
 
   $effect(() => {
-    const ver = docVersion;
+    const layoutVer = observerLayoutVersion;
     const isVis = visible;
     const vp = viewportEl;
     untrack(() => {
@@ -1408,9 +1674,32 @@
       if (w > 40 && containerWidth !== w) {
         containerWidth = w;
       }
-      if (ver > 0 && currentDoc && pageCount > 0) {
+      if (layoutVer >= 0 && currentDoc && pageCount > 0) {
         void setupPageObserver();
       }
+    });
+  });
+
+  // Promote draft-DPR Live Preview pages to full HiDPI quality once idle, or immediately if Live Preview turns off
+  $effect(() => {
+    const isLive = livePreview;
+    const compiling = isCompiling;
+    const stale = isStale;
+    const isVis = visible;
+    const ver = docVersion;
+    untrack(() => {
+      if (ver <= 0) return;
+      if (!isLive && preferDraftDprDocVersion === ver && !sharpenPromotedForDoc) {
+        clearSharpenTimer();
+        sharpenPromotedForDoc = true;
+        pumpRenderQueue();
+        return;
+      }
+      if (compiling || stale || !isVis) {
+        clearSharpenTimer();
+        return;
+      }
+      maybeScheduleSharpen();
     });
   });
 
@@ -1427,6 +1716,7 @@
   });
 
   onMount(() => {
+    ensurePdfWorker();
     const initialW = measureViewportWidth(viewportEl);
     if (initialW > 40) {
       containerWidth = initialW;
@@ -1558,7 +1848,21 @@
           break;
         }
       }
-      if (touchedPending || releasedProtected || releasedRemoved) {
+      let needsSharpenPump = false;
+      if (preferDraftDprDocVersion === docVersion && sharpenPromotedForDoc) {
+        for (const p of nearPages) {
+          if (
+            rasteredScaleByPage.get(p) === effectiveScale &&
+            rasteredQualityByPage.get(p) === 'draft' &&
+            !inFlightRasters.has(p) &&
+            !isPageInActiveSelection(p)
+          ) {
+            needsSharpenPump = true;
+            break;
+          }
+        }
+      }
+      if (touchedPending || releasedProtected || releasedRemoved || needsSharpenPump) {
         evictDistantPages();
         pumpRenderQueue();
       }
@@ -1579,6 +1883,11 @@
       if (resizeTimer !== undefined) {
         clearTimeout(resizeTimer);
       }
+      if (pendingDestroyTimer !== undefined) {
+        clearTimeout(pendingDestroyTimer);
+        pendingDestroyTimer = undefined;
+      }
+      clearSharpenTimer();
       document.removeEventListener('selectionchange', onSelectionChange);
       viewportEl?.removeEventListener('wheel', onViewportInteract);
       viewportEl?.removeEventListener('pointerdown', onViewportInteract);
@@ -1589,14 +1898,30 @@
       cancelAllInFlightRenders();
       cancelActiveSyncTextLease(false);
       disposeAllPendingCommits();
-      if (activeLoadHandle) {
-        void activeLoadHandle.cancel();
-        activeLoadHandle = null;
-      }
+      const loadCancelPromise = activeLoadHandle ? activeLoadHandle.cancel() : Promise.resolve();
+      activeLoadHandle = null;
       textExtractor.disposeAll();
+      activePages.clear();
+      const docsToDestroy: PDFDocumentProxy[] = [...pendingDestroyDocs];
+      pendingDestroyDocs.clear();
       const docToDestroy = currentDoc;
       currentDoc = null;
-      void destroyDoc(docToDestroy);
+      if (docToDestroy) {
+        docsToDestroy.push(docToDestroy);
+      }
+      const workerToDestroy = pdfWorker;
+      pdfWorker = null;
+      clearPdfScratchCanvasPool();
+      void Promise.allSettled([
+        ...docsToDestroy.map((doc) => destroyDoc(doc)),
+        loadCancelPromise,
+      ]).finally(() => {
+        try {
+          workerToDestroy?.destroy();
+        } catch {
+          // Ignore worker destroy errors on unmount
+        }
+      });
     };
   });
 

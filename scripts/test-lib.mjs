@@ -40,7 +40,9 @@ import {
   extractPdfPageMediaBoxesDetailed,
 } from '../src/lib/pdf-boxes.ts';
 import {
+  LIVE_DIFF_DEBOUNCE_MS,
   LIVE_DRAFT_COMPILE_DEBOUNCE_MS,
+  LIVE_SHARPEN_IDLE_MS,
   classifyLiveCompileError,
   computeBibFingerprint,
   computeGentleScrollTarget,
@@ -3670,7 +3672,9 @@ function loadWorkerPreambleTools() {
 }
 
 test('Precompiled preamble planning: TeX-aware split, safety checks, recorder parsing, and padding', () => {
-  assert.equal(LIVE_DRAFT_COMPILE_DEBOUNCE_MS, 110);
+  assert.equal(LIVE_DIFF_DEBOUNCE_MS, 50);
+  assert.equal(LIVE_DRAFT_COMPILE_DEBOUNCE_MS, 0);
+  assert.equal(LIVE_SHARPEN_IDLE_MS, 280);
   const tools = loadWorkerPreambleTools();
   assert.ok(tools);
   const {
@@ -19917,4 +19921,239 @@ test('synctex-text: Round-39 review fixes (#1, #2, #3, #4, #5, #6, #7)', () => {
   assert.equal(bottomWithProsePeer.line, 3);
   assert.equal(opaqueBoundarySrc.split('\n')[2].slice(bottomWithProsePeer.fromCol, bottomWithProsePeer.toCol), 'Proof');
   assert.equal(bottomWithProsePeer.matchQuality, 'context', 'opaque-bottom-with-real-prose-peer');
+});
+
+test('Live Preview speedup: onPdfReady parallel post-compile & cleanupPage option', async () => {
+  const createDeferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const withTimeout = (promise, ms, label) => {
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  };
+  const createMockSession = ({ onAuxRead, compileFn }) => {
+    let initialized = false;
+    const worker = {
+      onmessage: null,
+      postMessage: (msg) => {
+        if (msg && typeof msg === 'object' && msg.load_shell_handler_script) {
+          queueMicrotask(() => {
+            worker.onmessage?.({
+              data: { shell_handler_script_loaded: msg.load_shell_handler_script },
+            });
+          });
+          return;
+        }
+        if (msg && typeof msg === 'object' && msg.difftexr_read_aux_files) {
+          onAuxRead?.(msg.difftexr_read_aux_files, worker);
+        }
+      },
+    };
+    const runner = {
+      worker,
+      isInitialized: () => initialized,
+      initialize: async () => {
+        initialized = true;
+      },
+      terminate: () => {
+        initialized = false;
+      },
+    };
+    const tool = { compile: compileFn };
+    return { runner, pdflatex: tool, xelatex: tool };
+  };
+
+  const validPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  const rawLog = 'This is pdfTeX\n(./diff.tex\n! Warning on line 3\n)\n';
+  const rewrittenLogText = 'This is pdfTeX\n(./main.tex\n! Warning on line 3\n)\n';
+  const auxPayload = [{ path: 'main.aux', bytes: encoder.encode('\\relax\n') }];
+
+  // Case 1: Early onPdfReady + parallel rewriteLog and aux capture
+  const rewriteDeferred = createDeferred();
+  const rewriteCalledDeferred = createDeferred();
+  const auxReadCalledDeferred = createDeferred();
+  const onPdfReadyDeferred = createDeferred();
+  let rewriteCalled = false;
+  let rewriteResolved = false;
+  let auxReadCalled = false;
+  let auxResolved = false;
+  let auxRequestId = null;
+  let activeWorker = null;
+  let onPdfReadySawPending = false;
+  let compileSettled = false;
+  const earlyPayloads = [];
+
+  const compiler1 = new TexCompiler({
+    auxCaptureTimeoutMs: 2_000,
+    createRunnerSession: () =>
+      createMockSession({
+        onAuxRead: (req, worker) => {
+          auxRequestId = req.requestId;
+          activeWorker = worker;
+          auxReadCalled = true;
+          auxReadCalledDeferred.resolve();
+        },
+        compileFn: async () => ({
+          success: true,
+          pdf: validPdf,
+          logs: [{ cmd: 'pdflatex', log: rawLog }],
+          log: rawLog,
+          exitCode: 0,
+        }),
+      }),
+  });
+
+  const compilePromise = compiler1
+    .compile('\\documentclass{article}\\begin{document}Hi\\end{document}', {
+      engine: 'pdflatex',
+      captureAux: true,
+      lineMapText: '1 1\n',
+      rewriteLog: () => {
+        rewriteCalled = true;
+        rewriteCalledDeferred.resolve();
+        return rewriteDeferred.promise;
+      },
+      onPdfReady: (early) => {
+        earlyPayloads.push(early);
+        onPdfReadySawPending = !rewriteResolved && !auxResolved && !compileSettled;
+        onPdfReadyDeferred.resolve();
+      },
+    })
+    .finally(() => {
+      compileSettled = true;
+    });
+
+  await withTimeout(onPdfReadyDeferred.promise, 1_000, 'onPdfReady callback');
+  assert.equal(earlyPayloads.length, 1);
+  assert.ok(earlyPayloads[0]?.pdf instanceof Uint8Array);
+  assert.deepEqual(Array.from(earlyPayloads[0].pdf), Array.from(validPdf));
+  assert.equal(onPdfReadySawPending, true);
+  assert.equal(rewriteResolved, false);
+  assert.equal(auxResolved, false);
+  assert.equal(compileSettled, false);
+
+  await withTimeout(
+    Promise.all([rewriteCalledDeferred.promise, auxReadCalledDeferred.promise]),
+    1_000,
+    'concurrent rewriteLog and difftexr_read_aux_files invocations',
+  );
+  assert.equal(rewriteCalled, true);
+  assert.equal(auxReadCalled, true);
+  assert.equal(rewriteResolved, false);
+  assert.equal(auxResolved, false);
+  assert.equal(compileSettled, false);
+
+  rewriteResolved = true;
+  rewriteDeferred.resolve(rewrittenLogText);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(compileSettled, false);
+
+  auxResolved = true;
+  assert.notEqual(auxRequestId, null);
+  activeWorker?.onmessage?.({
+    data: {
+      requestId: auxRequestId,
+      difftexr_aux_files: auxPayload,
+      truncated: false,
+    },
+  });
+
+  const res1 = await withTimeout(compilePromise, 1_000, 'Case 1 compile() completion');
+  assert.equal(res1.success, true);
+  assert.equal(res1.log, rawLog);
+  assert.equal(res1.rewrittenLog, rewrittenLogText);
+  assert.ok(res1.pdf && res1.pdf.byteLength === validPdf.byteLength);
+  assert.equal(res1.auxTruncated, false);
+  assert.equal(res1.auxFiles?.length, 1);
+  assert.equal(res1.auxFiles?.[0].path, 'main.aux');
+  assert.equal(new TextDecoder().decode(res1.auxFiles?.[0].bytes), '\\relax\n');
+  compiler1.dispose();
+
+  // Case 2: Non-fatal rewriteLog failure after onPdfReady falls back to rawLog
+  let early2 = null;
+  const compiler2 = new TexCompiler({
+    createRunnerSession: () =>
+      createMockSession({
+        compileFn: async () => ({
+          success: true,
+          pdf: validPdf,
+          logs: [{ cmd: 'pdflatex', log: rawLog }],
+          log: rawLog,
+          exitCode: 0,
+        }),
+      }),
+  });
+
+  const res2 = await compiler2.compile('\\documentclass{article}\\begin{document}Hi\\end{document}', {
+    engine: 'pdflatex',
+    lineMapText: '1 1\n',
+    rewriteLog: () => Promise.reject(new Error('worker hiccup')),
+    onPdfReady: (early) => {
+      early2 = early;
+    },
+  });
+  assert.ok(early2 && early2.pdf instanceof Uint8Array);
+  assert.equal(early2.pdf.byteLength, validPdf.byteLength);
+  assert.equal(res2.success, true);
+  assert.equal(res2.rewrittenLog, rawLog);
+  assert.ok(res2.pdf && res2.pdf.byteLength === validPdf.byteLength);
+  compiler2.dispose();
+
+  // Case 3: createPageTextExtractor({ cleanupPage: false }) vs default
+  let cleanupCalls = 0;
+  const createCleanupDoc = () => ({
+    getPage: async () => ({
+      getViewport: ({ scale }) => ({
+        width: 600 * scale,
+        height: 800 * scale,
+        scale,
+        rotation: 0,
+        viewBox: [0, 0, 600, 800],
+        transform: [scale, 0, 0, -scale, 0, 800 * scale],
+        userUnit: 1,
+      }),
+      getTextContent: async () => ({
+        items: [
+          {
+            str: 'hello',
+            dir: 'ltr',
+            width: 30,
+            height: 10,
+            transform: [10, 0, 0, 10, 50, 700],
+            fontName: 'g_d0_f1',
+            hasEOL: true,
+          },
+        ],
+        styles: { g_d0_f1: { fontFamily: 'serif', ascent: 0.8, descent: -0.2, vertical: false } },
+        lang: null,
+      }),
+      cleanup: () => {
+        cleanupCalls += 1;
+      },
+    }),
+  });
+
+  const noCleanupExtractor = createPageTextExtractor({ cleanupPage: false });
+  const extractedNoCleanup = await noCleanupExtractor.acquire(createCleanupDoc(), 1).promise;
+  assert.ok(extractedNoCleanup && extractedNoCleanup.textData.spans[0].str === 'hello');
+  assert.equal(cleanupCalls, 0);
+  noCleanupExtractor.disposeAll();
+
+  cleanupCalls = 0;
+  const defaultExtractor = createPageTextExtractor();
+  const extractedDefault = await defaultExtractor.acquire(createCleanupDoc(), 1).promise;
+  assert.ok(extractedDefault && extractedDefault.textData.spans[0].str === 'hello');
+  assert.equal(cleanupCalls, 1);
+  defaultExtractor.disposeAll();
 });
