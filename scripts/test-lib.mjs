@@ -16633,3 +16633,447 @@ test('synctex-text: Round-34 review fixes (#1, #2, #3, #4)', () => {
   );
   assert.equal(invVisibleTwoP7.matchQuality, 'exact');
 });
+
+test('synctex-text: Round-35 review fixes (#1, #2, #3, #4)', () => {
+  const singleProofPage = (pageNum) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+    ],
+  });
+  const twoColPage = (pageNum, colSide) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans:
+      colSide === 'right'
+        ? [
+            { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          ]
+        : [
+            { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Right col note.', left: 342, top: 72, width: 68, height: 10, baselineY: 80, hasEOL: true },
+          ],
+  });
+
+  // #1 (M1): Wrapping two-column non-opaque prose keeps clicked-page exact word match
+  const wrapTwoColSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete. Continuation onto page 6.',
+    '\\end{document}',
+  ].join('\n');
+  const invWrapP5R = refineInverseSyncTarget(twoColPage(5, 'right'), 354, 77, wrapTwoColSrc, 3, {
+    syncTexLinePages: [5, 6],
+    getSyncTexLinePages: () => [5, 6],
+  });
+  assert.equal(invWrapP5R.line, 3);
+  assert.equal(wrapTwoColSrc.split('\n')[2].slice(invWrapP5R.fromCol, invWrapP5R.toCol), 'Proof');
+  assert.equal(invWrapP5R.matchQuality, 'exact');
+
+  const wrapCondTwoColSrc = [
+    '\\documentclass{article}',
+    '\\newcount\\flag \\flag=1',
+    '\\ifnum\\flag=1\\twocolumn\\else\\onecolumn\\fi',
+    '\\[x=1\\]\\newpage Proof complete. Continuation onto page 6.',
+  ].join('\n');
+  const invWrapCondP5R = refineInverseSyncTarget(
+    twoColPage(5, 'right'),
+    354,
+    77,
+    wrapCondTwoColSrc,
+    4,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invWrapCondP5R.line, 4);
+  assert.equal(
+    wrapCondTwoColSrc.split('\n')[3].slice(invWrapCondP5R.fromCol, invWrapCondP5R.toCol),
+    'Proof',
+  );
+  assert.equal(invWrapCondP5R.matchQuality, 'exact');
+
+  const wrapBeforeTwoColSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    'Continuation from page 5. Proof complete.\\newpage \\[x=1\\]',
+    '\\end{document}',
+  ].join('\n');
+  const invWrapBeforeP6L = refineInverseSyncTarget(
+    twoColPage(6, 'left'),
+    85,
+    77,
+    wrapBeforeTwoColSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invWrapBeforeP6L.line, 3);
+  assert.equal(
+    wrapBeforeTwoColSrc.split('\n')[2].slice(invWrapBeforeP6L.fromCol, invWrapBeforeP6L.toCol),
+    'Proof',
+  );
+  assert.equal(invWrapBeforeP6L.matchQuality, 'exact');
+
+  const opaqueTwoColSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  assert.equal(
+    refineInverseSyncTarget(twoColPage(5, 'right'), 354, 77, opaqueTwoColSrc, 3, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+    }).matchQuality,
+    'fallback',
+  );
+
+  // #2 (M2): Shared-line multi-row display splits + monotonic source-order row matching
+  const sharedTwoRowSrc = [
+    '\\begin{align*}',
+    '  a &= b \\\\ x &= 1',
+    '\\end{align*}',
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.',
+  ].join('\n');
+  const invSharedTwoBoth = refineInverseSyncTarget(
+    {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 260, top: 42, width: 30, height: 10, baselineY: 50, hasEOL: true },
+        { str: 'a = b', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    sharedTwoRowSrc,
+    4,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 2 ? [4, 5] : [5, 6]),
+    },
+  );
+  assert.equal(invSharedTwoBoth.line, 4);
+  assert.equal(invSharedTwoBoth.matchedWord, true);
+  assert.equal(invSharedTwoBoth.matchQuality, 'context');
+
+  const invSharedTwoAbOnly = refineInverseSyncTarget(
+    {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'a = b', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    sharedTwoRowSrc,
+    4,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 2 ? [4, 5] : [5, 6]),
+    },
+  );
+  assert.equal(invSharedTwoAbOnly.line, 4);
+  assert.equal(invSharedTwoAbOnly.matchedWord, true);
+  assert.equal(invSharedTwoAbOnly.matchQuality, 'context');
+
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 5,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+        ],
+      },
+      85,
+      107,
+      sharedTwoRowSrc,
+      4,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: (ln) => (ln === 2 ? [4, 5] : [5, 6]),
+      },
+    ).matchQuality,
+    'fallback',
+  );
+
+  const sharedThreeRowSrc = [
+    '\\begin{align*}',
+    '  a &= b \\\\ c &= d \\\\ x &= 1',
+    '\\end{align*}',
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.',
+  ].join('\n');
+  const invSharedThreeOutOfOrder = refineInverseSyncTarget(
+    {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 260, top: 42, width: 30, height: 10, baselineY: 50, hasEOL: true },
+        { str: 'c = d', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    sharedThreeRowSrc,
+    4,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 2 ? [4, 5] : [5, 6]),
+    },
+  );
+  assert.equal(invSharedThreeOutOfOrder.matchedWord, true);
+  assert.equal(invSharedThreeOutOfOrder.matchQuality, 'context');
+
+  const invSharedThreeMissingTail = refineInverseSyncTarget(
+    {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'c = d', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    sharedThreeRowSrc,
+    4,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 2 ? [4, 5] : [5, 6]),
+    },
+  );
+  assert.equal(invSharedThreeMissingTail.matchedWord, true);
+  assert.equal(invSharedThreeMissingTail.matchQuality, 'context');
+
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 5,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'c = d', left: 260, top: 42, width: 30, height: 10, baselineY: 50, hasEOL: true },
+          { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+        ],
+      },
+      85,
+      107,
+      sharedThreeRowSrc,
+      4,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: (ln) => (ln === 2 ? [4, 5] : [5, 6]),
+      },
+    ).matchQuality,
+    'fallback',
+  );
+
+  // #3 (M3): Mixed-script and number-unit math expressions stay math-only
+  const twoColOpaqueRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, unitSpanStr] of [
+    ['neg-unit-um', 'L = 10 \u03bcm'],
+    ['neg-unit-micro', 'L = 10 \u00b5m'],
+    ['neg-unit-multi', 'L = 10 \u03bcm, W = 20 \u03bcm'],
+    ['neg-unit-kohm', 'R = 5 k\u03a9'],
+    ['neg-unit-eV', 'E = 5 eV'],
+    ['neg-unit-Pa', 'P = 100 Pa'],
+    ['neg-unit-MeV', 'E = 10 MeV'],
+    ['neg-unit-au', 'L = 10 au'],
+    ['neg-unit-cyr-mkm', 'L = 10 \u043c\u043a\u043c'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(
+        {
+          pageNum: 1,
+          viewportWidth: 600,
+          viewportHeight: 800,
+          spans: [
+            { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Proof complete.', left: 395, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+            { str: unitSpanStr, left: 395, top: 92, width: 85, height: 10, baselineY: 100, hasEOL: true },
+          ],
+        },
+        405,
+        77,
+        twoColOpaqueRightSrc,
+        3,
+      ).matchQuality,
+      'fallback',
+      label,
+    );
+  }
+
+  const twoColRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, proseSpanStr] of [
+    ['pos-ru-ili', 'n = 2 \u0438\u043b\u0438 m = 3.'],
+    ['pos-fr-ou', 'n = 2 ou m = 3.'],
+    ['pos-el-kai', 'n = 2 \u03ba\u03b1\u03b9 m = 3.'],
+    ['pos-ja-matawa', 'n = 2 \u307e\u305f\u306f m = 3.'],
+    ['pos-zh-huo', 'n = 2 \u6216 m = 3.'],
+    ['pos-ru-pust', '\u041f\u0443\u0441\u0442\u044c n = 2.'],
+  ]) {
+    const invPos = refineInverseSyncTarget(
+      {
+        pageNum: 2,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Proof complete.', left: 375, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          { str: proseSpanStr, left: 375, top: 92, width: 85, height: 10, baselineY: 100, hasEOL: true },
+        ],
+      },
+      385,
+      77,
+      twoColRightSrc,
+      3,
+    );
+    assert.equal(invPos.line, 3, label);
+    assert.equal(invPos.matchQuality, 'exact', label);
+  }
+
+  // #4 (M4): Rigid dimen assignments render trailing plus/minus text while glue assignments consume it
+  const rigidParindentPlusSrc =
+    '\\[x=1\\]\\newpage\\parindent=0pt plus \\the\\dimen0\\newpage Plus';
+  const invRigidPlusP6 = refineInverseSyncTarget(
+    {
+      pageNum: 6,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'plus 10pt', left: 72, top: 72, width: 42, height: 10, baselineY: 80, hasEOL: true },
+      ],
+    },
+    82,
+    77,
+    rigidParindentPlusSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(
+    rigidParindentPlusSrc.slice(invRigidPlusP6.fromCol, invRigidPlusP6.toCol),
+    'plus',
+  );
+  assert.equal(invRigidPlusP6.fromCol, rigidParindentPlusSrc.indexOf('plus'));
+  assert.equal(invRigidPlusP6.matchQuality, 'exact');
+
+  const invRigidPlusP7 = refineInverseSyncTarget(
+    {
+      pageNum: 7,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Plus', left: 72, top: 72, width: 22, height: 10, baselineY: 80, hasEOL: true },
+      ],
+    },
+    82,
+    77,
+    rigidParindentPlusSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(invRigidPlusP7.fromCol, rigidParindentPlusSrc.lastIndexOf('Plus'));
+  assert.equal(invRigidPlusP7.matchQuality, 'exact');
+
+  for (const [label, rigidSrc, clickLine] of [
+    ['rigid-parindent-0pt-plus-1pt', '\\[x=1\\]\\newpage\\parindent=0pt plus 1pt\\newpage Proof complete.', 1],
+    ['rigid-dimen0-0pt-plus-1pt', '\\[x=1\\]\\newpage\\dimen0=0pt plus 1pt\\newpage Proof complete.', 1],
+    [
+      'rigid-advance-parindent-the',
+      '\\[x=1\\]\\newpage\\advance\\parindent by 0pt plus \\the\\dimen0\\newpage Proof complete.',
+      1,
+    ],
+    [
+      'rigid-newdimen-plus-the',
+      '\\newdimen\\mydim\n\\[x=1\\]\\newpage\\mydim=0pt plus \\the\\dimen0\\newpage Proof complete.',
+      2,
+    ],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(6), 85, 77, rigidSrc, clickLine, {
+        syncTexLinePages: [5, 6, 7],
+        getSyncTexLinePages: () => [5, 6, 7],
+      }).matchQuality,
+      'fallback',
+      `${label}-p6`,
+    );
+    const invRigidP7 = refineInverseSyncTarget(
+      singleProofPage(7),
+      85,
+      77,
+      rigidSrc,
+      clickLine,
+      { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+    );
+    const rigidLineText = rigidSrc.split('\n')[clickLine - 1];
+    assert.equal(
+      rigidLineText.slice(invRigidP7.fromCol, invRigidP7.toCol),
+      'Proof',
+      `${label}-p7-word`,
+    );
+    assert.equal(invRigidP7.matchQuality, 'exact', `${label}-p7-exact`);
+  }
+
+  for (const [label, glueSrc, clickLine] of [
+    ['glue-parskip-the-dimen0', '\\[x=1\\]\\newpage\\parskip=0pt plus \\the\\dimen0\\newpage Proof complete.', 1],
+    [
+      'glue-newlength-dimexpr',
+      '\\newlength\\mylen\n\\[x=1\\]\\newpage\\mylen=0pt plus \\dimexpr1pt+2pt\\relax\\newpage Proof complete.',
+      2,
+    ],
+    [
+      'glue-advance-parskip-dimexpr',
+      '\\[x=1\\]\\newpage\\advance\\parskip by 0pt plus \\dimexpr1pt+2pt\\relax\\newpage Proof complete.',
+      1,
+    ],
+    [
+      'glue-skip0-dimexpr',
+      '\\[x=1\\]\\newpage\\skip0=0pt plus \\dimexpr1pt+2pt\\relax\\newpage Proof complete.',
+      1,
+    ],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(5), 85, 77, glueSrc, clickLine, {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+      }).matchQuality,
+      'fallback',
+      `${label}-p5`,
+    );
+    const invGlueP6 = refineInverseSyncTarget(singleProofPage(6), 85, 77, glueSrc, clickLine, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+    });
+    const glueLineText = glueSrc.split('\n')[clickLine - 1];
+    assert.equal(
+      glueLineText.slice(invGlueP6.fromCol, invGlueP6.toCol),
+      'Proof',
+      `${label}-p6-word`,
+    );
+    assert.equal(invGlueP6.matchQuality, 'exact', `${label}-p6-exact`);
+  }
+});
