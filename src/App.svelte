@@ -2175,7 +2175,7 @@
     mainFile: string,
     targetPath: string,
     targetLine?: number,
-  ): { declaredLengthMacros?: Set<string>; declaredGlueMacros?: Set<string> } {
+  ): { declaredLengthMacros?: Set<string>; declaredGlueMacros?: Set<string>; isFleqn?: boolean } {
     const textFiles = files
       .filter((f) => f.kind === 'text' && typeof f.text === 'string')
       .map((f) => ({ path: f.path, text: f.text ?? '' }));
@@ -2184,6 +2184,7 @@
       declaredLengthMacros:
         info.declaredLengthMacros.size > 0 ? info.declaredLengthMacros : undefined,
       declaredGlueMacros: info.declaredGlueMacros.size > 0 ? info.declaredGlueMacros : undefined,
+      isFleqn: info.isFleqn ? true : undefined,
     };
   }
 
@@ -2746,6 +2747,7 @@
           pageDisplayLines: diffPageLines,
           declaredLengthMacros: diffDeclaredLengthInfo.declaredLengthMacros,
           declaredGlueMacros: diffDeclaredLengthInfo.declaredGlueMacros,
+          isFleqn: diffDeclaredLengthInfo.isFleqn,
           syncTexLineRects: diffLineRects,
           getSyncTexLinePages: diffSyncTexIndex
             ? (ln: number) => getSyncTexLinePages(diffSyncTexIndex, dm.file, ln)
@@ -2783,6 +2785,7 @@
           pageDisplayLines: srcPageLines,
           declaredLengthMacros: srcDeclaredLengthInfo.declaredLengthMacros,
           declaredGlueMacros: srcDeclaredLengthInfo.declaredGlueMacros,
+          isFleqn: srcDeclaredLengthInfo.isFleqn,
           syncTexLineRects: srcLineRects,
           getSyncTexLinePages: sourceSyncTexIndex
             ? (ln: number) => getSyncTexLinePages(sourceSyncTexIndex, srcMatch.file, ln)

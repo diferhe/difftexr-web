@@ -17850,3 +17850,628 @@ test('synctex-text: Round-36 review fixes (#1, #2, #3, #4, #5)', () => {
     'neg-no-continuation-text',
   );
 });
+
+test('synctex-text: Round-37 review fixes (#1, #2, #3, #4, #5)', () => {
+  const singleProofPage = (pageNum) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+    ],
+  });
+  const twoColRightSpans = (rightSpans) => ({
+    pageNum: 5,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+      ...rightSpans,
+    ],
+  });
+
+  // #1 (M1): Flush-left fleqn opaque formula cannot masquerade as wrapped prose without positive multi-line wrap
+  const fleqnLine3 = '\\[\\opaqueMacro\\]\\newpage Proof complete. The last part is on page six.';
+  for (const [label, preamble] of [
+    ['docclass-fleqn', ['\\documentclass[twocolumn,fleqn]{article}', '\\setlength{\\mathindent}{0pt}', '\\begin{document}']],
+    ['usepackage-amsmath-fleqn', ['\\documentclass[twocolumn]{article}', '\\usepackage[fleqn]{amsmath}', '\\begin{document}']],
+    ['passoptions-fleqn', ['\\documentclass[twocolumn]{article}', '\\PassOptionsToClass{fleqn}{article}', '\\begin{document}']],
+    ['env-fleqn', ['\\documentclass[twocolumn]{article}', '\\begin{document}', '\\begin{fleqn}']],
+  ]) {
+    const src = [...preamble, fleqnLine3, '\\end{document}'].join('\n');
+    const lineNo = preamble.length + 1;
+    assert.equal(
+      refineInverseSyncTarget(
+        twoColRightSpans([
+          { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+        ]),
+        354,
+        77,
+        src,
+        lineNo,
+        {
+          syncTexLinePages: [5, 6],
+          getSyncTexLinePages: () => [5, 6],
+          syncTexLineRects: [{ left: 340, top: 71, width: 74, height: 12 }],
+        },
+      ).matchQuality,
+      'fallback',
+      `${label}-single-line-formula`,
+    );
+
+    assert.equal(
+      refineInverseSyncTarget(
+        twoColRightSpans([
+          { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'The theorem holds.', left: 342, top: 84, width: 88, height: 10, baselineY: 92, hasEOL: true },
+        ]),
+        354,
+        77,
+        src,
+        lineNo,
+        {
+          syncTexLinePages: [5, 6],
+          getSyncTexLinePages: () => [5, 6],
+          syncTexLineRects: [{ left: 340, top: 71, width: 74, height: 12 }],
+        },
+      ).matchQuality,
+      'fallback',
+      `${label}-unrelated-next-para`,
+    );
+
+    const wrappedPos = refineInverseSyncTarget(
+      twoColRightSpans([
+        { str: 'Proof complete. The last', left: 342, top: 72, width: 120, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'part is on', left: 342, top: 84, width: 52, height: 10, baselineY: 92, hasEOL: true },
+      ]),
+      354,
+      77,
+      src,
+      lineNo,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+        syncTexLineRects: [{ left: 340, top: 71, width: 124, height: 24 }],
+      },
+    );
+    assert.equal(wrappedPos.line, lineNo, `${label}-wrapped-pos`);
+    assert.equal(fleqnLine3.slice(wrappedPos.fromCol, wrappedPos.toCol), 'Proof', `${label}-wrapped-pos`);
+    assert.equal(wrappedPos.matchQuality, 'context', `${label}-wrapped-pos`);
+  }
+
+  // Cross-file main.tex [fleqn] + chapter.tex without any \newlength declarations
+  const crossFleqnChapter = '\\[\\opaqueMacro\\]\\newpage Proof complete. The last part is on page six.';
+  const crossFleqnInfo = extractProjectDeclaredLengthInfo(
+    [
+      { path: 'main.tex', text: '\\documentclass[twocolumn,fleqn]{article}\n\\input{chapter}' },
+      { path: 'chapter.tex', text: crossFleqnChapter },
+    ],
+    'main.tex',
+    'chapter.tex',
+    1,
+  );
+  assert.equal(crossFleqnInfo.isFleqn, true);
+  assert.equal(
+    refineInverseSyncTarget(
+      twoColRightSpans([
+        { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+      ]),
+      354,
+      77,
+      crossFleqnChapter,
+      1,
+      {
+        declaredLengthMacros: crossFleqnInfo.declaredLengthMacros,
+        declaredGlueMacros: crossFleqnInfo.declaredGlueMacros,
+        isFleqn: crossFleqnInfo.isFleqn,
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+        syncTexLineRects: [{ left: 340, top: 71, width: 74, height: 12 }],
+      },
+    ).matchQuality,
+    'fallback',
+  );
+
+  // Equation tag on the clicked baseline rejects natural wrap even in non-fleqn
+  for (const [tagLabel, tagSrc] of [
+    ['bracket-tag', ['\\documentclass[twocolumn]{article}', '\\begin{document}', fleqnLine3, '\\end{document}'].join('\n')],
+    [
+      'equation-tag',
+      [
+        '\\documentclass[twocolumn]{article}',
+        '\\begin{document}',
+        '\\begin{equation}\\opaqueMacro\\end{equation}\\newpage Proof complete. The last part is on page six.',
+        '\\end{document}',
+      ].join('\n'),
+    ],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(
+        twoColRightSpans([
+          { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+          { str: '(1)', left: 530, top: 72, width: 16, height: 10, baselineY: 80, hasEOL: true },
+        ]),
+        354,
+        77,
+        tagSrc,
+        3,
+        {
+          syncTexLinePages: [5, 6],
+          getSyncTexLinePages: () => [5, 6],
+          syncTexLineRects: [{ left: 340, top: 71, width: 74, height: 12 }],
+        },
+      ).matchQuality,
+      'fallback',
+      tagLabel,
+    );
+  }
+
+  // flalign*, wide single-line non-fleqn formula, and \usepackage[draft]{fleqn}
+  assert.equal(
+    refineInverseSyncTarget(
+      twoColRightSpans([
+        { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+      ]),
+      354,
+      77,
+      [
+        '\\documentclass[twocolumn]{article}',
+        '\\begin{document}',
+        '\\begin{flalign*}\\opaqueMacro\\end{flalign*}\\newpage Proof complete. The last part is on page six.',
+        '\\end{document}',
+      ].join('\n'),
+      3,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+        syncTexLineRects: [{ left: 340, top: 71, width: 74, height: 12 }],
+      },
+    ).matchQuality,
+    'fallback',
+    'flalign-flush-left',
+  );
+  assert.equal(
+    refineInverseSyncTarget(
+      twoColRightSpans([
+        { str: 'Proof complete. Wide formula padding here.', left: 342, top: 72, width: 175, height: 10, baselineY: 80, hasEOL: true },
+      ]),
+      354,
+      77,
+      ['\\documentclass[twocolumn]{article}', '\\begin{document}', fleqnLine3, '\\end{document}'].join('\n'),
+      3,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+        syncTexLineRects: [{ left: 340, top: 71, width: 180, height: 12 }],
+      },
+    ).matchQuality,
+    'fallback',
+    'wide-non-fleqn-single-line',
+  );
+  assert.equal(
+    refineInverseSyncTarget(
+      twoColRightSpans([
+        { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+      ]),
+      354,
+      77,
+      ['\\documentclass[twocolumn]{article}', '\\usepackage[draft]{fleqn}', '\\begin{document}', fleqnLine3, '\\end{document}'].join('\n'),
+      4,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+        syncTexLineRects: [{ left: 340, top: 71, width: 74, height: 12 }],
+      },
+    ).matchQuality,
+    'fallback',
+    'usepackage-draft-fleqn',
+  );
+
+  // Symmetric side === 'before' under fleqn
+  const fleqnBeforeSrc = [
+    '\\documentclass[twocolumn,fleqn]{article}',
+    '\\setlength{\\mathindent}{0pt}',
+    '\\begin{document}',
+    'Continuation from page 5. Proof complete. The final check.\\newpage \\[\\opaqueMacro\\]',
+    '\\end{document}',
+  ].join('\n');
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 6,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Right col note.', left: 342, top: 72, width: 68, height: 10, baselineY: 80, hasEOL: true },
+        ],
+      },
+      85,
+      77,
+      fleqnBeforeSrc,
+      4,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+        syncTexLineRects: [{ left: 70, top: 71, width: 74, height: 12 }],
+      },
+    ).matchQuality,
+    'fallback',
+  );
+  const fleqnBeforeWrapPos = refineInverseSyncTarget(
+    {
+      pageNum: 6,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Proof complete. The', left: 72, top: 72, width: 92, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'final check.', left: 72, top: 84, width: 58, height: 10, baselineY: 92, hasEOL: true },
+        { str: 'Right col note.', left: 342, top: 72, width: 68, height: 10, baselineY: 80, hasEOL: true },
+      ],
+    },
+    85,
+    77,
+    fleqnBeforeSrc,
+    4,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+      syncTexLineRects: [{ left: 70, top: 71, width: 96, height: 24 }],
+    },
+  );
+  assert.equal(fleqnBeforeWrapPos.line, 4);
+  assert.equal(fleqnBeforeWrapPos.matchQuality, 'context');
+
+  // #2 (M2): Read-only dimension operands (e.g. \lastkern) consume plus/minus stretch instead of early termination
+  for (const [label, dimenRhsSrc] of [
+    ['parskip-eq-lastkern', '\\[x=1\\]\\newpage\\parskip=\\lastkern plus 1pt\\newpage Proof complete.'],
+    ['parskip-noeq-lastkern', '\\[x=1\\]\\newpage\\parskip \\lastkern plus 1pt\\newpage Proof complete.'],
+    ['parskip-eq-pagetotal', '\\[x=1\\]\\newpage\\parskip=\\pagetotal plus 1pt\\newpage Proof complete.'],
+    ['parskip-eq-prevdepth', '\\[x=1\\]\\newpage\\parskip=\\prevdepth plus 1pt\\newpage Proof complete.'],
+    ['parskip-eq-maxdepth', '\\[x=1\\]\\newpage\\parskip=\\maxdepth plus 1pt\\newpage Proof complete.'],
+    ['parskip-2lastkern', '\\[x=1\\]\\newpage\\parskip=2\\lastkern plus 1pt\\newpage Proof complete.'],
+    ['parskip-lastkern-thedim', '\\[x=1\\]\\newpage\\parskip=\\lastkern plus \\the\\dimen0\\newpage Proof complete.'],
+    ['advance-parskip-lastkern', '\\[x=1\\]\\newpage\\advance\\parskip by \\lastkern plus 1pt\\newpage Proof complete.'],
+    ['skip0-eq-lastkern', '\\[x=1\\]\\newpage\\skip0=\\lastkern plus 1pt\\newpage Proof complete.'],
+    ['parskip-0pt-plus-lastkern-minus', '\\[x=1\\]\\newpage\\parskip=0pt plus \\lastkern minus \\pagedepth\\newpage Proof complete.'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(5), 85, 77, dimenRhsSrc, 1, {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+      }).matchQuality,
+      'fallback',
+      `${label}-p5`,
+    );
+    const invP6 = refineInverseSyncTarget(singleProofPage(6), 85, 77, dimenRhsSrc, 1, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+    });
+    assert.equal(dimenRhsSrc.slice(invP6.fromCol, invP6.toCol), 'Proof', `${label}-p6`);
+    assert.equal(invP6.matchQuality, 'exact', `${label}-p6`);
+  }
+
+  for (const [label, glueRhsSrc] of [
+    ['parskip-eq-lastskip', '\\[x=1\\]\\newpage\\parskip=\\lastskip plus \\the\\dimen0\\newpage Proof complete.'],
+    ['parskip-eq-baselineskip', '\\[x=1\\]\\newpage\\parskip=\\baselineskip plus \\the\\dimen0\\newpage Proof complete.'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(6), 85, 77, glueRhsSrc, 1, {
+        syncTexLinePages: [5, 6, 7],
+        getSyncTexLinePages: () => [5, 6, 7],
+      }).matchQuality,
+      'fallback',
+      `${label}-p6`,
+    );
+    const invP7 = refineInverseSyncTarget(singleProofPage(7), 85, 77, glueRhsSrc, 1, {
+      syncTexLinePages: [5, 6, 7],
+      getSyncTexLinePages: () => [5, 6, 7],
+    });
+    assert.equal(glueRhsSrc.slice(invP7.fromCol, invP7.toCol), 'Proof', `${label}-p7`);
+    assert.equal(invP7.matchQuality, 'exact', `${label}-p7`);
+  }
+
+  // #3 (M3): Group-local register redefinitions restore length types at group exit across project traversal
+  const grpRestoreChap = '\\[x=1\\]\\newpage\\mygap=0pt plus 1pt\\newpage Proof complete.';
+  for (const [label, mainText] of [
+    ['brace-dimendef', '\\newlength\\mygap\n{\\dimendef\\mygap=0}\n\\input{chapter}'],
+    ['begingroup-dimendef', '\\newlength\\mygap\n\\begingroup\\dimendef\\mygap=0\\endgroup\n\\input{chapter}'],
+    ['bgroup-dimendef', '\\newlength\\mygap\n\\bgroup\\dimendef\\mygap=0\\egroup\n\\input{chapter}'],
+    ['env-dimendef', '\\newlength\\mygap\n\\begin{quote}\\dimendef\\mygap=0\\end{quote}\n\\input{chapter}'],
+    ['brace-let-parindent', '\\newlength\\mygap\n{\\let\\mygap\\parindent}\n\\input{chapter}'],
+    ['brace-countdef', '\\newlength\\mygap\n{\\countdef\\mygap=0}\n\\input{chapter}'],
+  ]) {
+    const files = [
+      { path: 'main.tex', text: mainText },
+      { path: 'chapter.tex', text: grpRestoreChap },
+    ];
+    const leg = extractProjectDeclaredLengthMacros(files, 'main.tex', 'chapter.tex', 1);
+    const info = extractProjectDeclaredLengthInfo(files, 'main.tex', 'chapter.tex', 1);
+    for (const [optName, optObj] of [
+      ['legacy', { declaredLengthMacros: leg }],
+      ['explicit', { declaredLengthMacros: info.declaredLengthMacros, declaredGlueMacros: info.declaredGlueMacros }],
+    ]) {
+      assert.equal(
+        refineInverseSyncTarget(singleProofPage(5), 85, 77, grpRestoreChap, 1, {
+          ...optObj,
+          syncTexLinePages: [5, 6],
+          getSyncTexLinePages: () => [5, 6],
+        }).matchQuality,
+        'fallback',
+        `${label}-${optName}-p5`,
+      );
+      const invP6 = refineInverseSyncTarget(singleProofPage(6), 85, 77, grpRestoreChap, 1, {
+        ...optObj,
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+      });
+      assert.equal(invP6.matchQuality, 'exact', `${label}-${optName}-p6`);
+      assert.equal(grpRestoreChap.slice(invP6.fromCol, invP6.toCol), 'Proof', `${label}-${optName}-p6`);
+    }
+  }
+
+  // Single-file local group restoration
+  const singleFileGrpSrc = '\\newlength\\mygap\n{\\dimendef\\mygap=0}\n' + grpRestoreChap;
+  assert.equal(
+    refineInverseSyncTarget(singleProofPage(6), 85, 77, singleFileGrpSrc, 3, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+    }).matchQuality,
+    'exact',
+  );
+
+  // Restoring dimen after temporary \skipdef
+  const restoreDimenChap = '\\[x=1\\]\\newpage\\mydim=0pt plus \\the\\dimen0\\newpage Proof complete.';
+  const restoreDimenInfo = extractProjectDeclaredLengthInfo(
+    [
+      { path: 'main.tex', text: '\\newdimen\\mydim\n{\\skipdef\\mydim=0}\n\\input{chapter}' },
+      { path: 'chapter.tex', text: restoreDimenChap },
+    ],
+    'main.tex',
+    'chapter.tex',
+    1,
+  );
+  assert.equal(
+    refineInverseSyncTarget(singleProofPage(6), 85, 77, restoreDimenChap, 1, {
+      declaredLengthMacros: restoreDimenInfo.declaredLengthMacros,
+      declaredGlueMacros: restoreDimenInfo.declaredGlueMacros,
+      syncTexLinePages: [5, 6, 7],
+      getSyncTexLinePages: () => [5, 6, 7],
+    }).matchQuality,
+    'fallback',
+  );
+  assert.equal(
+    refineInverseSyncTarget(singleProofPage(7), 85, 77, restoreDimenChap, 1, {
+      declaredLengthMacros: restoreDimenInfo.declaredLengthMacros,
+      declaredGlueMacros: restoreDimenInfo.declaredGlueMacros,
+      syncTexLinePages: [5, 6, 7],
+      getSyncTexLinePages: () => [5, 6, 7],
+    }).matchQuality,
+    'exact',
+  );
+
+  // Open group or \global redefinition DOES change target type to dimen
+  const activeDimenChap = '\\[x=1\\]\\newpage\\mygap=0pt plus \\the\\dimen0\\newpage Proof complete.';
+  for (const [label, mainText] of [
+    ['open-group', '\\newlength\\mygap\n{\\dimendef\\mygap=0\n\\input{chapter}\n}'],
+    ['global-dimendef', '\\newlength\\mygap\n{\\global\\dimendef\\mygap=0}\n\\input{chapter}'],
+  ]) {
+    const activeInfo = extractProjectDeclaredLengthInfo(
+      [
+        { path: 'main.tex', text: mainText },
+        { path: 'chapter.tex', text: activeDimenChap },
+      ],
+      'main.tex',
+      'chapter.tex',
+      1,
+    );
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(6), 85, 77, activeDimenChap, 1, {
+        declaredLengthMacros: activeInfo.declaredLengthMacros,
+        declaredGlueMacros: activeInfo.declaredGlueMacros,
+        syncTexLinePages: [5, 6, 7],
+        getSyncTexLinePages: () => [5, 6, 7],
+      }).matchQuality,
+      'fallback',
+      `${label}-p6`,
+    );
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(7), 85, 77, activeDimenChap, 1, {
+        declaredLengthMacros: activeInfo.declaredLengthMacros,
+        declaredGlueMacros: activeInfo.declaredGlueMacros,
+        syncTexLinePages: [5, 6, 7],
+        getSyncTexLinePages: () => [5, 6, 7],
+      }).matchQuality,
+      'exact',
+      `${label}-p7`,
+    );
+  }
+
+  // #4 (M4): Off-page mappings attributable to pre-opener or post-closer external prose do not evict genuine equation rows
+  const preProseSharedSrc = [
+    'Earlier prose ending on page 4. \\begin{align*} a &= b \\\\ x &= 1 \\end{align*}',
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.',
+  ].join('\n');
+  const p5BothEqPage = {
+    pageNum: 5,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b', left: 260, top: 42, width: 30, height: 10, baselineY: 50, hasEOL: true },
+      { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+      { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+    ],
+  };
+  assert.equal(
+    refineInverseSyncTarget(p5BothEqPage, 85, 107, preProseSharedSrc, 2, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 1 ? [4, 5] : [5, 6]),
+    }).matchQuality,
+    'fallback',
+    'pre-opener-prose-p45',
+  );
+
+  // Symmetric post-closer prose on same line
+  const postProseSharedSrc = [
+    'Tail text.\\ifnum\\flag=0\\newpage\\fi Proof complete.\\ifnum\\flag=1\\newpage\\fi \\[\\opaqueMacro\\]',
+    '\\begin{align*} a &= b \\\\ x &= 1 \\end{align*} Later prose on page 6.',
+  ].join('\n');
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 5,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'a = b', left: 260, top: 102, width: 30, height: 10, baselineY: 110, hasEOL: true },
+          { str: 'x = 1', left: 260, top: 132, width: 30, height: 10, baselineY: 140, hasEOL: true },
+        ],
+      },
+      85,
+      77,
+      postProseSharedSrc,
+      1,
+      {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: (ln) => (ln === 2 ? [5, 6] : [4, 5]),
+      },
+    ).matchQuality,
+    'fallback',
+    'post-closer-prose-p56',
+  );
+
+  // Non-renderable formatting wrapper {\small ...} STILL excludes off-page row
+  const smallWrapSrc = [
+    '{\\small \\begin{align*} a &= b \\displaybreak[4]\\\\ x &= 1 \\end{align*}}',
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.',
+  ].join('\n');
+  const invSmallWrap = refineInverseSyncTarget(
+    {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'a = b', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    smallWrapSrc,
+    2,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 1 ? [4, 5] : [5, 6]),
+    },
+  );
+  assert.equal(invSmallWrap.matchQuality, 'context');
+
+  // Partial attribution: ext.before explains p.4 while p.6 still forces later row exclusion
+  const partialAttrSrc = [
+    'Earlier prose. \\begin{align*} a &= b \\\\ c &= d \\displaybreak[4]\\\\ x &= 1 \\end{align*}',
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.',
+  ].join('\n');
+  const invPartialAttr = refineInverseSyncTarget(
+    {
+      pageNum: 5,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    partialAttrSrc,
+    2,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => (ln === 1 ? [4, 5, 6] : [5, 6]),
+    },
+  );
+  assert.equal(invPartialAttr.matchQuality, 'context');
+
+  // #5 (M5): Lowercase inch abbreviation in number-unit context is treated as math-only while wrapped/prose 'in' stays prose
+  const twoColOpaqueRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, unitSpans] of [
+    ['unit-in-bare', [{ str: 'L = 10 in', left: 395, top: 92, width: 52, height: 10, baselineY: 100, hasEOL: true }]],
+    ['unit-in-period', [{ str: 'L = 10 in.', left: 395, top: 92, width: 55, height: 10, baselineY: 100, hasEOL: true }]],
+    ['unit-in-comma', [{ str: 'L = 10 in, W = 20 in', left: 395, top: 92, width: 92, height: 10, baselineY: 100, hasEOL: true }]],
+    [
+      'unit-in-stacked',
+      [
+        { str: 'L = 10 in', left: 395, top: 92, width: 52, height: 10, baselineY: 100, hasEOL: true },
+        { str: 'W = 20 in', left: 395, top: 104, width: 55, height: 10, baselineY: 112, hasEOL: true },
+      ],
+    ],
+    ['unit-in-per-s', [{ str: 'v = 10 in/s', left: 395, top: 92, width: 60, height: 10, baselineY: 100, hasEOL: true }]],
+    ['unit-in-sq', [{ str: 'A = 10 in\u00b2', left: 395, top: 92, width: 58, height: 10, baselineY: 100, hasEOL: true }]],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(
+        {
+          pageNum: 1,
+          viewportWidth: 600,
+          viewportHeight: 800,
+          spans: [
+            { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Proof complete.', left: 395, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+            ...unitSpans,
+          ],
+        },
+        405,
+        77,
+        twoColOpaqueRightSrc,
+        3,
+      ).matchQuality,
+      'fallback',
+      label,
+    );
+  }
+
+  const twoColRealRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, proseSpans] of [
+    [
+      'prose-in-wrapped',
+      [
+        { str: 'n = 2 in', left: 375, top: 92, width: 42, height: 10, baselineY: 100, hasEOL: true },
+        { str: 'the limit.', left: 375, top: 104, width: 48, height: 10, baselineY: 112, hasEOL: true },
+      ],
+    ],
+    ['prose-in-R', [{ str: 'n = 2 in R', left: 375, top: 92, width: 52, height: 10, baselineY: 100, hasEOL: true }]],
+    ['prose-in-interval', [{ str: 'n = 2 in [0, 1]', left: 375, top: 92, width: 68, height: 10, baselineY: 100, hasEOL: true }]],
+    ['prose-in-sentence', [{ str: 'n = 2 in the case.', left: 375, top: 92, width: 82, height: 10, baselineY: 100, hasEOL: true }]],
+  ]) {
+    const invProse = refineInverseSyncTarget(
+      {
+        pageNum: 2,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Proof complete.', left: 375, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          ...proseSpans,
+        ],
+      },
+      385,
+      77,
+      twoColRealRightSrc,
+      3,
+    );
+    assert.equal(invProse.line, 3, label);
+    assert.equal(twoColRealRightSrc.split('\n')[2].slice(invProse.fromCol, invProse.toCol), 'Proof', label);
+    assert.equal(invProse.matchQuality, 'exact', label);
+  }
+});
