@@ -37,17 +37,22 @@ npm run download-assets
 
 Available scripts (run from `web/`):
 
-- `npm run dev`: start the Vite development server on localhost.
+- `npm run build:hook`: bundle `src/worker/busytex-hook/` into
+  `public/busytex-aux-capture.js` (runs automatically before `dev`, `build`,
+  `test`, `test:parity`, and `test:all`).
+- `npm run dev`: build the BusyTeX worker hook and start the Vite development
+  server on localhost.
 - `npm run dev -- --host 0.0.0.0`: expose the development server on your local
   network.
-- `npm run test`: run the Node unit tests for archive unpacking, path limits,
-  bibliography merging, SyncTeX parsing, and TeX log parsing (`scripts/test-lib.mjs`).
+- `npm run test`: build the BusyTeX worker hook and run the Node unit tests for
+  archive unpacking, path limits, bibliography merging, SyncTeX parsing, PDF text
+  extraction, Live Preview, and preamble acceleration (`scripts/tests/*.test.mjs`).
 - `npm run check`: run `svelte-check` and TypeScript type-checking.
 - `npm run check:assets`: verify that the generated WASM bindings and BusyTeX
   runtime files exist and are non-empty.
-- `npm run build`: run `check:assets` and build the static bundle into `dist/`.
-  Set `DIFFTEXR_SKIP_ASSET_CHECK=1` to build without downloading the BusyTeX
-  assets (for example, in CI).
+- `npm run build`: run `build:hook` and `check:assets`, then build the static
+  bundle into `dist/`. Set `DIFFTEXR_SKIP_ASSET_CHECK=1` to build without
+  downloading the BusyTeX assets (for example, in CI).
 - `npm run preview`: serve the built `dist/` bundle locally.
 
 ## Asset footprint and manifest check
