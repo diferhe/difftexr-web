@@ -1097,14 +1097,7 @@ function readBracedEnvName(text: string, posAfterCmd: number, end: number): { en
  * Find the outermost display-math block (`equation`, `align`, `gather`, `\[...\]`, `$$...$$`, etc.)
  * enclosing `lineNumber` (1-based), ignoring `%` comments (including `%DIFDELCMD`) and verbatim blocks.
  */
-export function findEnclosingDisplayMathBlock(
-  sourceFileText: string,
-  lineNumber: number,
-): DisplayMathBlock | null {
-  if (!sourceFileText || !Number.isFinite(lineNumber) || lineNumber < 1) {
-    return null;
-  }
-  const lines = sourceFileText.split(/\r\n|\r|\n/);
+function collectAllDisplayMathBlocks(lines: ReadonlyArray<string>): DisplayMathBlock[] {
   const blocks: DisplayMathBlock[] = [];
 
   let activeVerbatimEnv: string | null = null;
@@ -1235,8 +1228,34 @@ export function findEnclosingDisplayMathBlock(
     });
   }
 
+  return blocks;
+}
+
+function findDisplayMathBlockInList(
+  blocks: ReadonlyArray<DisplayMathBlock>,
+  lineNumber: number,
+): DisplayMathBlock | null {
+  if (!Number.isFinite(lineNumber) || lineNumber < 1 || blocks.length === 0) {
+    return null;
+  }
   const targetLine = Math.floor(lineNumber);
-  const matching = blocks.filter((b) => b.startLine <= targetLine && targetLine <= b.endLine);
+  let lo = 0;
+  let hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (blocks[mid].endLine < targetLine) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const matching: DisplayMathBlock[] = [];
+  for (let i = lo; i < blocks.length && blocks[i].startLine <= targetLine; i++) {
+    const b = blocks[i];
+    if (b.startLine <= targetLine && targetLine <= b.endLine) {
+      matching.push(b);
+    }
+  }
   if (matching.length === 0) return null;
   if (matching.length === 1) return matching[0];
 
@@ -1244,6 +1263,19 @@ export function findEnclosingDisplayMathBlock(
   if (interior) return interior;
   const multiLine = matching.find((b) => b.endLine > b.startLine);
   return multiLine ?? matching[matching.length - 1];
+}
+
+export function findEnclosingDisplayMathBlock(
+  sourceFileText: string,
+  lineNumber: number,
+): DisplayMathBlock | null {
+  if (!sourceFileText || !Number.isFinite(lineNumber) || lineNumber < 1) {
+    return null;
+  }
+  return findDisplayMathBlockInList(
+    collectAllDisplayMathBlocks(sourceFileText.split(/\r\n|\r|\n/)),
+    lineNumber,
+  );
 }
 
 const DISPLAY_MATH_METADATA_ZERO_ARG = new Set([
@@ -1575,12 +1607,25 @@ function matchTexDimenTail(
   if (!tailMatch) return null;
   p += tailMatch[0].length;
   while (p < end) {
-    const glueMatch =
-      /^[ \t\r]+(?:plus|minus)[ \t\r]+(?:[+-][ \t\r]*)*(?:\d+(?:[.,]\d*)?|[.,]\d+)[ \t\r]*(?:true[ \t\r]*)?(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu|fil{1,3})(?![a-zA-Z@])/i.exec(
-        rawLine.slice(p, end),
+    const gluePrefix = /^[ \t\r]+(?:plus|minus)[ \t\r]+(?:[+-][ \t\r]*)*/i.exec(rawLine.slice(p, end));
+    if (!gluePrefix) break;
+    let gp = p + gluePrefix[0].length;
+    const decMatch = /^(?:\d+(?:[.,]\d*)?|[.,]\d+)/.exec(rawLine.slice(gp, end));
+    if (decMatch) {
+      gp += decMatch[0].length;
+    } else if (gp < end && (rawLine[gp] === "'" || rawLine[gp] === '"' || rawLine[gp] === '`')) {
+      const intEnd = matchTexIntegerIndex(rawLine, gp, end, true);
+      if (intEnd === null) break;
+      gp = intEnd;
+    } else {
+      break;
+    }
+    const glueUnit =
+      /^[ \t\r]*(?:true[ \t\r]*)?(?:pt|bp|pc|in|cm|mm|em|ex|dd|cc|sp|mu|fil{1,3})(?![a-zA-Z@])/i.exec(
+        rawLine.slice(gp, end),
       );
-    if (!glueMatch) break;
-    p += glueMatch[0].length;
+    if (!glueUnit) break;
+    p = gp + glueUnit[0].length;
   }
   return p;
 }
@@ -1596,6 +1641,8 @@ const NON_ASSIGN_RHS_CMDS = new Set([
   'pagebreak',
   'eject',
   'supereject',
+  'twocolumn',
+  'onecolumn',
   'else',
   'fi',
   'or',
@@ -1635,7 +1682,12 @@ function hasDirectTexExprOrTheRhs(rawLine: string, startPos: number, end: number
   return false;
 }
 
-function matchTexIntegerIndex(rawLine: string, startPos: number, end: number): number | null {
+function matchTexIntegerIndex(
+  rawLine: string,
+  startPos: number,
+  end: number,
+  allowTrailingLetter = false,
+): number | null {
   let p = startPos;
   while (p < end && (rawLine[p] === ' ' || rawLine[p] === '\t' || rawLine[p] === '\r')) {
     p += 1;
@@ -1678,7 +1730,7 @@ function matchTexIntegerIndex(rawLine: string, startPos: number, end: number): n
     dEnd += 1;
   }
   if (dEnd === dStart) return null;
-  if (dEnd < end && (isAsciiLetter(rawLine[dEnd]) || rawLine[dEnd] === '@')) {
+  if (!allowTrailingLetter && dEnd < end && (isAsciiLetter(rawLine[dEnd]) || rawLine[dEnd] === '@')) {
     return null;
   }
   return dEnd;
@@ -1756,6 +1808,12 @@ function matchDirectTexAssignRhs(
       }
       const unitEnd = matchTexDimenTail(rawLine, numEnd, end, false);
       if (unitEnd !== null) return unitEnd;
+    } else if (rawLine[numEnd] === '"' || rawLine[numEnd] === "'" || rawLine[numEnd] === '`') {
+      const intEnd = matchTexIntegerIndex(rawLine, numEnd, end, true);
+      if (intEnd === null) return null;
+      const unitEnd = matchTexDimenTail(rawLine, intEnd, end, false);
+      if (unitEnd !== null) return unitEnd;
+      numEnd = intEnd;
     } else {
       return null;
     }
@@ -1991,6 +2049,8 @@ interface ScanDocumentMeta {
   inactiveByLine: Map<number, Array<{ startCol: number; endCol: number }>>;
   uncertainByLine: Map<number, Array<{ startCol: number; endCol: number }>>;
   isTwoColumn: boolean;
+  twoColAtDisplayStartLine: boolean;
+  twoColChangesOnDisplayStartLine: Array<{ col: number; active: boolean }>;
   centeringAtDisplayStartLine: boolean;
   centeringChangesOnDisplayStartLine: Array<{ col: number; active: boolean }>;
 }
@@ -2392,6 +2452,7 @@ function scanLengthDeclarationsCore(
       } = null;
   let rootCentered = false;
   let docTwoColumn = false;
+  let lastRecordedTwoCol = false;
   let multicolDepth = 0;
   let lastRecordedCentering = false;
   const numCtxStack: TexNumCtx[] = [];
@@ -2457,6 +2518,8 @@ function scanLengthDeclarationsCore(
   const isCurrentlyCentered = (): boolean =>
     rootCentered || groupStack.some((g) => Boolean(g.centered));
 
+  const isCurrentlyTwoCol = (): boolean => docTwoColumn || multicolDepth > 0;
+
   const cloneNumCtxStack = (): TexNumCtx[] => numCtxStack.map((f) => ({ ...f }));
 
   const assignConditional = (
@@ -2514,6 +2577,17 @@ function scanLengthDeclarationsCore(
     }
   };
 
+  const recordTwoColChange = (lineNum: number, col: number): void => {
+    if (!meta || meta.displayStartLine === undefined || lineNum !== meta.displayStartLine) {
+      return;
+    }
+    const active = isCurrentlyTwoCol();
+    if (active !== lastRecordedTwoCol) {
+      lastRecordedTwoCol = active;
+      meta.twoColChangesOnDisplayStartLine.push({ col, active });
+    }
+  };
+
   const popGroup = (
     expectedKind: TexGroupUndoFrame['kind'],
     lineNum?: number,
@@ -2536,6 +2610,7 @@ function scanLengthDeclarationsCore(
     }
     if (lineNum !== undefined && col !== undefined) {
       recordCenteringChange(lineNum, col);
+      recordTwoColChange(lineNum, col);
     }
   };
 
@@ -2572,7 +2647,7 @@ function scanLengthDeclarationsCore(
     }
   };
 
-  const flushActiveDigits = (): void => {
+  const flushActiveDigits = (nextIsDimenFactor = false): void => {
     const top = topNumCtx();
     if (!top) return;
     if (top.phase === 'inOptByB') {
@@ -2583,15 +2658,14 @@ function scanLengthDeclarationsCore(
       top.phase === 'inHex' ||
       top.phase === 'inBacktick'
     ) {
-      finishNumOperand();
-    } else if (top.phase === 'inNumexpr' && top.numexprSub !== 'idle') {
-      if (top.numexprSub === 'backtick') {
-        top.numexprSub = 'idle';
-        top.numexprExpectOperand = false;
+      if (nextIsDimenFactor && top.allowDimenUnit && top.remainingOperands === 1) {
+        top.phase = 'expectNum';
       } else {
-        top.numexprSub = 'idle';
-        top.numexprExpectOperand = false;
+        finishNumOperand();
       }
+    } else if (top.phase === 'inNumexpr' && top.numexprSub !== 'idle') {
+      top.numexprSub = 'idle';
+      top.numexprExpectOperand = Boolean(nextIsDimenFactor && top.allowDimenUnit);
     }
   };
 
@@ -2613,6 +2687,8 @@ function scanLengthDeclarationsCore(
     if (meta && meta.displayStartLine !== undefined && lineNum === meta.displayStartLine) {
       lastRecordedCentering = isCurrentlyCentered();
       meta.centeringAtDisplayStartLine = lastRecordedCentering;
+      lastRecordedTwoCol = isCurrentlyTwoCol();
+      meta.twoColAtDisplayStartLine = lastRecordedTwoCol;
     }
     let pos = 0;
     if (activeVerbatimEnv !== null) {
@@ -2817,6 +2893,56 @@ function scanLengthDeclarationsCore(
       pendingToksRhs = null;
       syncVisMarks(pos);
       return false;
+    };
+    const tryConsumeDimenTailOrFactor = (
+      allowFrac: boolean,
+    ): 'unit' | 'factorConsumed' | 'factorAtBackslash' | 'none' => {
+      const dimenEnd = matchTexDimenTail(rawLine, pos, end, allowFrac);
+      if (dimenEnd !== null) {
+        pos = dimenEnd;
+        return 'unit';
+      }
+      let dPos = pos;
+      if (allowFrac && dPos < end && (rawLine[dPos] === '.' || rawLine[dPos] === ',')) {
+        dPos += 1;
+        while (dPos < end && rawLine[dPos] >= '0' && rawLine[dPos] <= '9') {
+          dPos += 1;
+        }
+      }
+      let mPos = dPos;
+      while (
+        mPos < end &&
+        (rawLine[mPos] === ' ' || rawLine[mPos] === '\t' || rawLine[mPos] === '\r')
+      ) {
+        mPos += 1;
+      }
+      if (
+        mPos + 1 < end &&
+        rawLine[mPos] === '\\' &&
+        (isAsciiLetter(rawLine[mPos + 1]) || rawLine[mPos + 1] === '@')
+      ) {
+        let cEnd = mPos + 1;
+        while (cEnd < end && (isAsciiLetter(rawLine[cEnd]) || rawLine[cEnd] === '@')) {
+          cEnd += 1;
+        }
+        const rhsCmd = rawLine.slice(mPos + 1, cEnd);
+        if (
+          TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
+          out.has(rhsCmd) ||
+          TEX_DIMEN_UNIT_CMDS.has(rhsCmd)
+        ) {
+          if (dPos > pos) {
+            pos = dPos;
+            return 'factorConsumed';
+          }
+          if (pos < end && (rawLine[pos] === ' ' || rawLine[pos] === '\t' || rawLine[pos] === '\r')) {
+            pos = mPos;
+            return 'factorConsumed';
+          }
+          return 'factorAtBackslash';
+        }
+      }
+      return 'none';
     };
     while (pos < end) {
       syncVisMarks(pos);
@@ -3156,6 +3282,7 @@ function scanLengthDeclarationsCore(
             if (pendingDocClassOpt.depth === 0) {
               if (/\btwocolumn\b/.test(pendingDocClassOpt.buf.join(''))) {
                 docTwoColumn = true;
+                recordTwoColChange(lineNum, pos);
               }
               pendingDocClassOpt = null;
             } else {
@@ -3660,6 +3787,14 @@ function scanLengthDeclarationsCore(
           }
           if (top.phase === 'inBacktick') {
             pos += 1;
+            if (top.allowDimenUnit && top.remainingOperands === 1) {
+              const dimRes = tryConsumeDimenTailOrFactor(false);
+              if (dimRes === 'factorConsumed' || dimRes === 'factorAtBackslash') {
+                top.phase = 'expectNum';
+                consumed = true;
+                break;
+              }
+            }
             finishNumOperand();
             consumed = true;
             break;
@@ -3676,42 +3811,34 @@ function scanLengthDeclarationsCore(
             numCtxStack.length = 0;
             break;
           }
-          if (top.phase === 'inDecimal') {
-            if (ch >= '0' && ch <= '9') {
+          if (top.phase === 'inDecimal' || top.phase === 'inOctal' || top.phase === 'inHex') {
+            const isDigitOk =
+              top.phase === 'inDecimal'
+                ? ch >= '0' && ch <= '9'
+                : top.phase === 'inOctal'
+                  ? ch >= '0' && ch <= '7'
+                  : (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F');
+            if (isDigitOk) {
               pos += 1;
               consumed = true;
               break;
             }
-            if (top.allowDimenUnit) {
-              const dimenEnd = matchTexDimenTail(rawLine, pos, end, true);
-              if (dimenEnd !== null) {
-                pos = dimenEnd;
+            if (top.allowDimenUnit && top.remainingOperands === 1) {
+              const dimRes = tryConsumeDimenTailOrFactor(top.phase === 'inDecimal');
+              if (dimRes === 'unit') {
                 finishNumOperand();
                 consumed = true;
                 break;
               }
-            }
-            finishNumOperand();
-            continue;
-          }
-          if (top.phase === 'inOctal') {
-            if (ch >= '0' && ch <= '7') {
-              pos += 1;
-              consumed = true;
-              break;
-            }
-            finishNumOperand();
-            continue;
-          }
-          if (top.phase === 'inHex') {
-            if (
-              (ch >= '0' && ch <= '9') ||
-              (ch >= 'a' && ch <= 'f') ||
-              (ch >= 'A' && ch <= 'F')
-            ) {
-              pos += 1;
-              consumed = true;
-              break;
+              if (dimRes === 'factorConsumed') {
+                top.phase = 'expectNum';
+                consumed = true;
+                break;
+              }
+              if (dimRes === 'factorAtBackslash') {
+                top.phase = 'expectNum';
+                break;
+              }
             }
             finishNumOperand();
             continue;
@@ -3809,17 +3936,25 @@ function scanLengthDeclarationsCore(
               pendingGlobal = false;
               if (pos + 2 < end && rawLine[pos + 1] === '\\') {
                 pos += 3;
-                finishNumOperand();
               } else if (pos + 1 < end) {
                 pos += 2;
-                finishNumOperand();
               } else if (endedWithComment) {
                 top.phase = 'inBacktick';
                 pos += 1;
+                consumed = true;
+                break;
               } else {
                 pos += 1;
-                finishNumOperand();
               }
+              if (top.allowDimenUnit && top.remainingOperands === 1) {
+                const dimRes = tryConsumeDimenTailOrFactor(false);
+                if (dimRes === 'factorConsumed' || dimRes === 'factorAtBackslash') {
+                  top.phase = 'expectNum';
+                  consumed = true;
+                  break;
+                }
+              }
+              finishNumOperand();
               consumed = true;
               break;
             }
@@ -3874,91 +4009,47 @@ function scanLengthDeclarationsCore(
           // inNumexpr
           if (top.numexprSub === 'backtick') {
             top.numexprSub = 'idle';
-            top.numexprExpectOperand = false;
             pos += 1;
+            const dimRes = top.allowDimenUnit ? tryConsumeDimenTailOrFactor(false) : 'none';
+            top.numexprExpectOperand = dimRes === 'factorConsumed' || dimRes === 'factorAtBackslash';
             consumed = true;
             break;
           }
-          if (top.numexprSub === 'decimal') {
-            if (ch >= '0' && ch <= '9') {
+          if (
+            top.numexprSub === 'decimal' ||
+            top.numexprSub === 'octal' ||
+            top.numexprSub === 'hex'
+          ) {
+            const isExprDigitOk =
+              top.numexprSub === 'decimal'
+                ? ch >= '0' && ch <= '9'
+                : top.numexprSub === 'octal'
+                  ? ch >= '0' && ch <= '7'
+                  : (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F');
+            if (isExprDigitOk) {
               pos += 1;
               consumed = true;
               break;
             }
             if (top.allowDimenUnit) {
-              const dimenEnd = matchTexDimenTail(rawLine, pos, end, true);
-              if (dimenEnd !== null) {
-                pos = dimenEnd;
+              const dimRes = tryConsumeDimenTailOrFactor(top.numexprSub === 'decimal');
+              if (dimRes === 'unit') {
                 top.numexprSub = 'idle';
                 top.numexprExpectOperand = false;
                 consumed = true;
                 break;
               }
-              let dPos = pos;
-              if (rawLine[dPos] === '.' || rawLine[dPos] === ',') {
-                dPos += 1;
-                while (dPos < end && rawLine[dPos] >= '0' && rawLine[dPos] <= '9') {
-                  dPos += 1;
-                }
+              if (dimRes === 'factorConsumed') {
+                top.numexprSub = 'idle';
+                top.numexprExpectOperand = true;
+                consumed = true;
+                break;
               }
-              let mPos = dPos;
-              while (
-                mPos < end &&
-                (rawLine[mPos] === ' ' || rawLine[mPos] === '\t' || rawLine[mPos] === '\r')
-              ) {
-                mPos += 1;
+              if (dimRes === 'factorAtBackslash') {
+                top.numexprSub = 'idle';
+                top.numexprExpectOperand = true;
+                break;
               }
-              if (
-                mPos + 1 < end &&
-                rawLine[mPos] === '\\' &&
-                (isAsciiLetter(rawLine[mPos + 1]) || rawLine[mPos + 1] === '@')
-              ) {
-                let cEnd = mPos + 1;
-                while (cEnd < end && (isAsciiLetter(rawLine[cEnd]) || rawLine[cEnd] === '@')) {
-                  cEnd += 1;
-                }
-                const rhsCmd = rawLine.slice(mPos + 1, cEnd);
-                if (
-                  TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
-                  out.has(rhsCmd) ||
-                  TEX_DIMEN_UNIT_CMDS.has(rhsCmd)
-                ) {
-                  if (dPos > pos) {
-                    pos = dPos;
-                    top.numexprSub = 'idle';
-                    top.numexprExpectOperand = true;
-                    consumed = true;
-                    break;
-                  }
-                  top.numexprSub = 'idle';
-                  top.numexprExpectOperand = true;
-                  if (ch === ' ' || ch === '\t' || ch === '\r') {
-                    pos = mPos;
-                    consumed = true;
-                  }
-                  break;
-                }
-              }
-            }
-            top.numexprSub = 'idle';
-            top.numexprExpectOperand = false;
-          } else if (top.numexprSub === 'octal') {
-            if (ch >= '0' && ch <= '7') {
-              pos += 1;
-              consumed = true;
-              break;
-            }
-            top.numexprSub = 'idle';
-            top.numexprExpectOperand = false;
-          } else if (top.numexprSub === 'hex') {
-            if (
-              (ch >= '0' && ch <= '9') ||
-              (ch >= 'a' && ch <= 'f') ||
-              (ch >= 'A' && ch <= 'F')
-            ) {
-              pos += 1;
-              consumed = true;
-              break;
             }
             top.numexprSub = 'idle';
             top.numexprExpectOperand = false;
@@ -4046,18 +4137,19 @@ function scanLengthDeclarationsCore(
             if (ch === '`') {
               pendingGlobal = false;
               if (pos + 2 < end && rawLine[pos + 1] === '\\') {
-                top.numexprExpectOperand = false;
                 pos += 3;
               } else if (pos + 1 < end) {
-                top.numexprExpectOperand = false;
                 pos += 2;
               } else if (endedWithComment) {
                 top.numexprSub = 'backtick';
                 pos += 1;
+                consumed = true;
+                break;
               } else {
-                top.numexprExpectOperand = false;
                 pos += 1;
               }
+              const dimRes = top.allowDimenUnit ? tryConsumeDimenTailOrFactor(false) : 'none';
+              top.numexprExpectOperand = dimRes === 'factorConsumed' || dimRes === 'factorAtBackslash';
               consumed = true;
               break;
             }
@@ -4332,7 +4424,9 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
-      flushActiveDigits();
+      flushActiveDigits(
+        TEX_DIRECT_DIMEN_PARAMS.has(cmd) || out.has(cmd) || TEX_DIMEN_UNIT_CMDS.has(cmd),
+      );
 
       if (cmd === 'relax' && topNumCtx()?.phase === 'inNumexpr') {
         const poppedExpr = numCtxStack.pop()!;
@@ -4453,7 +4547,7 @@ function scanLengthDeclarationsCore(
               false,
               true,
               Boolean(topCtx?.isNonRendering),
-              TEX_DIMEN_UNIT_CMDS.has(cmd),
+              false,
             ),
           );
         } else {
@@ -4677,6 +4771,7 @@ function scanLengthDeclarationsCore(
             isMulticol,
           });
           recordCenteringChange(lineNum, pos);
+          recordTwoColChange(lineNum, pos);
           lastTokenWasControlWord = false;
           pos = parsed.nextPos;
           continue;
@@ -4694,6 +4789,8 @@ function scanLengthDeclarationsCore(
       }
 
       if (meta !== undefined) {
+        const inMetaBreakRange = lineNum >= meta.breakMinLine && lineNum <= meta.breakMaxLine;
+        const certainBreak = !inUnknownBranch();
         if (cmd === 'documentclass') {
           pendingGlobal = false;
           pendingDocClassOpt = 'awaitOpt';
@@ -4703,12 +4800,36 @@ function scanLengthDeclarationsCore(
         if (cmd === 'twocolumn') {
           pendingGlobal = false;
           docTwoColumn = true;
+          recordTwoColChange(lineNum, pos);
+          if (inMetaBreakRange) {
+            meta.breaks.push({
+              line: lineNum,
+              col: pos,
+              endLine: lineNum,
+              endCol: cmdEnd,
+              kind: 'page',
+              certain: certainBreak,
+            });
+          }
           pos = cmdEnd;
           continue;
         }
         if (cmd === 'onecolumn') {
           pendingGlobal = false;
-          docTwoColumn = false;
+          if (!inUnknownBranch()) {
+            docTwoColumn = false;
+            recordTwoColChange(lineNum, pos);
+          }
+          if (inMetaBreakRange) {
+            meta.breaks.push({
+              line: lineNum,
+              col: pos,
+              endLine: lineNum,
+              endCol: cmdEnd,
+              kind: 'page',
+              certain: certainBreak,
+            });
+          }
           pos = cmdEnd;
           continue;
         }
@@ -4734,8 +4855,6 @@ function scanLengthDeclarationsCore(
           pos = cmdEnd;
           continue;
         }
-        const inMetaBreakRange = lineNum >= meta.breakMinLine && lineNum <= meta.breakMaxLine;
-        const certainBreak = !inUnknownBranch();
         if (cmd === 'clearpage' || cmd === 'cleardoublepage') {
           pendingGlobal = false;
           if (inMetaBreakRange) {
@@ -4875,7 +4994,8 @@ function scanLengthDeclarationsCore(
   }
   finalizePendingPageBreakWithoutOpt();
   if (meta) {
-    meta.isTwoColumn = docTwoColumn || multicolDepth > 0;
+    meta.isTwoColumn =
+      meta.displayStartLine !== undefined ? meta.twoColAtDisplayStartLine : isCurrentlyTwoCol();
   }
 }
 
@@ -11311,7 +11431,8 @@ export function refineInverseSyncTarget(
       ? new Set(opts.pageDisplayLines)
       : null;
 
-  const displayBlock = findEnclosingDisplayMathBlock(sourceFileText, baseLine);
+  const allDisplayBlocks = collectAllDisplayMathBlocks(lines);
+  const displayBlock = findDisplayMathBlockInList(allDisplayBlocks, baseLine);
   let minLine = Math.max(1, baseLine - 2);
   let maxLine = Math.min(lineCount, baseLine + 2);
   if (displayBlock) {
@@ -11328,6 +11449,8 @@ export function refineInverseSyncTarget(
     inactiveByLine: new Map(),
     uncertainByLine: new Map(),
     isTwoColumn: false,
+    twoColAtDisplayStartLine: false,
+    twoColChangesOnDisplayStartLine: [],
     centeringAtDisplayStartLine: false,
     centeringChangesOnDisplayStartLine: [],
   };
@@ -11558,9 +11681,34 @@ export function refineInverseSyncTarget(
     return null;
   };
   const breakColSplitX = pageColSplitX ?? detectTwoColFallbackSplitX();
-  const mayBeMultiColumn = docMeta.isTwoColumn || breakColSplitX !== null;
+  let isTwoColAtDisplay = docMeta.isTwoColumn;
+  if (displayBlock) {
+    const startLineText = lines[displayBlock.startLine - 1] ?? '';
+    const startInfo = displayBlockAnalysis?.byLine.get(displayBlock.startLine);
+    const startFirstBody = startInfo?.segments.find((s) => s.hasBody);
+    const startProse0 = startInfo?.proseRanges?.[0];
+    const stopCol = startFirstBody
+      ? startFirstBody.startCol
+      : startInfo && startInfo.segments.length > 0
+        ? startInfo.segments[0].startCol
+        : startProse0 &&
+            startProse0.startCol === 0 &&
+            startProse0.endCol < startLineText.length
+          ? startProse0.endCol
+          : startLineText.length;
+    let active = docMeta.twoColAtDisplayStartLine;
+    for (const chg of docMeta.twoColChangesOnDisplayStartLine) {
+      if (chg.col < stopCol) {
+        active = chg.active;
+      } else {
+        break;
+      }
+    }
+    isTwoColAtDisplay = active;
+  }
+  const mayBeMultiColumn = isTwoColAtDisplay || breakColSplitX !== null;
   const effectiveColSplitX =
-    breakColSplitX ?? (docMeta.isTwoColumn && vw >= 200 ? vw * 0.5 : null);
+    breakColSplitX ?? (isTwoColAtDisplay && vw >= 200 ? vw * 0.5 : null);
 
   const filterItemsBySplitX = <T extends { left: number; width: number }>(
     items: ReadonlyArray<T>,
@@ -14159,6 +14307,24 @@ export function refineInverseSyncTarget(
 
         const mathOnlyPeerLineIndices = new Set<number>();
         const mathOnlyPeerBaselines: number[] = [];
+        const shortMathProseWords = new Set([
+          'or',
+          'is',
+          'if',
+          'in',
+          'on',
+          'of',
+          'to',
+          'by',
+          'as',
+          'at',
+          'we',
+          'no',
+          'so',
+          'be',
+          'do',
+          'an',
+        ]);
         for (const [lineIdx, grp] of clickedColLineWords) {
           const lineWords = [...grp.words].sort((a, b) => a.left - b.left);
           const baselineY = grp.baselineY;
@@ -14184,6 +14350,7 @@ export function refineInverseSyncTarget(
           let nonMathProseChars = 0;
           let mathFontWordCount = 0;
           let firstWordIsNonMathProse = false;
+          let hasVowelProseWord = false;
           for (let wi = 0; wi < lineWords.length; wi++) {
             const lw = lineWords[wi];
             const lwIsMathFont = baselineMathToks.some(
@@ -14194,9 +14361,17 @@ export function refineInverseSyncTarget(
             );
             if (lwIsMathFont) {
               mathFontWordCount += 1;
-            } else if (isUnambiguousProseNorm(lw.norm)) {
+            } else if (
+              isUnambiguousProseNorm(lw.norm) &&
+              (lw.norm.length >= 3
+                ? /[aeiouy]/i.test(lw.norm)
+                : shortMathProseWords.has(lw.norm))
+            ) {
               nonMathProseWordCount += 1;
               nonMathProseChars += lw.norm.length;
+              if (/[aeiouy]/i.test(lw.norm)) {
+                hasVowelProseWord = true;
+              }
               if (wi === 0 && lw.left <= minAllTokLeft + 2) {
                 firstWordIsNonMathProse = true;
               }
@@ -14206,7 +14381,7 @@ export function refineInverseSyncTarget(
           const isProseWithInlineMath =
             nonMathProseWordCount >= 2 ||
             (nonMathProseWordCount >= 1 &&
-              (firstWordIsNonMathProse || (nonMathProseChars >= 4 && strongMathSymCount <= 1)));
+              (firstWordIsNonMathProse || nonMathProseChars >= 3 || hasVowelProseWord));
           if (hasMathIndicator && !isProseWithInlineMath) {
             mathOnlyPeerLineIndices.add(lineIdx);
             mathOnlyPeerBaselines.push(baselineY);
@@ -14996,17 +15171,11 @@ export function refineInverseSyncTarget(
                 hasBetterProseOccurrenceOnPage = true;
               } else if (displayBlockHasOpaqueMacro) {
                 let hasSamePageFormulaSideEvidence = false;
-                if (
-                  hasLineRectsForMatchedLine &&
-                  displayBlock.startLine === matchedLine &&
-                  displayBlock.endLine === matchedLine
-                ) {
-                  hasSamePageFormulaSideEvidence =
-                    !isCenteredRun && clickedInLineRects && syncTexRectOnSide();
-                } else if (hasLineRectsForMatchedLine && clickedInLineRects && syncTexRectOnSide()) {
-                  hasSamePageFormulaSideEvidence = !isCenteredRun;
-                } else if (!isCenteredRun) {
-                  const formulaSideDisplayVls = unrotVisualLines.filter((vl) => {
+                if (!isCenteredRun) {
+                  if (hasLineRectsForMatchedLine && clickedInLineRects && syncTexRectOnSide()) {
+                    hasSamePageFormulaSideEvidence = true;
+                  } else {
+                    const formulaSideDisplayVls = unrotVisualLines.filter((vl) => {
                     const onFormulaSide =
                       dir === 'above'
                         ? vl.baselineY < clickedProseWord.baselineY - 6 &&
@@ -15127,7 +15296,7 @@ export function refineInverseSyncTarget(
                         if (hasCertainStrictBreakBetweenLines(ln, displayBlock.startLine)) {
                           break;
                         }
-                        const ob = findEnclosingDisplayMathBlock(sourceFileText, ln);
+                        const ob = findDisplayMathBlockInList(allDisplayBlocks, ln);
                         if (
                           !ob ||
                           (ob.startLine === displayBlock.startLine &&
@@ -15155,7 +15324,7 @@ export function refineInverseSyncTarget(
                         if (hasCertainStrictBreakBetweenLines(displayBlock.endLine, ln)) {
                           break;
                         }
-                        const ob = findEnclosingDisplayMathBlock(sourceFileText, ln);
+                        const ob = findDisplayMathBlockInList(allDisplayBlocks, ln);
                         if (
                           !ob ||
                           (ob.startLine === displayBlock.startLine &&
@@ -15192,7 +15361,7 @@ export function refineInverseSyncTarget(
                         ) {
                           continue;
                         }
-                        const pOb = findEnclosingDisplayMathBlock(sourceFileText, pdl);
+                        const pOb = findDisplayMathBlockInList(allDisplayBlocks, pdl);
                         const pKey = pOb ? `${pOb.startLine}:${pOb.endLine}` : `line:${pdl}`;
                         if (!seenOtherBlocks.has(pKey)) {
                           extraOtherKeys.add(pKey);
@@ -15200,8 +15369,6 @@ export function refineInverseSyncTarget(
                       }
                     }
                     const extraOtherPageDisplayCount = extraOtherKeys.size;
-                    const unrelatedDisplayCount =
-                      nearbyOtherDisplays.length + extraOtherPageDisplayCount;
                     const isExplainedByOtherDisplay = (
                       vl: (typeof unrotVisualLines)[number],
                     ): boolean => {
@@ -15217,16 +15384,18 @@ export function refineInverseSyncTarget(
                           vlNorms.push(mt.norm);
                         }
                       }
+                      if (vlNorms.length === 0 && nearbyOtherDisplays.length > 0) return true;
                       return nearbyOtherDisplays.some(
                         (ob) =>
                           ob.hasOpaqueMacro ||
                           (vlNorms.length > 0 && vlNorms.every((n) => ob.norms.has(n))),
                       );
                     };
-                    hasSamePageFormulaSideEvidence =
-                      unrelatedDisplayCount === 0 ||
-                      formulaSideDisplayVls.length > unrelatedDisplayCount ||
-                      formulaSideDisplayVls.some((vl) => !isExplainedByOtherDisplay(vl));
+                    const unexplainedDisplayVls = formulaSideDisplayVls.filter(
+                      (vl) => !isExplainedByOtherDisplay(vl),
+                    );
+                    hasSamePageFormulaSideEvidence = unexplainedDisplayVls.length > 0;
+                    }
                   }
                 }
                 if (!hasSamePageFormulaSideEvidence) {
