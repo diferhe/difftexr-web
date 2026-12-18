@@ -1605,19 +1605,75 @@ interface TexGroupUndoFrame {
   setterUndo: Map<string, { flag: string; value: 'true' | 'false' } | undefined>;
 }
 
-const TEX_CHARCODE_PREFIX_CMDS = new Set([
+const TEX_TWO_OPERAND_CODE_CMDS = new Set([
   'catcode',
   'mathcode',
   'delcode',
   'sfcode',
   'lccode',
   'uccode',
+  'Umathcode',
+  'Udelcode',
+  'count',
+  'dimen',
+  'skip',
+  'muskip',
+  'toks',
+]);
+
+const TEX_ONE_OPERAND_NUM_CMDS = new Set([
   'char',
   'number',
-  'ifnum',
-  'ifcase',
-  'numexpr',
+  'romannumeral',
+  'accent',
+  'mathaccent',
+  'delimiter',
+  'radical',
+  'mathchar',
+  'penalty',
+  'Uchar',
+  'Umathchar',
 ]);
+
+const TEX_CHARCODE_DEF_CMDS = new Set([
+  'chardef',
+  'mathchardef',
+  'countdef',
+  'muskipdef',
+  'toksdef',
+]);
+
+interface TexNumCtx {
+  phase:
+    | 'expectDefTarget'
+    | 'expectNum'
+    | 'inDecimal'
+    | 'inOctal'
+    | 'inHex'
+    | 'expectSep'
+    | 'inNumexpr';
+  remainingOperands: number;
+  sepKind: 'none' | 'optEq' | 'rel';
+  allowOptEqBeforeFirst: boolean;
+  numexprSub: 'idle' | 'decimal' | 'octal' | 'hex';
+  numexprExpectOperand: boolean;
+}
+
+function makeTexNumCtx(
+  phase: TexNumCtx['phase'],
+  remainingOperands: number,
+  sepKind: TexNumCtx['sepKind'],
+  allowOptEqBeforeFirst = false,
+): TexNumCtx {
+  return {
+    phase,
+    remainingOperands,
+    sepKind,
+    allowOptEqBeforeFirst,
+    numexprSub: 'idle',
+    numexprExpectOperand: phase === 'inNumexpr',
+  };
+}
 
 function scanLengthDeclarationsCore(
   linesOrText: string | ReadonlyArray<string>,
@@ -1645,7 +1701,8 @@ function scanLengthDeclarationsCore(
   let letSawEq = false;
   let pendingGlobal = false;
   let letIsGlobal = false;
-  let charCodeCtx: 'none' | 'direct' | 'afterDefTarget' = 'none';
+  let expectArgIsDef = false;
+  let numCtx: TexNumCtx | null = null;
   let pendingInclude: PendingIncludeState | null = null;
   let activeVerbatimEnv: string | null = null;
   const condStack: TexCondValue[] = [];
@@ -1711,6 +1768,32 @@ function scanLengthDeclarationsCore(
     }
   };
 
+  const finishNumOperand = (): void => {
+    if (!numCtx) return;
+    if (numCtx.phase === 'inNumexpr') {
+      numCtx.numexprSub = 'idle';
+      numCtx.numexprExpectOperand = false;
+      return;
+    }
+    numCtx.remainingOperands -= 1;
+    if (numCtx.remainingOperands <= 0) {
+      numCtx = null;
+    } else {
+      numCtx.phase = 'expectSep';
+      numCtx.allowOptEqBeforeFirst = false;
+    }
+  };
+
+  const flushActiveDigits = (): void => {
+    if (!numCtx) return;
+    if (numCtx.phase === 'inDecimal' || numCtx.phase === 'inOctal' || numCtx.phase === 'inHex') {
+      finishNumOperand();
+    } else if (numCtx.phase === 'inNumexpr' && numCtx.numexprSub !== 'idle') {
+      numCtx.numexprSub = 'idle';
+      numCtx.numexprExpectOperand = false;
+    }
+  };
+
   for (let idx = 0; idx < limit; idx++) {
     const rawLine = lines[idx] ?? '';
     let pos = 0;
@@ -1727,7 +1810,7 @@ function scanLengthDeclarationsCore(
     if (
       state === 'idle' &&
       !pendingGlobal &&
-      charCodeCtx === 'none' &&
+      numCtx === null &&
       pendingInclude === null &&
       condStack.length === 0
     ) {
@@ -1767,7 +1850,8 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
-        charCodeCtx = 'none';
+        expectArgIsDef = false;
+        numCtx = null;
         pendingInclude = null;
         pos = verbEnd;
         continue;
@@ -2033,10 +2117,17 @@ function scanLengthDeclarationsCore(
             out.add(macroName);
           }
           state = 'idle';
+          if (expectArgIsDef) {
+            expectArgIsDef = false;
+            if (!isSkipping()) {
+              numCtx = makeTexNumCtx('expectNum', 1, 'none', true);
+            }
+          }
           pos = cmdEnd;
           continue;
         }
         state = 'idle';
+        expectArgIsDef = false;
         if (ch !== '\\' && ch !== '{' && ch !== '}') {
           pos += 1;
         }
@@ -2044,20 +2135,208 @@ function scanLengthDeclarationsCore(
       }
 
       if (ch !== '\\') {
-        if (
-          charCodeCtx === 'direct' &&
-          ch === '`' &&
-          pos + 1 < end &&
-          (rawLine[pos + 1] === '{' || rawLine[pos + 1] === '}')
-        ) {
-          pendingGlobal = false;
-          charCodeCtx = 'none';
-          pos += 2;
-          continue;
+        if (numCtx !== null) {
+          if (numCtx.phase === 'expectDefTarget') {
+            if (ch === ' ' || ch === '\t' || ch === '\r') {
+              pos += 1;
+              continue;
+            }
+            numCtx = null;
+          } else if (numCtx.phase === 'inDecimal') {
+            if (ch >= '0' && ch <= '9') {
+              pos += 1;
+              continue;
+            }
+            finishNumOperand();
+          } else if (numCtx.phase === 'inOctal') {
+            if (ch >= '0' && ch <= '7') {
+              pos += 1;
+              continue;
+            }
+            finishNumOperand();
+          } else if (numCtx.phase === 'inHex') {
+            if (
+              (ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'f') ||
+              (ch >= 'A' && ch <= 'F')
+            ) {
+              pos += 1;
+              continue;
+            }
+            finishNumOperand();
+          }
+
+          if (numCtx !== null && numCtx.phase === 'expectSep') {
+            if (ch === ' ' || ch === '\t' || ch === '\r') {
+              pos += 1;
+              continue;
+            }
+            if (numCtx.sepKind === 'optEq') {
+              if (ch === '=') {
+                numCtx.phase = 'expectNum';
+                numCtx.sepKind = 'none';
+                pendingGlobal = false;
+                pos += 1;
+                continue;
+              }
+              if (
+                ch === '+' ||
+                ch === '-' ||
+                ch === '`' ||
+                ch === "'" ||
+                ch === '"' ||
+                (ch >= '0' && ch <= '9')
+              ) {
+                numCtx.phase = 'expectNum';
+                numCtx.sepKind = 'none';
+              } else {
+                numCtx = null;
+              }
+            } else if (numCtx.sepKind === 'rel') {
+              if (ch === '<' || ch === '=' || ch === '>') {
+                numCtx.phase = 'expectNum';
+                numCtx.sepKind = 'none';
+                pendingGlobal = false;
+                pos += 1;
+                continue;
+              }
+              numCtx = null;
+            } else {
+              numCtx = null;
+            }
+          }
+
+          if (numCtx !== null && numCtx.phase === 'expectNum') {
+            if (ch === ' ' || ch === '\t' || ch === '\r') {
+              pos += 1;
+              continue;
+            }
+            if (numCtx.allowOptEqBeforeFirst && ch === '=') {
+              numCtx.allowOptEqBeforeFirst = false;
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (ch === '+' || ch === '-') {
+              numCtx.allowOptEqBeforeFirst = false;
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (ch === '`') {
+              numCtx.allowOptEqBeforeFirst = false;
+              pendingGlobal = false;
+              pos += pos + 2 < end && rawLine[pos + 1] === '\\' ? 3 : pos + 1 < end ? 2 : 1;
+              finishNumOperand();
+              continue;
+            }
+            if (ch >= '0' && ch <= '9') {
+              numCtx.allowOptEqBeforeFirst = false;
+              numCtx.phase = 'inDecimal';
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (ch === "'") {
+              numCtx.allowOptEqBeforeFirst = false;
+              numCtx.phase = 'inOctal';
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (ch === '"') {
+              numCtx.allowOptEqBeforeFirst = false;
+              numCtx.phase = 'inHex';
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            numCtx = null;
+          } else if (numCtx !== null && numCtx.phase === 'inNumexpr') {
+            if (numCtx.numexprSub === 'decimal') {
+              if (ch >= '0' && ch <= '9') {
+                pos += 1;
+                continue;
+              }
+              numCtx.numexprSub = 'idle';
+              numCtx.numexprExpectOperand = false;
+            } else if (numCtx.numexprSub === 'octal') {
+              if (ch >= '0' && ch <= '7') {
+                pos += 1;
+                continue;
+              }
+              numCtx.numexprSub = 'idle';
+              numCtx.numexprExpectOperand = false;
+            } else if (numCtx.numexprSub === 'hex') {
+              if (
+                (ch >= '0' && ch <= '9') ||
+                (ch >= 'a' && ch <= 'f') ||
+                (ch >= 'A' && ch <= 'F')
+              ) {
+                pos += 1;
+                continue;
+              }
+              numCtx.numexprSub = 'idle';
+              numCtx.numexprExpectOperand = false;
+            }
+
+            if (ch === ' ' || ch === '\t' || ch === '\r') {
+              pos += 1;
+              continue;
+            }
+            if (ch === '+' || ch === '-') {
+              numCtx.numexprExpectOperand = true;
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if ((ch === '*' || ch === '/') && !numCtx.numexprExpectOperand) {
+              numCtx.numexprExpectOperand = true;
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (ch === '(' && numCtx.numexprExpectOperand) {
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (ch === ')' && !numCtx.numexprExpectOperand) {
+              pendingGlobal = false;
+              pos += 1;
+              continue;
+            }
+            if (numCtx.numexprExpectOperand) {
+              if (ch === '`') {
+                numCtx.numexprExpectOperand = false;
+                pendingGlobal = false;
+                pos += pos + 2 < end && rawLine[pos + 1] === '\\' ? 3 : pos + 1 < end ? 2 : 1;
+                continue;
+              }
+              if (ch >= '0' && ch <= '9') {
+                numCtx.numexprSub = 'decimal';
+                pendingGlobal = false;
+                pos += 1;
+                continue;
+              }
+              if (ch === "'") {
+                numCtx.numexprSub = 'octal';
+                pendingGlobal = false;
+                pos += 1;
+                continue;
+              }
+              if (ch === '"') {
+                numCtx.numexprSub = 'hex';
+                pendingGlobal = false;
+                pos += 1;
+                continue;
+              }
+            }
+            numCtx = null;
+          }
         }
         if (ch === '{') {
           pendingGlobal = false;
-          charCodeCtx = 'none';
           if (!isSkipping()) {
             groupStack.push({ kind: 'brace', condUndo: new Map(), setterUndo: new Map() });
           }
@@ -2066,7 +2345,6 @@ function scanLengthDeclarationsCore(
         }
         if (ch === '}') {
           pendingGlobal = false;
-          charCodeCtx = 'none';
           if (!isSkipping()) {
             popGroup('brace');
           }
@@ -2075,22 +2353,24 @@ function scanLengthDeclarationsCore(
         }
         if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
           pendingGlobal = false;
-          if (!(charCodeCtx === 'direct' && ch === '=')) {
-            charCodeCtx = 'none';
-          }
         }
         pos += 1;
         continue;
       }
+      flushActiveDigits();
       if (pos + 1 >= end) {
         pendingGlobal = false;
-        charCodeCtx = 'none';
+        numCtx = null;
         pos += 1;
         continue;
       }
       if (!isAsciiLetter(rawLine[pos + 1]) && rawLine[pos + 1] !== '@') {
         pendingGlobal = false;
-        charCodeCtx = 'none';
+        if (numCtx?.phase === 'expectDefTarget') {
+          numCtx = makeTexNumCtx('expectNum', 1, 'none', true);
+        } else {
+          numCtx = null;
+        }
         pos += 2;
         continue;
       }
@@ -2105,7 +2385,8 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
-        charCodeCtx = 'none';
+        expectArgIsDef = false;
+        numCtx = null;
         pendingInclude = null;
         condStack.push('false');
         pos = cmdEnd;
@@ -2117,7 +2398,8 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
-        charCodeCtx = 'none';
+        expectArgIsDef = false;
+        numCtx = null;
         pendingInclude = null;
         condStack.push('true');
         pos = cmdEnd;
@@ -2133,9 +2415,16 @@ function scanLengthDeclarationsCore(
           state = 'idle';
           letTarget = null;
           letSawEq = false;
+          expectArgIsDef = false;
           pendingInclude = null;
         }
-        charCodeCtx = !isSkipping() && (cmd === 'ifnum' || cmd === 'ifcase') ? 'direct' : 'none';
+        if (!isSkipping() && (cmd === 'ifnum' || cmd === 'ifabsnum')) {
+          numCtx = makeTexNumCtx('expectNum', 2, 'rel', false);
+        } else if (!isSkipping() && (cmd === 'ifcase' || cmd === 'ifodd')) {
+          numCtx = makeTexNumCtx('expectNum', 1, 'none', false);
+        } else {
+          numCtx = null;
+        }
         condStack.push(knownCondVal);
         pos = cmdEnd;
         continue;
@@ -2146,7 +2435,8 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
-        charCodeCtx = 'none';
+        expectArgIsDef = false;
+        numCtx = null;
         pendingInclude = null;
         if (condStack.length > 0) {
           const top = condStack[condStack.length - 1];
@@ -2162,7 +2452,8 @@ function scanLengthDeclarationsCore(
         letSawEq = false;
         pendingGlobal = false;
         letIsGlobal = false;
-        charCodeCtx = 'none';
+        expectArgIsDef = false;
+        numCtx = null;
         pendingInclude = null;
         if (condStack.length > 0) {
           condStack.pop();
@@ -2176,25 +2467,91 @@ function scanLengthDeclarationsCore(
         continue;
       }
 
-      if (charCodeCtx === 'afterDefTarget') {
-        charCodeCtx = 'direct';
+      if (numCtx?.phase === 'expectDefTarget') {
+        numCtx = makeTexNumCtx('expectNum', 1, 'none', true);
         pendingGlobal = false;
         pos = cmdEnd;
         continue;
       }
-      if (cmd === 'chardef' || cmd === 'mathchardef') {
+      if (TEX_CHARCODE_DEF_CMDS.has(cmd)) {
         pendingGlobal = false;
-        charCodeCtx = 'afterDefTarget';
+        numCtx = makeTexNumCtx('expectDefTarget', 1, 'none', true);
         pos = cmdEnd;
         continue;
       }
-      if (TEX_CHARCODE_PREFIX_CMDS.has(cmd)) {
+      if (cmd === 'numexpr') {
         pendingGlobal = false;
-        charCodeCtx = 'direct';
+        numCtx = makeTexNumCtx('inNumexpr', 1, 'none', false);
         pos = cmdEnd;
         continue;
       }
-      charCodeCtx = 'none';
+      const expectsNumVal =
+        numCtx !== null &&
+        (numCtx.phase === 'expectNum' ||
+          (numCtx.phase === 'expectSep' && numCtx.sepKind === 'optEq') ||
+          (numCtx.phase === 'inNumexpr' && numCtx.numexprExpectOperand));
+      if (TEX_TWO_OPERAND_CODE_CMDS.has(cmd)) {
+        pendingGlobal = false;
+        if (expectsNumVal && numCtx !== null) {
+          if (numCtx.phase === 'expectSep') {
+            numCtx.phase = 'expectNum';
+            numCtx.sepKind = 'none';
+          }
+        } else {
+          numCtx = makeTexNumCtx('expectNum', 2, 'optEq', false);
+        }
+        pos = cmdEnd;
+        continue;
+      }
+      if (TEX_ONE_OPERAND_NUM_CMDS.has(cmd)) {
+        pendingGlobal = false;
+        if (expectsNumVal && numCtx !== null) {
+          if (numCtx.phase === 'expectSep') {
+            numCtx.phase = 'expectNum';
+            numCtx.sepKind = 'none';
+          }
+        } else {
+          numCtx = makeTexNumCtx('expectNum', 1, 'none', false);
+        }
+        pos = cmdEnd;
+        continue;
+      }
+      if (cmd === 'the' && expectsNumVal && numCtx !== null) {
+        if (numCtx.phase === 'expectSep') {
+          numCtx.phase = 'expectNum';
+          numCtx.sepKind = 'none';
+        }
+        pendingGlobal = false;
+        pos = cmdEnd;
+        continue;
+      }
+      const isTrackedDirective =
+        cmd === 'global' ||
+        cmd === 'begingroup' ||
+        cmd === 'endgroup' ||
+        cmd === 'bgroup' ||
+        cmd === 'egroup' ||
+        newifSetters.has(cmd) ||
+        cmd === 'newif' ||
+        cmd === 'let' ||
+        cmd === 'begin' ||
+        cmd === 'end' ||
+        LENGTH_DECL_CMDS.has(cmd) ||
+        Boolean(onIncludeResolved && makePendingIncludeState(cmd) !== null);
+      if (!isTrackedDirective && expectsNumVal && numCtx !== null) {
+        if (numCtx.phase === 'inNumexpr') {
+          numCtx.numexprExpectOperand = false;
+        } else {
+          if (numCtx.phase === 'expectSep') {
+            numCtx.sepKind = 'none';
+          }
+          finishNumOperand();
+        }
+        pendingGlobal = false;
+        pos = cmdEnd;
+        continue;
+      }
+      numCtx = null;
 
       if (cmd === 'global') {
         pendingGlobal = true;
@@ -2284,11 +2641,13 @@ function scanLengthDeclarationsCore(
       pendingGlobal = false;
       if (LENGTH_DECL_CMDS.has(cmd)) {
         state = 'expectArg';
+        expectArgIsDef = cmd === 'dimendef' || cmd === 'skipdef';
       } else if (onIncludeResolved) {
         pendingInclude = makePendingIncludeState(cmd);
       }
       pos = cmdEnd;
     }
+    flushActiveDigits();
   }
 }
 
@@ -10561,12 +10920,27 @@ export function refineInverseSyncTarget(
             colObservedMinLeft = w.left;
           }
         }
-        const isCenteredIsolatedRun =
-          clickedProseRun.length === 1 &&
-          colSpan >= 200 &&
-          !(colObservedMinLeft < runMinLeft && runMinLeft - colObservedMinLeft <= 45) &&
-          runMinLeft - colStart > colSpan * 0.22 &&
-          Math.abs((runMinLeft + runMaxRight) * 0.5 - colMid) <= colSpan * 0.18;
+        const isSpanRangeCenteredInCol = (
+          rangeMinLeft: number,
+          rangeMaxRight: number,
+          cStart: number,
+          cSpan: number,
+          cMid: number,
+          cObservedMinLeft: number,
+        ): boolean =>
+          cSpan >= 200 &&
+          !(cObservedMinLeft < rangeMinLeft && rangeMinLeft - cObservedMinLeft <= 45) &&
+          rangeMinLeft - cStart > cSpan * 0.22 &&
+          Math.abs((rangeMinLeft + rangeMaxRight) * 0.5 - cMid) <= cSpan * 0.18;
+        const isCenteredRun = isSpanRangeCenteredInCol(
+          runMinLeft,
+          runMaxRight,
+          colStart,
+          colSpan,
+          colMid,
+          colObservedMinLeft,
+        );
+        const isCenteredIsolatedRun = clickedProseRun.length === 1 && isCenteredRun;
         const clickedIsMathFont =
           /cmmi|cmsy|cmex|msam|msbm|eufr|eufm|eusb|eusm|lasy|stixmath|xitsmath|cambriamath|latinmodern-math/i.test(
             clickedMathTok.fontName ?? '',
@@ -10660,11 +11034,13 @@ export function refineInverseSyncTarget(
           if (lineHasMath) return true;
           const vlMinLeft = Math.min(...colSpans.map((sp) => sp.left));
           const vlMaxRight = Math.max(...colSpans.map((sp) => sp.left + Math.max(0, sp.width)));
-          return (
-            colSpan >= 200 &&
-            !(colObservedMinLeft < vlMinLeft && vlMinLeft - colObservedMinLeft <= 45) &&
-            vlMinLeft - colStart > colSpan * 0.22 &&
-            Math.abs((vlMinLeft + vlMaxRight) * 0.5 - colMid) <= colSpan * 0.18
+          return isSpanRangeCenteredInCol(
+            vlMinLeft,
+            vlMaxRight,
+            colStart,
+            colSpan,
+            colMid,
+            colObservedMinLeft,
           );
         });
         const hasLineRectsForMatchedLine = Boolean(
@@ -10685,18 +11061,191 @@ export function refineInverseSyncTarget(
           : false;
         const displayBlockHasOpaqueMacro =
           displayBlockHasUnknownMathMacro || !displayBlockHasEmittedMathTok;
-        const clickedMidY = clickedProseWord.top + clickedProseWord.height * 0.5;
-        const hasFormulaSideSyncTexRect =
-          hasLineRectsForMatchedLine &&
-          unrotSyncTexLineRects !== null &&
-          unrotSyncTexLineRects.some((r) => {
-            const rMidY = r.top + r.height * 0.5;
-            return prosePosition === 'after'
-              ? rMidY < clickedMidY - 6
-              : prosePosition === 'before'
-                ? rMidY > clickedMidY + 6
-                : false;
+
+        const lineCenteredInCol = (
+          colSpans: ReadonlyArray<PdfTextSpan>,
+          cStart: number,
+          cSpan: number,
+          cMid: number,
+          cObservedMinLeft: number,
+        ): { centered: boolean; vlMinLeft: number } => {
+          if (colSpans.length === 0) return { centered: false, vlMinLeft: 0 };
+          let vlMinLeft = Number.POSITIVE_INFINITY;
+          let vlMaxRight = Number.NEGATIVE_INFINITY;
+          for (const sp of colSpans) {
+            if (sp.left < vlMinLeft) vlMinLeft = sp.left;
+            const r = sp.left + Math.max(0, sp.width);
+            if (r > vlMaxRight) vlMaxRight = r;
+          }
+          return {
+            centered: isSpanRangeCenteredInCol(
+              vlMinLeft,
+              vlMaxRight,
+              cStart,
+              cSpan,
+              cMid,
+              cObservedMinLeft,
+            ),
+            vlMinLeft,
+          };
+        };
+        const visualLineOverlapsSyncTexRects = (colSpans: ReadonlyArray<PdfTextSpan>): boolean => {
+          if (!hasLineRectsForMatchedLine) return true;
+          if (!unrotSyncTexLineRects || unrotSyncTexLineRects.length === 0 || colSpans.length === 0) {
+            return false;
+          }
+          let minL = Number.POSITIVE_INFINITY;
+          let minT = Number.POSITIVE_INFINITY;
+          let maxR = Number.NEGATIVE_INFINITY;
+          let maxB = Number.NEGATIVE_INFINITY;
+          for (const sp of colSpans) {
+            if (sp.left < minL) minL = sp.left;
+            if (sp.top < minT) minT = sp.top;
+            const r = sp.left + Math.max(0, sp.width);
+            const b = sp.top + Math.max(0, sp.height);
+            if (r > maxR) maxR = r;
+            if (b > maxB) maxB = b;
+          }
+          const vlRect: SyncTexRect = {
+            left: minL,
+            top: minT,
+            width: Math.max(0, maxR - minL),
+            height: Math.max(0, maxB - minT),
+          };
+          return unrotSyncTexLineRects.some((r) => rectsOverlapWithPadding(vlRect, r, 4, 4));
+        };
+
+        let hasFormulaSideCenteredDisplay = false;
+        if (!isCenteredRun && (prosePosition === 'after' || prosePosition === 'before')) {
+          hasFormulaSideCenteredDisplay = unrotVisualLines.some((vl) => {
+            const onFormulaSide =
+              prosePosition === 'after'
+                ? vl.baselineY < clickedProseWord.baselineY - 6 &&
+                  clickedProseWord.baselineY - vl.baselineY <= 60
+                : vl.baselineY > clickedProseWord.baselineY + 6 &&
+                  vl.baselineY - clickedProseWord.baselineY <= 60;
+            if (!onFormulaSide) return false;
+            const colSpans = vl.spans.filter((sp) => {
+              if (!sp.str.trim()) return false;
+              if (pageColSplitX === null) return true;
+              const mid = sp.left + Math.max(0, sp.width) * 0.5;
+              return (mid < pageColSplitX) === (proseCenter < pageColSplitX);
+            });
+            if (colSpans.length === 0) return false;
+            const { centered, vlMinLeft } = lineCenteredInCol(
+              colSpans,
+              colStart,
+              colSpan,
+              colMid,
+              colObservedMinLeft,
+            );
+            return (
+              centered &&
+              vlMinLeft - runMinLeft >= 24 &&
+              visualLineOverlapsSyncTexRects(colSpans)
+            );
           });
+
+          if (!hasFormulaSideCenteredDisplay && pageColSplitX !== null) {
+            const vh = Number.isFinite(unrotPageData.viewportHeight)
+              ? unrotPageData.viewportHeight
+              : 0;
+            const filterColSpans = (vl: (typeof unrotVisualLines)[number], rightCol: boolean) =>
+              vl.spans.filter((sp) => {
+                if (!sp.str.trim()) return false;
+                const mid = sp.left + Math.max(0, sp.width) * 0.5;
+                return rightCol ? mid >= pageColSplitX : mid < pageColSplitX;
+              });
+            if (prosePosition === 'after' && proseCenter >= pageColSplitX) {
+              const hasLineAboveInRightCol = unrotVisualLines.some(
+                (vl) =>
+                  vl.baselineY < clickedProseWord.baselineY - 6 &&
+                  filterColSpans(vl, true).length > 0,
+              );
+              if (
+                !hasLineAboveInRightCol &&
+                (vh <= 0 || clickedProseWord.baselineY <= vh * 0.45)
+              ) {
+                let lastLeft: (typeof unrotVisualLines)[number] | null = null;
+                let lastLeftSpans: ReadonlyArray<PdfTextSpan> = [];
+                for (const vl of unrotVisualLines) {
+                  const lSpans = filterColSpans(vl, false);
+                  if (lSpans.length === 0) continue;
+                  if (!lastLeft || vl.baselineY > lastLeft.baselineY) {
+                    lastLeft = vl;
+                    lastLeftSpans = lSpans;
+                  }
+                }
+                if (lastLeftSpans.length > 0) {
+                  let leftColObservedMinLeft = Number.POSITIVE_INFINITY;
+                  for (const w of proseWordsCache) {
+                    if (
+                      w.left + w.width * 0.5 < pageColSplitX &&
+                      w.left < leftColObservedMinLeft
+                    ) {
+                      leftColObservedMinLeft = w.left;
+                    }
+                  }
+                  const { centered } = lineCenteredInCol(
+                    lastLeftSpans,
+                    0,
+                    pageColSplitX,
+                    pageColSplitX * 0.5,
+                    leftColObservedMinLeft,
+                  );
+                  if (centered && visualLineOverlapsSyncTexRects(lastLeftSpans)) {
+                    hasFormulaSideCenteredDisplay = true;
+                  }
+                }
+              }
+            } else if (prosePosition === 'before' && proseCenter < pageColSplitX) {
+              const hasLineBelowInLeftCol = unrotVisualLines.some(
+                (vl) =>
+                  vl.baselineY > clickedProseWord.baselineY + 6 &&
+                  filterColSpans(vl, false).length > 0,
+              );
+              if (!hasLineBelowInLeftCol) {
+                let firstRight: (typeof unrotVisualLines)[number] | null = null;
+                let firstRightSpans: ReadonlyArray<PdfTextSpan> = [];
+                for (const vl of unrotVisualLines) {
+                  const rSpans = filterColSpans(vl, true);
+                  if (rSpans.length === 0) continue;
+                  if (!firstRight || vl.baselineY < firstRight.baselineY) {
+                    firstRight = vl;
+                    firstRightSpans = rSpans;
+                  }
+                }
+                if (
+                  firstRight &&
+                  firstRightSpans.length > 0 &&
+                  (vh <= 0 || firstRight.baselineY <= vh * 0.45)
+                ) {
+                  let rightColObservedMinLeft = Number.POSITIVE_INFINITY;
+                  for (const w of proseWordsCache) {
+                    if (
+                      w.left + w.width * 0.5 >= pageColSplitX &&
+                      w.left < rightColObservedMinLeft
+                    ) {
+                      rightColObservedMinLeft = w.left;
+                    }
+                  }
+                  const rightColSpan = Math.max(0, vw - pageColSplitX);
+                  const { centered } = lineCenteredInCol(
+                    firstRightSpans,
+                    pageColSplitX,
+                    rightColSpan,
+                    pageColSplitX + rightColSpan * 0.5,
+                    rightColObservedMinLeft,
+                  );
+                  if (centered && visualLineOverlapsSyncTexRects(firstRightSpans)) {
+                    hasFormulaSideCenteredDisplay = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+
         let hasFormulaSideSameWordLine = false;
         if (bestProseIdx >= 0) {
           const bestSrcLeft = collectSameRegionProseNeighbors(bestProseIdx, -1);
@@ -10713,17 +11262,6 @@ export function refineInverseSyncTarget(
               ? { norm: other.norm, splitJoinedNorm: other.splitJoinedNorm }
               : { norm: other.norm };
             if (scoreBaseTokenPair(bestProseTok, otherActive, false) < 70) continue;
-
-            if (
-              (prosePosition === 'after' &&
-                clickedProseWord.baselineY - other.baselineY > 6 &&
-                clickedProseWord.baselineY - other.baselineY <= 60) ||
-              (prosePosition === 'before' &&
-                other.baselineY - clickedProseWord.baselineY > 6 &&
-                other.baselineY - clickedProseWord.baselineY <= 60)
-            ) {
-              hasFormulaSideSameWordLine = true;
-            }
 
             const {
               run: otherRun,
@@ -10745,12 +11283,14 @@ export function refineInverseSyncTarget(
 
             const otherRunMinLeft = Math.min(...otherRun.map((w) => w.left));
             const otherRunMaxRight = Math.max(...otherRun.map((w) => w.left + w.width));
-            const otherIsCenteredIsolatedRun =
-              otherRun.length === 1 &&
-              colSpan >= 200 &&
-              !(colObservedMinLeft < otherRunMinLeft && otherRunMinLeft - colObservedMinLeft <= 45) &&
-              otherRunMinLeft - colStart > colSpan * 0.22 &&
-              Math.abs((otherRunMinLeft + otherRunMaxRight) * 0.5 - colMid) <= colSpan * 0.18;
+            const otherIsCenteredRun = isSpanRangeCenteredInCol(
+              otherRunMinLeft,
+              otherRunMaxRight,
+              colStart,
+              colSpan,
+              colMid,
+              colObservedMinLeft,
+            );
             const otherRegionHasMathSym = (words as PdfMathToken[]).some(
               (t) =>
                 !t.isEquationTag &&
@@ -10762,6 +11302,22 @@ export function refineInverseSyncTarget(
                 (STRONG_MATH_LINE_SYMBOLS.has(t.rawSym ?? '') ||
                   STRONG_MATH_LINE_SYMBOLS.has(t.text)),
             );
+            const otherIsFormulaSide =
+              (prosePosition === 'after' &&
+                clickedProseWord.baselineY - other.baselineY > 6 &&
+                clickedProseWord.baselineY - other.baselineY <= 60) ||
+              (prosePosition === 'before' &&
+                other.baselineY - clickedProseWord.baselineY > 6 &&
+                other.baselineY - clickedProseWord.baselineY <= 60);
+            if (
+              otherIsFormulaSide &&
+              !otherRegionHasMathSym &&
+              otherIndependentCount >= clickedIndependentProseWordCount &&
+              otherContextScore >= bestProseContextScore &&
+              (!hasLineRectsForMatchedLine || wordInLineRects(other))
+            ) {
+              hasFormulaSideSameWordLine = true;
+            }
             const otherIsMathFont = (words as PdfMathToken[]).some(
               (t) =>
                 !t.isEquationTag &&
@@ -10774,7 +11330,7 @@ export function refineInverseSyncTarget(
             );
             const otherHasMatchingPunct = wordHasTrailingPunct(other, sourceTrailingPunct);
             const clickedLooksLikeFormulaVsOther =
-              (isCenteredIsolatedRun && !otherIsCenteredIsolatedRun) ||
+              (isCenteredRun && !otherIsCenteredRun) ||
               (clickedIsMathFont && !otherIsMathFont) ||
               (clickedRegionHasMathSym && !otherRegionHasMathSym) ||
               (Boolean(sourceTrailingPunct) &&
@@ -10791,8 +11347,8 @@ export function refineInverseSyncTarget(
               break;
             }
             if (
-              !clickedHasIndependentProseWord &&
-              bestProseContextScore < 20 &&
+              (displayBlockHasOpaqueMacro ||
+                (!clickedHasIndependentProseWord && bestProseContextScore < 20)) &&
               otherIndependentCount >= clickedIndependentProseWordCount &&
               otherContextScore >= bestProseContextScore
             ) {
@@ -10819,17 +11375,10 @@ export function refineInverseSyncTarget(
           }
         }
 
-        if (
-          !hasBetterProseOccurrenceOnPage &&
-          displayBlockHasOpaqueMacro &&
-          !clickedHasIndependentProseWord &&
-          bestProseContextScore < 20 &&
-          !hasAdjacentWrappedProseMatch &&
-          (prosePosition === 'after' || prosePosition === 'before')
-        ) {
-          const hasFormulaSideEvidence = hasLineRectsForMatchedLine
-            ? hasFormulaSideSyncTexRect
-            : hasFormulaSideDisplayLine || hasFormulaSideSameWordLine;
+        if (!hasBetterProseOccurrenceOnPage && displayBlockHasOpaqueMacro) {
+          const hasFormulaSideEvidence =
+            (prosePosition === 'after' || prosePosition === 'before') &&
+            (hasFormulaSideCenteredDisplay || hasFormulaSideSameWordLine);
           if (!hasFormulaSideEvidence) {
             proseAmbiguousOccurrence = true;
           } else if (
@@ -10846,6 +11395,8 @@ export function refineInverseSyncTarget(
         }
 
         if (hasBetterProseOccurrenceOnPage) {
+          regionPassesMathGuard = false;
+        } else if (displayBlockHasOpaqueMacro && isCenteredRun) {
           regionPassesMathGuard = false;
         } else if (clickedRegionHasMathSym) {
           regionPassesMathGuard = clickedHasIndependentProseWord && proseRegionHasMathSym;
