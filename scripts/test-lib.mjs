@@ -14973,3 +14973,409 @@ test('synctex-text: Round-30 review fixes (#1, #2, #3, #4)', () => {
     'fallback',
   );
 });
+
+test('synctex-text: Round-31 review fixes (#1, #2, #3, #4, #5)', () => {
+  const twoColPage = (pageNum, colSide) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans:
+      colSide === 'right'
+        ? [
+            { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Proof complete.', left: 342, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          ]
+        : [
+            { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Right col note.', left: 342, top: 72, width: 68, height: 10, baselineY: 80, hasEOL: true },
+          ],
+  });
+  const clickX = (colSide) => (colSide === 'right' ? 354 : 85);
+
+  // #1 (M1): Repeated phrase after two-column \newpage filters column-ineligible occurrence BEFORE ranking
+  const twoColRepeatPostSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete.\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  const firstProofPostStart = twoColRepeatPostSrc.split('\n')[2].indexOf('Proof');
+  const secondProofPostStart = twoColRepeatPostSrc.split('\n')[2].lastIndexOf('Proof');
+  const invRepeatPostP6R = refineInverseSyncTarget(
+    twoColPage(6, 'right'),
+    clickX('right'),
+    77,
+    twoColRepeatPostSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invRepeatPostP6R.fromCol, secondProofPostStart);
+  assert.equal(invRepeatPostP6R.matchQuality, 'exact');
+
+  const invRepeatPostP5R = refineInverseSyncTarget(
+    twoColPage(5, 'right'),
+    clickX('right'),
+    77,
+    twoColRepeatPostSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invRepeatPostP5R.fromCol, firstProofPostStart);
+  assert.equal(invRepeatPostP5R.matchQuality, 'exact');
+
+  const twoColRepeatPreSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    'Proof complete.\\newpage Proof complete.\\newpage \\[x=1\\]',
+    '\\end{document}',
+  ].join('\n');
+  const firstProofPreStart = twoColRepeatPreSrc.split('\n')[2].indexOf('Proof');
+  const secondProofPreStart = twoColRepeatPreSrc.split('\n')[2].lastIndexOf('Proof');
+  const invRepeatPreP5L = refineInverseSyncTarget(
+    twoColPage(5, 'left'),
+    clickX('left'),
+    77,
+    twoColRepeatPreSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invRepeatPreP5L.fromCol, firstProofPreStart);
+  assert.equal(invRepeatPreP5L.matchQuality, 'exact');
+
+  const invRepeatPreP6L = refineInverseSyncTarget(
+    twoColPage(6, 'left'),
+    clickX('left'),
+    77,
+    twoColRepeatPreSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invRepeatPreP6L.fromCol, secondProofPreStart);
+  assert.equal(invRepeatPreP6L.matchQuality, 'exact');
+
+  // #2 (M2): Mixed \clearpage + \newpage break sequences apply two-column solver with \clearpage resetting column
+  const twoColMixedPostSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\clearpage Proof complete.\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  const firstMixedPostStart = twoColMixedPostSrc.split('\n')[2].indexOf('Proof');
+  const secondMixedPostStart = twoColMixedPostSrc.split('\n')[2].lastIndexOf('Proof');
+  const invMixedPostP6L = refineInverseSyncTarget(
+    twoColPage(6, 'left'),
+    clickX('left'),
+    77,
+    twoColMixedPostSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invMixedPostP6L.fromCol, firstMixedPostStart);
+  assert.equal(invMixedPostP6L.matchQuality, 'exact');
+
+  const invMixedPostP6R = refineInverseSyncTarget(
+    twoColPage(6, 'right'),
+    clickX('right'),
+    77,
+    twoColMixedPostSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invMixedPostP6R.fromCol, secondMixedPostStart);
+  assert.equal(invMixedPostP6R.matchQuality, 'exact');
+
+  for (const colSide of ['left', 'right']) {
+    assert.equal(
+      refineInverseSyncTarget(
+        twoColPage(5, colSide),
+        clickX(colSide),
+        77,
+        twoColMixedPostSrc,
+        3,
+        { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+      ).matchQuality,
+      'fallback',
+      `mixed-post-p5-${colSide}`,
+    );
+  }
+
+  const twoColMixedPreSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    'Proof complete.\\newpage Proof complete.\\clearpage \\[x=1\\]',
+    '\\end{document}',
+  ].join('\n');
+  const firstMixedPreStart = twoColMixedPreSrc.split('\n')[2].indexOf('Proof');
+  const secondMixedPreStart = twoColMixedPreSrc.split('\n')[2].lastIndexOf('Proof');
+  const invMixedPreP5L = refineInverseSyncTarget(
+    twoColPage(5, 'left'),
+    clickX('left'),
+    77,
+    twoColMixedPreSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invMixedPreP5L.fromCol, firstMixedPreStart);
+  assert.equal(invMixedPreP5L.matchQuality, 'exact');
+
+  const invMixedPreP5R = refineInverseSyncTarget(
+    twoColPage(5, 'right'),
+    clickX('right'),
+    77,
+    twoColMixedPreSrc,
+    3,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invMixedPreP5R.fromCol, secondMixedPreStart);
+  assert.equal(invMixedPreP5R.matchQuality, 'exact');
+
+  // #3 (M3): Flush-left prose with inline math in right column still anchors text margin, while pure math peers stay excluded
+  const twoColRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, peerSpans] of [
+    [
+      'inline-single-span',
+      [{ str: 'Assume n = 2.', left: 375, top: 92, width: 70, height: 10, baselineY: 100, hasEOL: true }],
+    ],
+    [
+      'inline-split-cmmi10',
+      [
+        { str: 'Assume ', left: 375, top: 92, width: 35, height: 10, baselineY: 100, hasEOL: false },
+        { str: 'n', left: 411, top: 92, width: 7, height: 10, baselineY: 100, fontName: 'cmmi10', hasEOL: false },
+        { str: ' = 2.', left: 419, top: 92, width: 26, height: 10, baselineY: 100, hasEOL: true },
+      ],
+    ],
+    [
+      'inline-math-first-holds',
+      [
+        { str: 'n', left: 375, top: 92, width: 7, height: 10, baselineY: 100, fontName: 'cmmi10', hasEOL: false },
+        { str: ' = 2', left: 383, top: 92, width: 20, height: 10, baselineY: 100, hasEOL: false },
+        { str: ' holds.', left: 404, top: 92, width: 41, height: 10, baselineY: 100, hasEOL: true },
+      ],
+    ],
+  ]) {
+    const invInlinePeer = refineInverseSyncTarget(
+      {
+        pageNum: 2,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Proof complete.', left: 375, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          ...peerSpans,
+        ],
+      },
+      385,
+      77,
+      twoColRightSrc,
+      3,
+    );
+    assert.equal(invInlinePeer.line, 3, label);
+    assert.equal(
+      twoColRightSrc.split('\n')[2].slice(invInlinePeer.fromCol, invInlinePeer.toCol),
+      'Proof',
+      label,
+    );
+    assert.equal(invInlinePeer.matchQuality, 'exact', label);
+  }
+
+  const twoColOpaqueRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, mathPeerSpans] of [
+    ['pure-math-x-eq-1', [{ str: 'x = 1', left: 395, top: 92, width: 70, height: 10, baselineY: 100, hasEOL: true }]],
+    [
+      'pure-cmmi10-foo-bar',
+      [
+        {
+          str: 'foo bar',
+          left: 395,
+          top: 92,
+          width: 70,
+          height: 10,
+          baselineY: 100,
+          fontName: 'cmmi10',
+          hasEOL: true,
+        },
+      ],
+    ],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(
+        {
+          pageNum: 1,
+          viewportWidth: 600,
+          viewportHeight: 800,
+          spans: [
+            { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+            { str: 'Proof complete.', left: 395, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+            ...mathPeerSpans,
+          ],
+        },
+        405,
+        77,
+        twoColOpaqueRightSrc,
+        3,
+      ).matchQuality,
+      'fallback',
+      label,
+    );
+  }
+
+  // #4 (M4): \dimexpr, \glueexpr, and \numexpr assignments between breaks produce zero visible output
+  const singleProofPage = (pageNum) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+    ],
+  });
+  for (const [label, exprSrc] of [
+    ['parindent-dimexpr', '\\[x=1\\]\\newpage\\parindent=\\dimexpr1pt+2pt\\relax\\newpage Proof complete.'],
+    [
+      'parindent-dimexpr-textwidth',
+      '\\[x=1\\]\\newpage\\parindent=\\dimexpr 0.5\\textwidth + 2pt\\relax\\newpage Proof complete.',
+    ],
+    ['dimen0-dimexpr-paren', '\\[x=1\\]\\newpage\\dimen0=\\dimexpr(1pt+2pt)*2\\relax\\newpage Proof complete.'],
+    [
+      'skip0-glueexpr',
+      '\\[x=1\\]\\newpage\\skip0=\\glueexpr 1pt plus 2pt minus 1pt\\relax\\newpage Proof complete.',
+    ],
+    ['tolerance-numexpr', '\\[x=1\\]\\newpage\\tolerance=\\numexpr 100+200\\relax\\newpage Proof complete.'],
+    ['dimexpr-no-relax', '\\[x=1\\]\\newpage\\parindent=\\dimexpr 1pt+2pt\\newpage Proof complete.'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(5), 85, 77, exprSrc, 1, {
+        syncTexLinePages: [5, 6],
+        getSyncTexLinePages: () => [5, 6],
+      }).matchQuality,
+      'fallback',
+      `${label}-p5`,
+    );
+    const invExprP6 = refineInverseSyncTarget(singleProofPage(6), 85, 77, exprSrc, 1, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+    });
+    assert.equal(exprSrc.slice(invExprP6.fromCol, invExprP6.toCol), 'Proof', `${label}-p6-word`);
+    assert.equal(invExprP6.matchQuality, 'exact', `${label}-p6-exact`);
+  }
+
+  const dimexprVisibleAfterSrc =
+    '\\[x=1\\]\\newpage\\parindent=\\dimexpr1pt+2pt\\relax Visible.\\newpage Proof complete.';
+  assert.equal(
+    refineInverseSyncTarget(singleProofPage(6), 85, 77, dimexprVisibleAfterSrc, 1, {
+      syncTexLinePages: [5, 6, 7],
+      getSyncTexLinePages: () => [5, 6, 7],
+    }).matchQuality,
+    'fallback',
+  );
+  const invDimexprVisP7 = refineInverseSyncTarget(
+    singleProofPage(7),
+    85,
+    77,
+    dimexprVisibleAfterSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(
+    dimexprVisibleAfterSrc.slice(invDimexprVisP7.fromCol, invDimexprVisP7.toCol),
+    'Proof',
+  );
+  assert.equal(invDimexprVisP7.matchQuality, 'exact');
+
+  // #5 (M5): Unrelated x=1 display or inline-math prose does not forge same-page evidence for \opaqueMacro
+  const twoLineUncertSrc = [
+    '\\[x = 1\\]',
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.',
+  ].join('\n');
+  const p5WithXEq1 = {
+    pageNum: 5,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+      { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+    ],
+  };
+  assert.equal(
+    refineInverseSyncTarget(p5WithXEq1, 85, 107, twoLineUncertSrc, 2, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+      syncTexLineRects: [{ left: 70, top: 100, width: 74, height: 14 }],
+    }).matchQuality,
+    'fallback',
+  );
+  assert.equal(
+    refineInverseSyncTarget(p5WithXEq1, 85, 107, twoLineUncertSrc, 2, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+    }).matchQuality,
+    'fallback',
+  );
+
+  const p5WithXEq1AndAEqB = {
+    pageNum: 5,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 260, top: 42, width: 30, height: 10, baselineY: 50, hasEOL: true },
+      { str: 'a = b', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+      { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+    ],
+  };
+  const invPosRects = refineInverseSyncTarget(p5WithXEq1AndAEqB, 85, 107, twoLineUncertSrc, 2, {
+    syncTexLinePages: [5, 6],
+    getSyncTexLinePages: () => [5, 6],
+    syncTexLineRects: [
+      { left: 258, top: 70, width: 34, height: 14 },
+      { left: 70, top: 100, width: 74, height: 14 },
+    ],
+  });
+  assert.equal(invPosRects.matchedWord, true);
+  assert.equal(invPosRects.matchQuality, 'context');
+
+  const invPosNoRects = refineInverseSyncTarget(p5WithXEq1AndAEqB, 85, 107, twoLineUncertSrc, 2, {
+    syncTexLinePages: [5, 6],
+    getSyncTexLinePages: () => [5, 6],
+  });
+  assert.equal(invPosNoRects.matchedWord, true);
+  assert.equal(invPosNoRects.matchQuality, 'context');
+
+  const oneLineUncertSrc =
+    '\\[\\opaqueMacro\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\flag=0\\newpage\\fi Tail text.';
+  assert.equal(
+    refineInverseSyncTarget(p5WithXEq1, 85, 107, oneLineUncertSrc, 1, {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: () => [5, 6],
+      syncTexLineRects: [{ left: 70, top: 100, width: 74, height: 14 }],
+    }).matchQuality,
+    'fallback',
+  );
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 5,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Consider x = 1.', left: 72, top: 72, width: 75, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+        ],
+      },
+      85,
+      107,
+      oneLineUncertSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    ).matchQuality,
+    'fallback',
+  );
+});
