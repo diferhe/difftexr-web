@@ -1618,18 +1618,29 @@ function matchInternalDimenCmdTail(
   return null;
 }
 
-function matchTexGlueSpecs(
+interface TexGlueSpecsInfo {
+  endPos: number;
+  sawPlus: boolean;
+  sawMinus: boolean;
+}
+
+function matchTexGlueSpecsInfo(
   rawLine: string,
   startPos: number,
   end: number,
   declaredLengths?: ReadonlySet<string>,
-): number {
+): TexGlueSpecsInfo {
   let p = startPos;
+  let sawPlus = false;
+  let sawMinus = false;
   while (p < end) {
-    const gluePrefix = /^[ \t\r]+(?:plus|minus)(?![a-zA-Z@])[ \t\r]*(?:[+-][ \t\r]*)*/i.exec(
+    if (sawMinus) break;
+    const gluePrefix = /^[ \t\r]*(plus|minus)(?![a-zA-Z@])[ \t\r]*(?:[+-][ \t\r]*)*/i.exec(
       rawLine.slice(p, end),
     );
     if (!gluePrefix) break;
+    const kw = gluePrefix[1].toLowerCase() as 'plus' | 'minus';
+    if (kw === 'plus' && sawPlus) break;
     const gp = p + gluePrefix[0].length;
     let numEnd: number | null = null;
     const decMatch = /^(?:\d+(?:[.,]\d*)?|[.,]\d+)/.exec(rawLine.slice(gp, end));
@@ -1644,11 +1655,15 @@ function matchTexGlueSpecs(
           rawLine.slice(numEnd, end),
         );
       if (glueUnit) {
+        if (kw === 'plus') sawPlus = true;
+        else sawMinus = true;
         p = numEnd + glueUnit[0].length;
         continue;
       }
       const cmdEnd = matchInternalDimenCmdTail(rawLine, numEnd, end, declaredLengths);
       if (cmdEnd !== null) {
+        if (kw === 'plus') sawPlus = true;
+        else sawMinus = true;
         p = cmdEnd;
         continue;
       }
@@ -1656,21 +1671,23 @@ function matchTexGlueSpecs(
     }
     const directCmdEnd = matchInternalDimenCmdTail(rawLine, gp, end, declaredLengths);
     if (directCmdEnd !== null) {
+      if (kw === 'plus') sawPlus = true;
+      else sawMinus = true;
       p = directCmdEnd;
       continue;
     }
     break;
   }
-  return p;
+  return { endPos: p, sawPlus, sawMinus };
 }
 
-function matchTexDimenTail(
+function matchTexDimenTailInfo(
   rawLine: string,
   startPos: number,
   end: number,
   allowFrac = true,
   declaredLengths?: ReadonlySet<string>,
-): number | null {
+): TexGlueSpecsInfo | null {
   let p = startPos;
   if (allowFrac && p < end && (rawLine[p] === '.' || rawLine[p] === ',')) {
     p += 1;
@@ -1684,7 +1701,17 @@ function matchTexDimenTail(
     );
   if (!tailMatch) return null;
   p += tailMatch[0].length;
-  return matchTexGlueSpecs(rawLine, p, end, declaredLengths);
+  return matchTexGlueSpecsInfo(rawLine, p, end, declaredLengths);
+}
+
+function matchTexDimenTail(
+  rawLine: string,
+  startPos: number,
+  end: number,
+  allowFrac = true,
+  declaredLengths?: ReadonlySet<string>,
+): number | null {
+  return matchTexDimenTailInfo(rawLine, startPos, end, allowFrac, declaredLengths)?.endPos ?? null;
 }
 
 const TEX_THE_READ_CMDS = new Set(['the', 'showthe']);
@@ -1803,13 +1830,13 @@ function matchTexIntegerIndex(
   return dEnd;
 }
 
-function matchDirectTexAssignRhs(
+function matchDirectTexAssignRhsInfo(
   rawLine: string,
   startPos: number,
   end: number,
   isDimen: boolean,
   declaredLengths?: ReadonlySet<string>,
-): number | null {
+): TexGlueSpecsInfo | null {
   let p = startPos;
   const skipWs = (): void => {
     while (p < end && (rawLine[p] === ' ' || rawLine[p] === '\t' || rawLine[p] === '\r')) {
@@ -1845,9 +1872,13 @@ function matchDirectTexAssignRhs(
       if (TEX_NUMBERED_REGISTER_CMDS.has(rhsCmd)) {
         const regEnd = matchTexIntegerIndex(rawLine, cEnd, end);
         if (regEnd === null) return null;
-        return isDimen ? matchTexGlueSpecs(rawLine, regEnd, end, declaredLengths) : regEnd;
+        return isDimen
+          ? matchTexGlueSpecsInfo(rawLine, regEnd, end, declaredLengths)
+          : { endPos: regEnd, sawPlus: false, sawMinus: false };
       }
-      return isDimen ? matchTexGlueSpecs(rawLine, cEnd, end, declaredLengths) : cEnd;
+      return isDimen
+        ? matchTexGlueSpecsInfo(rawLine, cEnd, end, declaredLengths)
+        : { endPos: cEnd, sawPlus: false, sawMinus: false };
     }
     return null;
   }
@@ -1857,8 +1888,8 @@ function matchDirectTexAssignRhs(
       while (numEnd < end && rawLine[numEnd] >= '0' && rawLine[numEnd] <= '9') {
         numEnd += 1;
       }
-      const unitEnd = matchTexDimenTail(rawLine, numEnd, end, true, declaredLengths);
-      if (unitEnd !== null) return unitEnd;
+      const unitInfo = matchTexDimenTailInfo(rawLine, numEnd, end, true, declaredLengths);
+      if (unitInfo !== null) return unitInfo;
       if (numEnd < end && (rawLine[numEnd] === '.' || rawLine[numEnd] === ',')) {
         numEnd += 1;
         while (numEnd < end && rawLine[numEnd] >= '0' && rawLine[numEnd] <= '9') {
@@ -1875,24 +1906,144 @@ function matchDirectTexAssignRhs(
       while (numEnd < end && rawLine[numEnd] >= '0' && rawLine[numEnd] <= '9') {
         numEnd += 1;
       }
-      const unitEnd = matchTexDimenTail(rawLine, numEnd, end, false, declaredLengths);
-      if (unitEnd !== null) return unitEnd;
+      const unitInfo = matchTexDimenTailInfo(rawLine, numEnd, end, false, declaredLengths);
+      if (unitInfo !== null) return unitInfo;
     } else if (rawLine[numEnd] === '"' || rawLine[numEnd] === "'" || rawLine[numEnd] === '`') {
       const intEnd = matchTexIntegerIndex(rawLine, numEnd, end, true);
       if (intEnd === null) return null;
-      const unitEnd = matchTexDimenTail(rawLine, intEnd, end, false, declaredLengths);
-      if (unitEnd !== null) return unitEnd;
+      const unitInfo = matchTexDimenTailInfo(rawLine, intEnd, end, false, declaredLengths);
+      if (unitInfo !== null) return unitInfo;
       numEnd = intEnd;
     } else {
       return null;
     }
     const factorEnd = matchInternalDimenCmdTail(rawLine, numEnd, end, declaredLengths);
     if (factorEnd !== null) {
-      return matchTexGlueSpecs(rawLine, factorEnd, end, declaredLengths);
+      return matchTexGlueSpecsInfo(rawLine, factorEnd, end, declaredLengths);
     }
     return null;
   }
-  return matchTexIntegerIndex(rawLine, p, end);
+  const intEnd = matchTexIntegerIndex(rawLine, p, end);
+  return intEnd !== null ? { endPos: intEnd, sawPlus: false, sawMinus: false } : null;
+}
+
+function matchDirectTexAssignRhs(
+  rawLine: string,
+  startPos: number,
+  end: number,
+  isDimen: boolean,
+  declaredLengths?: ReadonlySet<string>,
+): number | null {
+  return matchDirectTexAssignRhsInfo(rawLine, startPos, end, isDimen, declaredLengths)?.endPos ?? null;
+}
+
+function matchGlueKeywordWithValidRhs(
+  rawLine: string,
+  startPos: number,
+  end: number,
+  allowPlus: boolean,
+  declaredLengths?: ReadonlySet<string>,
+): { kw: 'plus' | 'minus'; nextPos: number } | null {
+  let kwPos = startPos;
+  while (
+    kwPos < end &&
+    (rawLine[kwPos] === ' ' || rawLine[kwPos] === '\t' || rawLine[kwPos] === '\r')
+  ) {
+    kwPos += 1;
+  }
+  const kwMatch = (
+    allowPlus ? /^(plus|minus)(?![a-zA-Z@])/i : /^(minus)(?![a-zA-Z@])/i
+  ).exec(rawLine.slice(kwPos, end));
+  if (!kwMatch) return null;
+  const kw = kwMatch[1].toLowerCase() as 'plus' | 'minus';
+  const afterKw = kwPos + kwMatch[0].length;
+  let la = afterKw;
+  const skipWs = (): void => {
+    while (la < end && (rawLine[la] === ' ' || rawLine[la] === '\t' || rawLine[la] === '\r')) {
+      la += 1;
+    }
+  };
+  skipWs();
+  while (la < end && (rawLine[la] === '+' || rawLine[la] === '-')) {
+    la += 1;
+    skipWs();
+  }
+  if (la >= end) return null;
+  const ch = rawLine[la];
+  if (ch === '\\') {
+    if (la + 1 >= end || !(isAsciiLetter(rawLine[la + 1]) || rawLine[la + 1] === '@')) {
+      return null;
+    }
+    let cEnd = la + 1;
+    while (cEnd < end && (isAsciiLetter(rawLine[cEnd]) || rawLine[cEnd] === '@')) {
+      cEnd += 1;
+    }
+    const rhsCmd = rawLine.slice(la + 1, cEnd);
+    const valid =
+      TEX_EXPR_CMDS.has(rhsCmd) ||
+      TEX_THE_READ_CMDS.has(rhsCmd) ||
+      TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
+      Boolean(declaredLengths?.has(rhsCmd)) ||
+      TEX_DIMEN_UNIT_CMDS.has(rhsCmd);
+    return valid ? { kw, nextPos: afterKw } : null;
+  }
+  const isNumStart =
+    (ch >= '0' && ch <= '9') ||
+    ch === '.' ||
+    ch === ',' ||
+    ch === "'" ||
+    ch === '"' ||
+    ch === '`';
+  if (!isNumStart) return null;
+  if (matchDirectTexAssignRhs(rawLine, afterKw, end, true, declaredLengths) !== null) {
+    return { kw, nextPos: afterKw };
+  }
+  let numEnd: number | null = null;
+  if (ch >= '0' && ch <= '9') {
+    numEnd = la;
+    while (numEnd < end && rawLine[numEnd] >= '0' && rawLine[numEnd] <= '9') {
+      numEnd += 1;
+    }
+    if (numEnd < end && (rawLine[numEnd] === '.' || rawLine[numEnd] === ',')) {
+      numEnd += 1;
+      while (numEnd < end && rawLine[numEnd] >= '0' && rawLine[numEnd] <= '9') {
+        numEnd += 1;
+      }
+    }
+  } else if (
+    (ch === '.' || ch === ',') &&
+    la + 1 < end &&
+    rawLine[la + 1] >= '0' &&
+    rawLine[la + 1] <= '9'
+  ) {
+    numEnd = la + 1;
+    while (numEnd < end && rawLine[numEnd] >= '0' && rawLine[numEnd] <= '9') {
+      numEnd += 1;
+    }
+  } else if (ch === "'" || ch === '"' || ch === '`') {
+    numEnd = matchTexIntegerIndex(rawLine, la, end, true);
+  }
+  if (numEnd !== null) {
+    let fPos = numEnd;
+    while (fPos < end && (rawLine[fPos] === ' ' || rawLine[fPos] === '\t' || rawLine[fPos] === '\r')) {
+      fPos += 1;
+    }
+    if (
+      fPos + 1 < end &&
+      rawLine[fPos] === '\\' &&
+      (isAsciiLetter(rawLine[fPos + 1]) || rawLine[fPos + 1] === '@')
+    ) {
+      let cEnd = fPos + 1;
+      while (cEnd < end && (isAsciiLetter(rawLine[cEnd]) || rawLine[cEnd] === '@')) {
+        cEnd += 1;
+      }
+      const rhsCmd = rawLine.slice(fPos + 1, cEnd);
+      if (TEX_DIMEN_EXPR_CMDS.has(rhsCmd) || TEX_THE_READ_CMDS.has(rhsCmd)) {
+        return { kw, nextPos: afterKw };
+      }
+    }
+  }
+  return null;
 }
 
 function normalizeTexProjectPath(raw: string): string {
@@ -2062,6 +2213,7 @@ interface TexGroupUndoFrame {
   setterUndo: Map<string, { flag: string; value: 'true' | 'false' } | undefined>;
   centered?: boolean;
   isMulticol?: boolean;
+  isUncertainMulticol?: boolean;
 }
 
 const TEX_NON_EXEC_NEXT_TOKEN_CMDS = new Set([
@@ -2083,7 +2235,11 @@ const LATEX_NEWCMD_CMDS = new Set([
   'DeclareRobustCommand',
 ]);
 
-type TexColumnLayoutMode = 'twocol' | 'onecol' | 'default';
+type TexColumnLayoutMode = 'twocol' | 'onecol' | 'default' | 'ambiguous';
+
+function joinLayoutModes(a: TexColumnLayoutMode, b: TexColumnLayoutMode): TexColumnLayoutMode {
+  return a === b ? a : 'ambiguous';
+}
 
 interface ExplicitBreakHit {
   line: number;
@@ -2170,6 +2326,7 @@ interface TexNumCtx {
     | 'inOctal'
     | 'inHex'
     | 'expectSep'
+    | 'awaitGlueSpec'
     | 'inNumexpr';
   remainingOperands: number;
   sepKind: 'none' | 'optEq' | 'rel' | 'optBy';
@@ -2181,6 +2338,7 @@ interface TexNumCtx {
   allowDimenUnit?: boolean;
   expectToksRhs?: boolean;
   allowGlueKeywords?: boolean;
+  glueStage?: 'plusOrMinus' | 'minusOnly' | 'done';
 }
 
 function makeTexNumCtx(
@@ -2193,6 +2351,7 @@ function makeTexNumCtx(
   allowDimenUnit = false,
   expectToksRhs = false,
   allowGlueKeywords = false,
+  glueStage: 'plusOrMinus' | 'minusOnly' | 'done' = 'done',
 ): TexNumCtx {
   return {
     phase,
@@ -2206,6 +2365,7 @@ function makeTexNumCtx(
     allowDimenUnit,
     expectToksRhs,
     allowGlueKeywords,
+    glueStage,
   };
 }
 
@@ -2515,11 +2675,11 @@ function scanLengthDeclarationsCore(
         buf: string[];
       } = null;
   let rootCentered = false;
-  let docTwoColumn = false;
-  let explicitOneColumn = false;
+  let docLayout: TexColumnLayoutMode = 'default';
   let lastRecordedTwoCol = false;
   let lastRecordedLayout: TexColumnLayoutMode = 'default';
   let multicolDepth = 0;
+  let uncertainMulticolDepth = 0;
   let lastRecordedCentering = false;
   const numCtxStack: TexNumCtx[] = [];
   let pendingInclude: PendingIncludeState | null = null;
@@ -2533,7 +2693,14 @@ function scanLengthDeclarationsCore(
       } = null;
   let pendingToksRhs: null | 'awaitEq' | 'awaitOpen' = null;
   let activeVerbatimEnv: string | null = null;
-  const condStack: Array<{ val: TexCondValue; savedNumStack: TexNumCtx[] | null }> = [];
+  const condStack: Array<{
+    val: TexCondValue;
+    savedNumStack: TexNumCtx[] | null;
+    entryLayout?: TexColumnLayoutMode;
+    joinedBranchLayout?: TexColumnLayoutMode;
+    sawElse?: boolean;
+    isIfCase?: boolean;
+  }> = [];
   const isSkipping = (): boolean => condStack.some((c) => c.val === 'false');
   const inUnknownBranch = (): boolean => condStack.some((c) => c.val === 'unknown');
 
@@ -2585,10 +2752,16 @@ function scanLengthDeclarationsCore(
   const isCurrentlyCentered = (): boolean =>
     rootCentered || groupStack.some((g) => Boolean(g.centered));
 
-  const isCurrentlyTwoCol = (): boolean => docTwoColumn || multicolDepth > 0;
-
   const currentLayoutMode = (): TexColumnLayoutMode =>
-    docTwoColumn || multicolDepth > 0 ? 'twocol' : explicitOneColumn ? 'onecol' : 'default';
+    multicolDepth > 0
+      ? 'twocol'
+      : uncertainMulticolDepth > 0
+        ? docLayout === 'twocol'
+          ? 'twocol'
+          : 'ambiguous'
+        : docLayout;
+
+  const isCurrentlyTwoCol = (): boolean => currentLayoutMode() === 'twocol';
 
   const cloneNumCtxStack = (): TexNumCtx[] => numCtxStack.map((f) => ({ ...f }));
 
@@ -2690,6 +2863,9 @@ function scanLengthDeclarationsCore(
     if (top.isMulticol && multicolDepth > 0) {
       multicolDepth -= 1;
     }
+    if (top.isUncertainMulticol && uncertainMulticolDepth > 0) {
+      uncertainMulticolDepth -= 1;
+    }
     if (lineNum !== undefined && col !== undefined) {
       recordCenteringChange(lineNum, col);
       recordLayoutChange(lineNum, col);
@@ -2713,9 +2889,16 @@ function scanLengthDeclarationsCore(
         top.numexprExpectOperand = false;
         return;
       }
-      top.remainingOperands -= 1;
+      if (top.remainingOperands > 0) {
+        top.remainingOperands -= 1;
+      }
       if (top.remainingOperands > 0) {
         top.phase = top.sepKind !== 'none' ? 'expectSep' : 'expectNum';
+        top.allowOptEqBeforeFirst = false;
+        return;
+      }
+      if (top.glueStage && top.glueStage !== 'done') {
+        top.phase = 'awaitGlueSpec';
         top.allowOptEqBeforeFirst = false;
         return;
       }
@@ -2729,7 +2912,7 @@ function scanLengthDeclarationsCore(
     }
   };
 
-  const flushActiveDigits = (nextIsDimenFactor = false): void => {
+  const flushActiveDigits = (nextIsDimenFactor = false, clearGlueSpec = false): void => {
     const top = topNumCtx();
     if (!top) return;
     if (top.phase === 'inOptByB') {
@@ -2749,6 +2932,11 @@ function scanLengthDeclarationsCore(
       top.numexprSub = 'idle';
       top.numexprExpectOperand = Boolean(nextIsDimenFactor && top.allowDimenUnit);
     }
+    if (clearGlueSpec) {
+      while (topNumCtx()?.phase === 'awaitGlueSpec') {
+        numCtxStack.pop();
+      }
+    }
   };
 
   const popFinishedNumexprs = (): void => {
@@ -2757,6 +2945,11 @@ function scanLengthDeclarationsCore(
       if (top.phase === 'inNumexpr' && !top.numexprExpectOperand) {
         numCtxStack.pop();
         finishNumOperand();
+      } else if (top.phase === 'awaitGlueSpec') {
+        const popped = numCtxStack.pop()!;
+        if (popped.propagatesToParent) {
+          finishNumOperand();
+        }
       } else {
         break;
       }
@@ -2866,7 +3059,7 @@ function scanLengthDeclarationsCore(
             skipMacroDefState = null;
           }
           if (!isSkipping()) {
-            flushActiveDigits();
+            flushActiveDigits(false, true);
           }
           prevLineSuppressedNewline = false;
         }
@@ -2899,7 +3092,7 @@ function scanLengthDeclarationsCore(
           skipMacroDefState = null;
         }
         if (!isSkipping()) {
-          flushActiveDigits();
+          flushActiveDigits(false, true);
         }
         prevLineSuppressedNewline = false;
         continue;
@@ -2983,9 +3176,17 @@ function scanLengthDeclarationsCore(
     const tryConsumeDimenTailOrFactor = (
       allowFrac: boolean,
     ): 'unit' | 'factorConsumed' | 'factorAtBackslash' | 'none' => {
-      const dimenEnd = matchTexDimenTail(rawLine, pos, end, allowFrac, out);
-      if (dimenEnd !== null) {
-        pos = dimenEnd;
+      const dimenInfo = matchTexDimenTailInfo(rawLine, pos, end, allowFrac, out);
+      if (dimenInfo !== null) {
+        const curTop = topNumCtx();
+        if (curTop && curTop.phase !== 'inNumexpr') {
+          if (dimenInfo.sawMinus) {
+            curTop.glueStage = 'done';
+          } else if (dimenInfo.sawPlus && curTop.glueStage === 'plusOrMinus') {
+            curTop.glueStage = 'minusOnly';
+          }
+        }
+        pos = dimenInfo.endPos;
         return 'unit';
       }
       let dPos = pos;
@@ -3015,7 +3216,9 @@ function scanLengthDeclarationsCore(
         if (
           TEX_DIRECT_DIMEN_PARAMS.has(rhsCmd) ||
           out.has(rhsCmd) ||
-          TEX_DIMEN_UNIT_CMDS.has(rhsCmd)
+          TEX_DIMEN_UNIT_CMDS.has(rhsCmd) ||
+          TEX_DIMEN_EXPR_CMDS.has(rhsCmd) ||
+          TEX_THE_READ_CMDS.has(rhsCmd)
         ) {
           if (dPos > pos) {
             pos = dPos;
@@ -3367,8 +3570,7 @@ function scanLengthDeclarationsCore(
             pendingDocClassOpt.depth -= 1;
             if (pendingDocClassOpt.depth === 0) {
               if (/\btwocolumn\b/.test(pendingDocClassOpt.buf.join(''))) {
-                docTwoColumn = true;
-                explicitOneColumn = false;
+                docLayout = 'twocol';
                 recordLayoutChange(lineNum, pos);
               }
               pendingDocClassOpt = null;
@@ -3864,6 +4066,44 @@ function scanLengthDeclarationsCore(
         let consumed = false;
         while (!isSkipping() && numCtxStack.length > 0) {
           const top = numCtxStack[numCtxStack.length - 1];
+          if (top.phase === 'awaitGlueSpec') {
+            const glueHit = matchGlueKeywordWithValidRhs(
+              rawLine,
+              pos,
+              end,
+              top.glueStage === 'plusOrMinus',
+              out,
+            );
+            if (glueHit !== null) {
+              pos = glueHit.nextPos;
+              top.phase = 'expectNum';
+              top.remainingOperands = 1;
+              top.allowDimenUnit = true;
+              top.glueStage = glueHit.kw === 'plus' ? 'minusOnly' : 'done';
+              pendingGlobal = false;
+              sawNonSpaceOnLine = true;
+              lastTokenWasControlWord = false;
+              consumed = true;
+              break;
+            }
+            if (
+              rawLine.slice(pos, end).trim().length === 0 &&
+              idx + 1 < limit &&
+              matchGlueKeywordWithValidRhs(
+                lines[idx + 1],
+                0,
+                findUnescapedCommentStart(lines[idx + 1]),
+                top.glueStage === 'plusOrMinus',
+                out,
+              ) !== null
+            ) {
+              pos += 1;
+              consumed = true;
+              break;
+            }
+            numCtxStack.pop();
+            continue;
+          }
           if (top.phase === 'expectDefTarget' || top.phase === 'expectInternal') {
             if (ch === ' ' || ch === '\t' || ch === '\r') {
               pos += 1;
@@ -4057,11 +4297,16 @@ function scanLengthDeclarationsCore(
               while (dPos < end && rawLine[dPos] >= '0' && rawLine[dPos] <= '9') {
                 dPos += 1;
               }
-              const dimenEnd = matchTexDimenTail(rawLine, dPos, end, false, out);
-              if (dimenEnd !== null) {
+              const dimenInfo = matchTexDimenTailInfo(rawLine, dPos, end, false, out);
+              if (dimenInfo !== null) {
+                if (dimenInfo.sawMinus) {
+                  top.glueStage = 'done';
+                } else if (dimenInfo.sawPlus && top.glueStage === 'plusOrMinus') {
+                  top.glueStage = 'minusOnly';
+                }
                 top.allowOptEqBeforeFirst = false;
                 pendingGlobal = false;
-                pos = dimenEnd;
+                pos = dimenInfo.endPos;
                 finishNumOperand();
                 consumed = true;
                 break;
@@ -4517,11 +4762,52 @@ function scanLengthDeclarationsCore(
           expectArgIsDef = false;
           pendingInclude = null;
         }
-        condStack.push({ val: knownCondVal, savedNumStack: saved });
+        condStack.push(
+          knownCondVal === 'unknown' && !isSkipping()
+            ? {
+                val: knownCondVal,
+                savedNumStack: saved,
+                entryLayout: docLayout,
+                isIfCase: cmd === 'ifcase',
+              }
+            : { val: knownCondVal, savedNumStack: saved },
+        );
         if (!isSkipping() && (cmd === 'ifnum' || cmd === 'ifabsnum')) {
           pushNumCtx(makeTexNumCtx('expectNum', 2, 'rel', false, false, true));
         } else if (!isSkipping() && (cmd === 'ifcase' || cmd === 'ifodd')) {
           pushNumCtx(makeTexNumCtx('expectNum', 1, 'none', false, false, true));
+        }
+        pos = nextPos;
+        continue;
+      }
+      if (cmd === 'or' && condStack.length > 0 && condStack[condStack.length - 1].isIfCase) {
+        const nextPos = skipControlWordSpaces(cmdEnd);
+        flushVisMarks(pos);
+        recordMetaSpan(meta?.inactiveByLine, lineNum, pos, nextPos);
+        state = 'idle';
+        letTarget = null;
+        letSawEq = false;
+        pendingGlobal = false;
+        letIsGlobal = false;
+        expectArgIsDef = false;
+        pendingInclude = null;
+        const topCond = condStack[condStack.length - 1];
+        const outerSkipping = condStack.slice(0, -1).some((c) => c.val === 'false');
+        if (!outerSkipping && topCond.val === 'unknown') {
+          topCond.joinedBranchLayout =
+            topCond.joinedBranchLayout === undefined
+              ? docLayout
+              : joinLayoutModes(topCond.joinedBranchLayout, docLayout);
+          if (topCond.entryLayout !== undefined) {
+            docLayout = topCond.entryLayout;
+            recordLayoutChange(lineNum, pos);
+          }
+          if (topCond.savedNumStack !== null) {
+            numCtxStack.length = 0;
+            for (const frame of topCond.savedNumStack) {
+              numCtxStack.push({ ...frame });
+            }
+          }
         }
         pos = nextPos;
         continue;
@@ -4539,12 +4825,24 @@ function scanLengthDeclarationsCore(
         pendingInclude = null;
         if (condStack.length > 0) {
           const topCond = condStack[condStack.length - 1];
+          const outerSkipping = condStack.slice(0, -1).some((c) => c.val === 'false');
           if (topCond.val === 'false') topCond.val = 'true';
           else if (topCond.val === 'true') topCond.val = 'false';
-          else if (topCond.val === 'unknown' && topCond.savedNumStack !== null) {
-            numCtxStack.length = 0;
-            for (const frame of topCond.savedNumStack) {
-              numCtxStack.push({ ...frame });
+          else if (!outerSkipping && topCond.val === 'unknown') {
+            topCond.joinedBranchLayout =
+              topCond.joinedBranchLayout === undefined
+                ? docLayout
+                : joinLayoutModes(topCond.joinedBranchLayout, docLayout);
+            topCond.sawElse = true;
+            if (topCond.entryLayout !== undefined) {
+              docLayout = topCond.entryLayout;
+              recordLayoutChange(lineNum, pos);
+            }
+            if (topCond.savedNumStack !== null) {
+              numCtxStack.length = 0;
+              for (const frame of topCond.savedNumStack) {
+                numCtxStack.push({ ...frame });
+              }
             }
           }
         }
@@ -4563,7 +4861,18 @@ function scanLengthDeclarationsCore(
         expectArgIsDef = false;
         pendingInclude = null;
         if (condStack.length > 0) {
-          condStack.pop();
+          const popped = condStack.pop()!;
+          if (popped.val === 'unknown' && !isSkipping()) {
+            let merged =
+              popped.joinedBranchLayout === undefined
+                ? docLayout
+                : joinLayoutModes(popped.joinedBranchLayout, docLayout);
+            if (!popped.sawElse && popped.entryLayout !== undefined) {
+              merged = joinLayoutModes(merged, popped.entryLayout);
+            }
+            docLayout = merged;
+            recordLayoutChange(lineNum, pos);
+          }
         }
         pos = nextPos;
         continue;
@@ -4575,7 +4884,11 @@ function scanLengthDeclarationsCore(
       }
 
       flushActiveDigits(
-        TEX_DIRECT_DIMEN_PARAMS.has(cmd) || out.has(cmd) || TEX_DIMEN_UNIT_CMDS.has(cmd),
+        TEX_DIRECT_DIMEN_PARAMS.has(cmd) ||
+          out.has(cmd) ||
+          TEX_DIMEN_UNIT_CMDS.has(cmd) ||
+          TEX_DIMEN_EXPR_CMDS.has(cmd) ||
+          TEX_THE_READ_CMDS.has(cmd),
       );
 
       if (cmd === 'relax' && topNumCtx()?.phase === 'inNumexpr') {
@@ -4638,7 +4951,20 @@ function scanLengthDeclarationsCore(
         recordMetaSpan(meta?.inactiveByLine, lineNum, pos, cmdEnd);
         pendingGlobal = false;
         numCtxStack.length = 0;
-        pushNumCtx(makeTexNumCtx('expectInternal', 2, 'optBy', false, true, true, true));
+        pushNumCtx(
+          makeTexNumCtx(
+            'expectInternal',
+            2,
+            'optBy',
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+            cmd === 'advance' ? 'plusOrMinus' : 'done',
+          ),
+        );
         pos = cmdEnd;
         continue;
       }
@@ -4718,6 +5044,9 @@ function scanLengthDeclarationsCore(
                 false,
                 true,
                 TEX_DIMEN_UNIT_CMDS.has(cmd),
+                false,
+                false,
+                cmd === 'skip' || cmd === 'muskip' ? 'plusOrMinus' : 'done',
               ),
             );
           }
@@ -4912,7 +5241,10 @@ function scanLengthDeclarationsCore(
             continue;
           }
           const isMulticol = parsed.envName === 'multicols' || parsed.envName === 'multicols*';
-          if (isMulticol) {
+          const isUncertainMulticol = isMulticol && inUnknownBranch();
+          if (isUncertainMulticol) {
+            uncertainMulticolDepth += 1;
+          } else if (isMulticol) {
             multicolDepth += 1;
           }
           groupStack.push({
@@ -4920,7 +5252,8 @@ function scanLengthDeclarationsCore(
             condUndo: new Map(),
             setterUndo: new Map(),
             centered: parsed.envName === 'center',
-            isMulticol,
+            isMulticol: isMulticol && !isUncertainMulticol,
+            isUncertainMulticol,
           });
           recordCenteringChange(lineNum, pos);
           recordLayoutChange(lineNum, pos);
@@ -4951,8 +5284,7 @@ function scanLengthDeclarationsCore(
         }
         if (cmd === 'twocolumn') {
           pendingGlobal = false;
-          docTwoColumn = true;
-          explicitOneColumn = false;
+          docLayout = 'twocol';
           recordLayoutChange(lineNum, pos);
           if (inMetaBreakRange) {
             meta.breaks.push({
@@ -4970,11 +5302,8 @@ function scanLengthDeclarationsCore(
         }
         if (cmd === 'onecolumn') {
           pendingGlobal = false;
-          if (!inUnknownBranch()) {
-            docTwoColumn = false;
-            explicitOneColumn = true;
-            recordLayoutChange(lineNum, pos);
-          }
+          docLayout = 'onecol';
+          recordLayoutChange(lineNum, pos);
           if (inMetaBreakRange) {
             meta.breaks.push({
               line: lineNum,
@@ -5084,18 +5413,56 @@ function scanLengthDeclarationsCore(
         !expectsNumVal &&
         (TEX_DIRECT_DIMEN_PARAMS.has(cmd) || TEX_DIRECT_COUNT_PARAMS.has(cmd) || out.has(cmd))
       ) {
-        const rhsEnd = matchDirectTexAssignRhs(
+        const isDimenParam = !TEX_DIRECT_COUNT_PARAMS.has(cmd);
+        const rhsInfo = matchDirectTexAssignRhsInfo(
           rawLine,
           cmdEnd,
           end,
-          !TEX_DIRECT_COUNT_PARAMS.has(cmd),
+          isDimenParam,
           out,
         );
-        if (rhsEnd !== null) {
+        if (rhsInfo !== null) {
           flushVisMarks(pos);
-          recordMetaSpan(meta.inactiveByLine, lineNum, pos, rhsEnd);
+          recordMetaSpan(meta.inactiveByLine, lineNum, pos, rhsInfo.endPos);
           pendingGlobal = false;
-          pos = rhsEnd;
+          pos = rhsInfo.endPos;
+          if (isDimenParam && !rhsInfo.sawMinus) {
+            const nextGlueStage = rhsInfo.sawPlus ? 'minusOnly' : 'plusOrMinus';
+            const nextGlueOnLine =
+              matchGlueKeywordWithValidRhs(
+                rawLine,
+                pos,
+                end,
+                nextGlueStage === 'plusOrMinus',
+                out,
+              ) !== null ||
+              (rawLine.slice(pos, end).trim().length === 0 &&
+                idx + 1 < limit &&
+                matchGlueKeywordWithValidRhs(
+                  lines[idx + 1],
+                  0,
+                  findUnescapedCommentStart(lines[idx + 1]),
+                  nextGlueStage === 'plusOrMinus',
+                  out,
+                ) !== null);
+            if (nextGlueOnLine) {
+              numCtxStack.length = 0;
+              pushNumCtx(
+                makeTexNumCtx(
+                  'awaitGlueSpec',
+                  0,
+                  'none',
+                  false,
+                  false,
+                  true,
+                  true,
+                  false,
+                  false,
+                  nextGlueStage,
+                ),
+              );
+            }
+          }
           continue;
         }
         if (hasDirectTexExprOrTheRhs(rawLine, cmdEnd, end)) {
@@ -5104,7 +5471,18 @@ function scanLengthDeclarationsCore(
           pendingGlobal = false;
           numCtxStack.length = 0;
           pushNumCtx(
-            makeTexNumCtx('expectNum', 1, 'none', true, false, true, !TEX_DIRECT_COUNT_PARAMS.has(cmd)),
+            makeTexNumCtx(
+              'expectNum',
+              1,
+              'none',
+              true,
+              false,
+              true,
+              isDimenParam,
+              false,
+              false,
+              isDimenParam ? 'plusOrMinus' : 'done',
+            ),
           );
           pos = cmdEnd;
           continue;
@@ -5137,7 +5515,7 @@ function scanLengthDeclarationsCore(
       if (!endedWithComment) {
         prevLineSuppressedNewline = false;
         if (!isSkipping()) {
-          flushActiveDigits();
+          flushActiveDigits(false, true);
         }
       }
     } else {
@@ -5147,7 +5525,18 @@ function scanLengthDeclarationsCore(
         pendingPageBreakOpt.buf.push(' ');
       }
       if (!endedSuppressingNewline && !isSkipping()) {
-        flushActiveDigits();
+        const curTop = topNumCtx();
+        const nextLineHasValidGlue =
+          curTop?.phase === 'awaitGlueSpec' &&
+          idx + 1 < limit &&
+          matchGlueKeywordWithValidRhs(
+            lines[idx + 1],
+            0,
+            findUnescapedCommentStart(lines[idx + 1]),
+            curTop.glueStage === 'plusOrMinus',
+            out,
+          ) !== null;
+        flushActiveDigits(false, !nextLineHasValidGlue);
       }
     }
   }
@@ -11825,7 +12214,7 @@ export function refineInverseSyncTarget(
           if (!(s.left < mid && s.right > mid && Math.abs(s.center - mid) <= vw * 0.08)) {
             rightHasNonPageCentered = true;
           }
-          if (/[a-zA-Z]{2,}/.test(s.text)) {
+          if (/\p{L}{2,}|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(s.text)) {
             rightHasProseWord = true;
           }
         }
@@ -11842,37 +12231,17 @@ export function refineInverseSyncTarget(
     return null;
   };
   const breakColSplitX = pageColSplitX ?? detectTwoColFallbackSplitX();
-  let isTwoColAtDisplay = docMeta.isTwoColumn;
-  if (displayBlock) {
-    const startLineText = lines[displayBlock.startLine - 1] ?? '';
-    const startInfo = displayBlockAnalysis?.byLine.get(displayBlock.startLine);
-    const startFirstBody = startInfo?.segments.find((s) => s.hasBody);
-    const startProse0 = startInfo?.proseRanges?.[0];
-    const stopCol = startFirstBody
-      ? startFirstBody.startCol
-      : startInfo && startInfo.segments.length > 0
-        ? startInfo.segments[0].startCol
-        : startProse0 &&
-            startProse0.startCol === 0 &&
-            startProse0.endCol < startLineText.length
-          ? startProse0.endCol
-          : startLineText.length;
-    let active = docMeta.twoColAtDisplayStartLine;
-    for (const chg of docMeta.twoColChangesOnDisplayStartLine) {
-      if (chg.col < stopCol) {
-        active = chg.active;
-      } else {
-        break;
-      }
-    }
-    isTwoColAtDisplay = active;
-  }
-  const effectiveColSplitX =
-    breakColSplitX ?? (isTwoColAtDisplay && vw >= 200 ? vw * 0.5 : null);
-  const getLayoutModeAt = (ln: number, col: number): TexColumnLayoutMode => {
+  const getLayoutModeAt = (
+    ln: number,
+    col: number,
+    strictSameLine = false,
+  ): TexColumnLayoutMode => {
     let mode: TexColumnLayoutMode = docMeta.layoutAtBreakMinLine;
     for (const chg of docMeta.layoutChanges) {
-      if (chg.line < ln || (chg.line === ln && chg.col <= col)) {
+      if (
+        chg.line < ln ||
+        (chg.line === ln && (strictSameLine ? chg.col < col : chg.col <= col))
+      ) {
         mode = chg.mode;
       } else {
         break;
@@ -12061,14 +12430,6 @@ export function refineInverseSyncTarget(
     nearestBreak: ExplicitBreakHit;
   }
 
-  const effectiveBreakKind = (b: ExplicitBreakHit): 'page' | 'columnOrPage' => {
-    if (b.kind === 'page') return 'page';
-    if (b.layoutMode === 'twocol') return 'columnOrPage';
-    if (b.layoutMode === 'onecol') return 'page';
-    return breakColSplitX !== null ? 'columnOrPage' : 'page';
-  };
-  const isStrictBreak = (b: ExplicitBreakHit): boolean => effectiveBreakKind(b) === 'page';
-
   const advanceTwoCol = (
     startCol: 0 | 1,
     kinds: ReadonlyArray<'page' | 'columnOrPage'>,
@@ -12175,14 +12536,16 @@ export function refineInverseSyncTarget(
     return false;
   };
 
-  let certainPreDisplaySteps = 0;
-  let certainPostDisplaySteps = 0;
-  if (displayBlock && docMeta.breaks.length > 0) {
+  let displayStartBoundCol = 0;
+  let displayEndBoundCol = 0;
+  let displayLayoutStopCol = 0;
+  if (displayBlock) {
     const startLineInfo = displayBlockAnalysis?.byLine.get(displayBlock.startLine);
     const startBodySegs = startLineInfo?.segments.filter((s) => s.hasBody);
     const startLineRaw = lines[displayBlock.startLine - 1] ?? '';
-    let displayStartBoundCol =
-      startBodySegs && startBodySegs.length > 0 ? startBodySegs[0].startCol : -1;
+    const startFirstBody = startBodySegs && startBodySegs.length > 0 ? startBodySegs[0] : undefined;
+    const startProse0 = startLineInfo?.proseRanges?.[0];
+    displayStartBoundCol = startFirstBody ? startFirstBody.startCol : -1;
     if (displayStartBoundCol < 0 && startLineInfo?.proseRanges) {
       let maxLeadingCol = -1;
       for (const pr of startLineInfo.proseRanges) {
@@ -12196,6 +12559,205 @@ export function refineInverseSyncTarget(
       displayStartBoundCol =
         displayBlock.startLine < displayBlock.endLine ? startLineRaw.length : 0;
     }
+    displayLayoutStopCol = startFirstBody
+      ? startFirstBody.startCol
+      : startLineInfo && startLineInfo.segments.length > 0
+        ? startLineInfo.segments[0].startCol
+        : startProse0 &&
+            startProse0.startCol === 0 &&
+            startProse0.endCol < startLineRaw.length
+          ? startProse0.endCol
+          : startLineRaw.length;
+
+    const endLineInfo = displayBlockAnalysis?.byLine.get(displayBlock.endLine);
+    const endBodySegs = endLineInfo?.segments.filter((s) => s.hasBody);
+    const endLineRaw = lines[displayBlock.endLine - 1] ?? '';
+    let endBound =
+      endBodySegs && endBodySegs.length > 0
+        ? endBodySegs[endBodySegs.length - 1].endCol
+        : Number.POSITIVE_INFINITY;
+    if (!Number.isFinite(endBound) && endLineInfo?.proseRanges) {
+      for (const pr of endLineInfo.proseRanges) {
+        if (pr.startCol > 0 || displayBlock.startLine < displayBlock.endLine) {
+          endBound = Math.min(endBound, pr.startCol);
+        }
+      }
+    }
+    if (!Number.isFinite(endBound)) {
+      endBound = displayBlock.startLine < displayBlock.endLine ? 0 : endLineRaw.length;
+    }
+    displayEndBoundCol = endBound;
+  }
+
+  let ambiguousResolvedToTwoCol = breakColSplitX !== null;
+  if (
+    !ambiguousResolvedToTwoCol &&
+    displayBlock &&
+    displayPages.length > 0 &&
+    docMeta.breaks.some((b) => b.certain && b.kind === 'columnOrPage' && b.layoutMode === 'ambiguous')
+  ) {
+    const isHypOneColStrict = (b: ExplicitBreakHit): boolean =>
+      b.kind === 'page' || b.layoutMode !== 'twocol';
+    const hypPreBreaks = docMeta.breaks
+      .filter(
+        (b) =>
+          b.certain &&
+          isHypOneColStrict(b) &&
+          b.line === displayBlock.startLine &&
+          b.endLine === displayBlock.startLine &&
+          b.endCol <= displayStartBoundCol,
+      )
+      .sort((a, b) => a.col - b.col);
+    let hypPreSteps = 0;
+    let hasAmbPre = false;
+    for (let k = 0; k < hypPreBreaks.length; k++) {
+      const cur = hypPreBreaks[k];
+      const prevCol = k > 0 ? hypPreBreaks[k - 1].endCol : 0;
+      if (sliceHasVisibleContent(displayBlock.startLine, prevCol, displayBlock.startLine, cur.col)) {
+        hypPreSteps += 1;
+        if (cur.kind === 'columnOrPage' && cur.layoutMode === 'ambiguous') {
+          hasAmbPre = true;
+        }
+      }
+    }
+    const endLineRawLen = (lines[displayBlock.endLine - 1] ?? '').length;
+    const hypPostBreaks = docMeta.breaks
+      .filter(
+        (b) =>
+          b.certain &&
+          isHypOneColStrict(b) &&
+          b.line === displayBlock.endLine &&
+          b.endLine === displayBlock.endLine &&
+          b.col >= displayEndBoundCol,
+      )
+      .sort((a, b) => a.col - b.col);
+    let hypPostSteps = 0;
+    let hasAmbPost = false;
+    for (let k = 0; k < hypPostBreaks.length; k++) {
+      const cur = hypPostBreaks[k];
+      const nxtCol = k + 1 < hypPostBreaks.length ? hypPostBreaks[k + 1].col : endLineRawLen;
+      if (sliceHasVisibleContent(displayBlock.endLine, cur.endCol, displayBlock.endLine, nxtCol)) {
+        hypPostSteps += 1;
+        if (cur.kind === 'columnOrPage' && cur.layoutMode === 'ambiguous') {
+          hasAmbPost = true;
+        }
+      }
+    }
+    if (displayBlock.startLine === displayBlock.endLine) {
+      if (
+        (hasAmbPre || hasAmbPost) &&
+        displayPages[displayPages.length - 1] - displayPages[0] < hypPreSteps + hypPostSteps
+      ) {
+        ambiguousResolvedToTwoCol = true;
+      }
+    } else {
+      const displayStartPages = getPagesForLine(displayBlock.startLine);
+      const displayEndPages = getPagesForLine(displayBlock.endLine);
+      if (
+        hasAmbPre &&
+        displayStartPages &&
+        displayStartPages.length > 0 &&
+        displayStartPages[displayStartPages.length - 1] - displayStartPages[0] < hypPreSteps
+      ) {
+        ambiguousResolvedToTwoCol = true;
+      } else if (
+        hasAmbPost &&
+        displayEndPages &&
+        displayEndPages.length > 0 &&
+        displayEndPages[displayEndPages.length - 1] - displayEndPages[0] < hypPostSteps
+      ) {
+        ambiguousResolvedToTwoCol = true;
+      }
+    }
+    if (!ambiguousResolvedToTwoCol) {
+      const countHypBetweenSteps = (
+        list: ReadonlyArray<ExplicitBreakHit>,
+      ): { steps: number; hasAmb: boolean } => {
+        if (list.length === 0) return { steps: 0, hasAmb: false };
+        let steps = 0;
+        let hasAmb = false;
+        let curAmb = list[0].kind === 'columnOrPage' && list[0].layoutMode === 'ambiguous';
+        let prevLine = list[0].endLine;
+        let prevCol = list[0].endCol;
+        for (let k = 1; k < list.length; k++) {
+          const nxt = list[k];
+          if (sliceHasVisibleContent(prevLine, prevCol, nxt.line, nxt.col, false)) {
+            steps += 1;
+            if (curAmb) hasAmb = true;
+            curAmb = nxt.kind === 'columnOrPage' && nxt.layoutMode === 'ambiguous';
+          } else if (nxt.kind === 'columnOrPage' && nxt.layoutMode === 'ambiguous') {
+            curAmb = true;
+          }
+          prevLine = nxt.endLine;
+          prevCol = nxt.endCol;
+        }
+        steps += 1;
+        if (curAmb) hasAmb = true;
+        return { steps, hasAmb };
+      };
+      for (let ln = minLine; ln <= maxLine; ln++) {
+        if (ln >= displayBlock.startLine && ln <= displayBlock.endLine) continue;
+        const lp = getPagesForLine(ln);
+        if (!lp || lp.length === 0) continue;
+        if (ln > displayBlock.endLine) {
+          const hits = docMeta.breaks
+            .filter(
+              (b) =>
+                b.certain &&
+                isHypOneColStrict(b) &&
+                (b.line > displayBlock.endLine ||
+                  (b.line === displayBlock.endLine && b.col >= displayEndBoundCol)) &&
+                b.endLine < ln,
+            )
+            .sort((a, b) => a.line - b.line || a.col - b.col);
+          const hyp = countHypBetweenSteps(hits);
+          if (hyp.hasAmb && lp[lp.length - 1] - displayPages[0] < hyp.steps) {
+            ambiguousResolvedToTwoCol = true;
+            break;
+          }
+        } else {
+          const hits = docMeta.breaks
+            .filter(
+              (b) =>
+                b.certain &&
+                isHypOneColStrict(b) &&
+                b.line > ln &&
+                (b.endLine < displayBlock.startLine ||
+                  (b.endLine === displayBlock.startLine && b.endCol <= displayStartBoundCol)),
+            )
+            .sort((a, b) => a.line - b.line || a.col - b.col);
+          const hyp = countHypBetweenSteps(hits);
+          if (hyp.hasAmb && displayPages[displayPages.length - 1] - lp[0] < hyp.steps) {
+            ambiguousResolvedToTwoCol = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const isLayoutModeTwoCol = (mode: TexColumnLayoutMode): boolean =>
+    mode === 'twocol' ||
+    (mode === 'ambiguous' && ambiguousResolvedToTwoCol) ||
+    (mode === 'default' && breakColSplitX !== null);
+  const effectiveBreakKind = (b: ExplicitBreakHit): 'page' | 'columnOrPage' => {
+    if (b.kind === 'page') return 'page';
+    return isLayoutModeTwoCol(b.layoutMode ?? 'default') ? 'columnOrPage' : 'page';
+  };
+  const isStrictBreak = (b: ExplicitBreakHit): boolean => effectiveBreakKind(b) === 'page';
+
+  const displayLayoutMode = displayBlock
+    ? getLayoutModeAt(displayBlock.startLine, displayLayoutStopCol, true)
+    : docMeta.layoutAtBreakMinLine;
+  const isTwoColAtDisplay = displayBlock
+    ? isLayoutModeTwoCol(displayLayoutMode)
+    : docMeta.isTwoColumn;
+  const effectiveColSplitX =
+    breakColSplitX ?? (isTwoColAtDisplay && vw >= 200 ? vw * 0.5 : null);
+
+  let certainPreDisplaySteps = 0;
+  let certainPostDisplaySteps = 0;
+  if (displayBlock && docMeta.breaks.length > 0) {
     const preStrictBreaks = docMeta.breaks
       .filter(
         (b) =>
@@ -12214,24 +12776,7 @@ export function refineInverseSyncTarget(
       }
     }
 
-    const endLineInfo = displayBlockAnalysis?.byLine.get(displayBlock.endLine);
-    const endBodySegs = endLineInfo?.segments.filter((s) => s.hasBody);
     const endLineRaw = lines[displayBlock.endLine - 1] ?? '';
-    let displayEndBoundCol =
-      endBodySegs && endBodySegs.length > 0
-        ? endBodySegs[endBodySegs.length - 1].endCol
-        : Number.POSITIVE_INFINITY;
-    if (!Number.isFinite(displayEndBoundCol) && endLineInfo?.proseRanges) {
-      for (const pr of endLineInfo.proseRanges) {
-        if (pr.startCol > 0 || displayBlock.startLine < displayBlock.endLine) {
-          displayEndBoundCol = Math.min(displayEndBoundCol, pr.startCol);
-        }
-      }
-    }
-    if (!Number.isFinite(displayEndBoundCol)) {
-      displayEndBoundCol =
-        displayBlock.startLine < displayBlock.endLine ? 0 : endLineRaw.length;
-    }
     const postStrictBreaks = docMeta.breaks
       .filter(
         (b) =>
@@ -12502,8 +13047,7 @@ export function refineInverseSyncTarget(
     const tokLine = tok.line ?? baseLine;
     const tokPages = getPagesForLine(tokLine);
     const tokLayoutMode = getLayoutModeAt(tokLine, tok.startCol);
-    const tokIsTwoCol =
-      tokLayoutMode === 'twocol' || (tokLayoutMode === 'default' && breakColSplitX !== null);
+    const tokIsTwoCol = isLayoutModeTwoCol(tokLayoutMode);
     const tokColSplitX = breakColSplitX ?? (tokIsTwoCol && vw >= 200 ? vw * 0.5 : null);
     const tokClickedCol: 0 | 1 | null =
       tokColSplitX !== null
@@ -14370,17 +14914,20 @@ export function refineInverseSyncTarget(
         }
       }
 
+      const CJK_KANA_HANGUL_WORD_RE =
+        /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u;
+      const UNICODE_ALPHA_WORD_RE = /^\p{L}+$/u;
       const isUnambiguousProseNorm = (norm: string): boolean =>
-        norm.length >= 2 && /^[a-z]+$/i.test(norm) && !MATH_WORD_OPERATORS.has(norm);
+        !MATH_WORD_OPERATORS.has(norm) &&
+        ((norm.length >= 2 && UNICODE_ALPHA_WORD_RE.test(norm)) ||
+          (norm.length >= 1 && CJK_KANA_HANGUL_WORD_RE.test(norm)));
 
       let regionPassesMathGuard = false;
       let proseAmbiguousOccurrence = tiedBestProseCount > 1;
       if (bestProseTok !== null) {
         const matchedLine = bestProseTok.line ?? baseLine;
         const bestProseLayoutMode = getLayoutModeAt(matchedLine, bestProseTok.startCol);
-        const bestProseIsTwoCol =
-          bestProseLayoutMode === 'twocol' ||
-          (bestProseLayoutMode === 'default' && isTwoColAtDisplay);
+        const bestProseIsTwoCol = isLayoutModeTwoCol(bestProseLayoutMode);
         const proseColSplitX =
           breakColSplitX ?? (bestProseIsTwoCol && vw >= 200 ? vw * 0.5 : null);
         const activeProseRun =
@@ -14524,35 +15071,107 @@ export function refineInverseSyncTarget(
               anyMathFontTok = true;
             }
           }
+          const isPeerProseWord = (norm: string): boolean => {
+            if (!isUnambiguousProseNorm(norm)) return false;
+            if (/^[a-z]+$/i.test(norm)) return /[aeiouy]/i.test(norm);
+            if (/^\p{Script=Cyrillic}+$/u.test(norm)) {
+              return norm.length >= 3 || /[аеёиоуыэюяіїє]/i.test(norm);
+            }
+            return true;
+          };
           let nonMathProseWordCount = 0;
           let mathFontWordCount = 0;
           for (let wi = 0; wi < lineWords.length; wi++) {
             const lw = lineWords[wi];
-            const lwIsMathFont = baselineMathToks.some(
-              (t) =>
-                mathFontRe.test(t.fontName ?? '') &&
-                t.left < lw.left + lw.width - 0.5 &&
-                t.left + t.width > lw.left + 0.5,
+            const overlappingToks = baselineMathToks.filter(
+              (t) => t.left < lw.left + lw.width - 0.5 && t.left + t.width > lw.left + 0.5,
             );
+            const lwIsMathFont = overlappingToks.some((t) => mathFontRe.test(t.fontName ?? ''));
+            const lwHasExplicitTextFont =
+              !lwIsMathFont &&
+              overlappingToks.some((t) => Boolean(t.fontName && t.fontName.trim().length > 0));
             if (lwIsMathFont) {
               mathFontWordCount += 1;
-            } else if (isUnambiguousProseNorm(lw.norm) && /[aeiouy]/i.test(lw.norm)) {
-              let prevTok: PdfMathToken | undefined;
-              let nextTok: PdfMathToken | undefined;
-              for (let ti = 0; ti < sortedBaselineToks.length; ti++) {
-                const st = sortedBaselineToks[ti];
-                if (st.left + st.width <= lw.left + 0.5) {
-                  prevTok = st;
-                } else if (st.left >= lw.left + lw.width - 0.5 && nextTok === undefined) {
-                  nextTok = st;
-                  break;
-                }
+              continue;
+            }
+            let prevTok: PdfMathToken | undefined;
+            let nextTok: PdfMathToken | undefined;
+            let hasStrongMathBefore = false;
+            let hasStrongMathAfter = false;
+            for (let ti = 0; ti < sortedBaselineToks.length; ti++) {
+              const st = sortedBaselineToks[ti];
+              if (st.left + st.width <= lw.left + 0.5) {
+                prevTok = st;
+                if (isStrongMathTok(st)) hasStrongMathBefore = true;
+              } else if (st.left >= lw.left + lw.width - 0.5) {
+                if (nextTok === undefined) nextTok = st;
+                if (isStrongMathTok(st)) hasStrongMathAfter = true;
               }
-              const adjacentToStrongMath = Boolean(
-                (prevTok && isStrongMathTok(prevTok)) || (nextTok && isStrongMathTok(nextTok)),
-              );
-              if (!adjacentToStrongMath) {
+            }
+            const adjacentToStrongMath = Boolean(
+              (prevTok && isStrongMathTok(prevTok)) || (nextTok && isStrongMathTok(nextTok)),
+            );
+            if (!adjacentToStrongMath) {
+              if (isPeerProseWord(lw.norm)) {
                 nonMathProseWordCount += 1;
+              } else if (lw.norm.length === 1 && UNICODE_ALPHA_WORD_RE.test(lw.norm)) {
+                const nearCharEvents: Array<{ ch: string; left: number; right: number }> = [];
+                for (const sp of unrotPageData.spans) {
+                  if (
+                    Math.abs(sp.baselineY - baselineY) > 4 ||
+                    (proseColSplitX !== null &&
+                      (sp.left + Math.max(0, sp.width) * 0.5 < proseColSplitX) !==
+                        (proseCenter < proseColSplitX)) ||
+                    sp.left > lw.left + lw.width + 12 ||
+                    sp.left + Math.max(0, sp.width) < lw.left - 12
+                  ) {
+                    continue;
+                  }
+                  const { chars: spChars, charXs: spCharXs } = expandSpanChars(sp);
+                  for (let ci = 0; ci < spChars.length; ci++) {
+                    nearCharEvents.push({
+                      ch: spChars[ci].char,
+                      left: spCharXs[ci],
+                      right: spCharXs[ci + 1],
+                    });
+                  }
+                }
+                nearCharEvents.sort((a, b) => a.left - b.left || a.right - b.right);
+                let prevNonWs: { ch: string; right: number } | undefined;
+                let nextNonWs: { ch: string; left: number } | undefined;
+                let sawWsAfterLw = false;
+                for (const ce of nearCharEvents) {
+                  const isWs = ce.ch.trim().length === 0;
+                  if (ce.right <= lw.left + 0.5) {
+                    if (!isWs) prevNonWs = ce;
+                  } else if (ce.left >= lw.left + lw.width - 0.5) {
+                    if (isWs) {
+                      sawWsAfterLw = true;
+                    } else {
+                      nextNonWs = ce;
+                      break;
+                    }
+                  }
+                }
+                const nextIsCallDelim = Boolean(
+                  nextNonWs &&
+                    (nextNonWs.ch === '(' || nextNonWs.ch === '[') &&
+                    !sawWsAfterLw &&
+                    nextNonWs.left - (lw.left + lw.width) <= 2,
+                );
+                const prevIsBracket = Boolean(prevNonWs && '([{'.includes(prevNonWs.ch));
+                const nextIsBracket = Boolean(nextNonWs && ')]}'.includes(nextNonWs.ch));
+                if (
+                  !nextIsCallDelim &&
+                  ((anyMathFontTok && lwHasExplicitTextFont) ||
+                    (!/^[\p{Script=Latin}\p{Script=Greek}]$/u.test(lw.norm) &&
+                      hasStrongMathBefore &&
+                      hasStrongMathAfter &&
+                      !prevIsBracket &&
+                      !nextIsBracket))
+                ) {
+                  nonMathProseWordCount += 1;
+                }
               }
             }
           }
@@ -15405,24 +16024,56 @@ export function refineInverseSyncTarget(
                         envName: ob.envName,
                         declaredLengthMacros: effectiveDeclaredLengths,
                       });
+                      let obHasBodyLineInPageSet = false;
+                      if (pageLineSet !== null) {
+                        for (let ol = ob.startLine; ol <= ob.endLine; ol++) {
+                          if (!obAnalysis.byLine.get(ol)?.isNonBody && pageLineSet.has(ol)) {
+                            obHasBodyLineInPageSet = true;
+                            break;
+                          }
+                        }
+                      }
+                      const rowAppearsOnPage = (rowLines: ReadonlyArray<number>): boolean => {
+                        if (rowLines.length === 0) return true;
+                        let sawKnown = false;
+                        for (const l of rowLines) {
+                          const lp = getPagesForLine(l);
+                          if (lp !== null && lp.length > 0) {
+                            sawKnown = true;
+                            if (lp.includes(P)) return true;
+                          }
+                        }
+                        if (sawKnown) return false;
+                        if (pageLineSet !== null && obHasBodyLineInPageSet) {
+                          return rowLines.some((l) => pageLineSet.has(l));
+                        }
+                        return true;
+                      };
                       const unionNorms = new Set<string>();
                       const rows: Array<{ norms: Set<string>; isOpaque: boolean }> = [];
                       let curRowNorms = new Set<string>();
+                      let curRowLines = new Set<number>();
                       let curRowUnknown = false;
                       let curRowOpaque = false;
                       let curRowHasBody = false;
+                      let sawAnyBodyRow = false;
                       const finalizeRow = (): void => {
                         if (!curRowHasBody && curRowNorms.size === 0 && !curRowUnknown && !curRowOpaque) {
+                          curRowLines = new Set<number>();
                           return;
                         }
-                        const isOpaque = curRowUnknown || curRowOpaque || curRowNorms.size === 0;
-                        rows.push({ norms: curRowNorms, isOpaque });
-                        if (!isOpaque) {
-                          for (const n of curRowNorms) {
-                            unionNorms.add(n);
+                        sawAnyBodyRow = true;
+                        if (rowAppearsOnPage(Array.from(curRowLines))) {
+                          const isOpaque = curRowUnknown || curRowOpaque || curRowNorms.size === 0;
+                          rows.push({ norms: curRowNorms, isOpaque });
+                          if (!isOpaque) {
+                            for (const n of curRowNorms) {
+                              unionNorms.add(n);
+                            }
                           }
                         }
                         curRowNorms = new Set<string>();
+                        curRowLines = new Set<number>();
                         curRowUnknown = false;
                         curRowOpaque = false;
                         curRowHasBody = false;
@@ -15435,6 +16086,7 @@ export function refineInverseSyncTarget(
                         eCol: number,
                       ): void => {
                         curRowHasBody = true;
+                        curRowLines.add(ln);
                         const segToks = tokenizeLatexLine(maskSliceText, ln, {
                           includeMathSymbols: true,
                           mathMode: true,
@@ -15483,8 +16135,11 @@ export function refineInverseSyncTarget(
                         }
                       }
                       finalizeRow();
-                      if (rows.length === 0) {
+                      if (!sawAnyBodyRow && rows.length === 0) {
                         rows.push({ norms: new Set<string>(), isOpaque: true });
+                      }
+                      if (rows.length === 0) {
+                        return;
                       }
                       nearbyOtherDisplays.push({
                         startLine: ob.startLine,
