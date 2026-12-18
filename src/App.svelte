@@ -43,7 +43,7 @@
     analyzeDisplayMathBlock,
     collectDisplayMathLogicalRows,
     displayBlockCanHaveTags,
-    extractProjectDeclaredLengthMacros,
+    extractProjectDeclaredLengthInfo,
     findEnclosingDisplayMathBlock,
     isPureMathDelimiterLine,
     refineForwardSyncTarget,
@@ -2170,17 +2170,31 @@
     return lines[Math.floor(line) - 1] ?? '';
   }
 
+  function getProjectDeclaredLengthInfo(
+    files: ReadonlyArray<ProjectTree['files'][number]>,
+    mainFile: string,
+    targetPath: string,
+    targetLine?: number,
+  ): { declaredLengthMacros?: Set<string>; declaredGlueMacros?: Set<string> } {
+    const textFiles = files
+      .filter((f) => f.kind === 'text' && typeof f.text === 'string')
+      .map((f) => ({ path: f.path, text: f.text ?? '' }));
+    const info = extractProjectDeclaredLengthInfo(textFiles, mainFile, targetPath, targetLine);
+    return {
+      declaredLengthMacros:
+        info.declaredLengthMacros.size > 0 ? info.declaredLengthMacros : undefined,
+      declaredGlueMacros: info.declaredGlueMacros.size > 0 ? info.declaredGlueMacros : undefined,
+    };
+  }
+
   function getProjectDeclaredLengthMacros(
     files: ReadonlyArray<ProjectTree['files'][number]>,
     mainFile: string,
     targetPath: string,
     targetLine?: number,
   ): Set<string> | undefined {
-    const textFiles = files
-      .filter((f) => f.kind === 'text' && typeof f.text === 'string')
-      .map((f) => ({ path: f.path, text: f.text ?? '' }));
-    const macros = extractProjectDeclaredLengthMacros(textFiles, mainFile, targetPath, targetLine);
-    return macros.size > 0 ? macros : undefined;
+    return getProjectDeclaredLengthInfo(files, mainFile, targetPath, targetLine)
+      .declaredLengthMacros;
   }
 
   function overlayProjectTextFiles(
@@ -2711,7 +2725,7 @@
               syncTexRectToViewportRect(r, ctx.baseViewport!, ctx.mediaBox),
             )
           : undefined;
-      const diffDeclaredLengthMacros = getProjectDeclaredLengthMacros(
+      const diffDeclaredLengthInfo = getProjectDeclaredLengthInfo(
         overlayProjectTextFiles(
           diffProjectSnapshot?.newSnap.files ?? newProject.files,
           dm.file,
@@ -2730,7 +2744,8 @@
         {
           fromKeyboard,
           pageDisplayLines: diffPageLines,
-          declaredLengthMacros: diffDeclaredLengthMacros,
+          declaredLengthMacros: diffDeclaredLengthInfo.declaredLengthMacros,
+          declaredGlueMacros: diffDeclaredLengthInfo.declaredGlueMacros,
           syncTexLineRects: diffLineRects,
           getSyncTexLinePages: diffSyncTexIndex
             ? (ln: number) => getSyncTexLinePages(diffSyncTexIndex, dm.file, ln)
@@ -2751,7 +2766,7 @@
               (r) => syncTexRectToViewportRect(r, ctx.baseViewport!, ctx.mediaBox),
             )
           : undefined;
-      const srcDeclaredLengthMacros = getProjectDeclaredLengthMacros(
+      const srcDeclaredLengthInfo = getProjectDeclaredLengthInfo(
         newProject.files,
         newProject.mainFile,
         srcMatch.file,
@@ -2766,7 +2781,8 @@
         {
           fromKeyboard,
           pageDisplayLines: srcPageLines,
-          declaredLengthMacros: srcDeclaredLengthMacros,
+          declaredLengthMacros: srcDeclaredLengthInfo.declaredLengthMacros,
+          declaredGlueMacros: srcDeclaredLengthInfo.declaredGlueMacros,
           syncTexLineRects: srcLineRects,
           getSyncTexLinePages: sourceSyncTexIndex
             ? (ln: number) => getSyncTexLinePages(sourceSyncTexIndex, srcMatch.file, ln)
