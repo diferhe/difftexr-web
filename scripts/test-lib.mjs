@@ -56,6 +56,7 @@ import {
   forwardSync,
   forwardSyncLineRange,
   getFileLinesOnPage,
+  getSyncTexLineRectsOnPage,
   inverseSync,
   normalizeSyncTexInputPath,
   parseSyncTex,
@@ -11671,4 +11672,425 @@ test('synctex-text: Round-21 review fixes (#1, #2, #3, #4)', () => {
   assert.equal(enclosingGroupDeclared.has('firstgap'), true);
   assert.equal(enclosingGroupDeclared.has('rowgap'), true);
   assert.equal(enclosingGroupDeclared.has('aftergap'), false);
+});
+
+test('synctex-text: Round-22 review fixes (#1, #2, #3, #4)', () => {
+  // #1: Nearby tag on another baseline is supporting evidence, never overrides explicit-tag/formula match
+  const r22TagSrc = [
+    '\\begin{align}',
+    '  x &= y \\tag{A} \\\\',
+    '  c &= d',
+    '\\end{align}',
+  ].join('\n');
+
+  const baseRightTagSpans = [
+    { str: 'c = d', left: 100, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+    { str: '(A)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+    { str: 'x = y', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+  ];
+  const otherBaselineLeftTagSpans = [
+    { str: 'z = 0', left: 100, top: 142, width: 28, height: 10, baselineY: 150, hasEOL: false },
+    { str: '(3)', left: 264, top: 142, width: 16, height: 10, baselineY: 150, hasEOL: true },
+  ];
+  const invNearbyOppTag = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [...baseRightTagSpans, ...otherBaselineLeftTagSpans],
+    },
+    278,
+    105,
+    r22TagSrc,
+    1,
+  );
+  assert.equal(invNearbyOppTag.line, 2);
+  assert.equal('  x &= y \\tag{A} \\\\'.slice(invNearbyOppTag.fromCol, invNearbyOppTag.toCol), 'x');
+  assert.equal(invNearbyOppTag.matchQuality, 'context');
+
+  const invWithoutNearbyTag = refineInverseSyncTarget(
+    { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans: baseRightTagSpans },
+    278,
+    105,
+    r22TagSrc,
+    1,
+  );
+  assert.equal(invWithoutNearbyTag.line, 2);
+  assert.equal(invWithoutNearbyTag.matchQuality, 'exact');
+
+  // Mirror: left-column (A) at 306 with opposite-column (3) 6pt away on another baseline
+  const baseLeftTagSpans = [
+    { str: 'x = y', left: 100, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: false },
+    { str: '(A)', left: 298, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+    { str: 'c = d', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+  ];
+  const otherBaselineRightTagSpans = [
+    { str: '(3)', left: 304, top: 142, width: 16, height: 10, baselineY: 150, hasEOL: false },
+    { str: 'z = 0', left: 350, top: 142, width: 28, height: 10, baselineY: 150, hasEOL: true },
+  ];
+  const invMirrorNearbyOppTag = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [...baseLeftTagSpans, ...otherBaselineRightTagSpans],
+    },
+    306,
+    105,
+    r22TagSrc,
+    1,
+  );
+  assert.equal(invMirrorNearbyOppTag.line, 2);
+  assert.equal(
+    '  x &= y \\tag{A} \\\\'.slice(invMirrorNearbyOppTag.fromCol, invMirrorNearbyOppTag.toCol),
+    'x',
+  );
+  assert.equal(invMirrorNearbyOppTag.matchQuality, 'context');
+
+  const invMirrorWithoutNearbyTag = refineInverseSyncTarget(
+    { pageNum: 1, viewportWidth: 600, viewportHeight: 800, spans: baseLeftTagSpans },
+    306,
+    105,
+    r22TagSrc,
+    1,
+  );
+  assert.equal(invMirrorWithoutNearbyTag.line, 2);
+  assert.equal(invMirrorWithoutNearbyTag.matchQuality, 'exact');
+
+  // #2: Partial opposite-column stack (2 of 3 source rows) cannot certify exact cross-midpoint result
+  const threeRowPartialSrc = [
+    '\\begin{align}',
+    '  \\opaqueMacro \\\\',
+    '  c &= d \\\\',
+    '  c &= e',
+    '\\end{align}',
+  ].join('\n');
+  const partialOppositeStackPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'c = d', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = e', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invPartialOpp = refineInverseSyncTarget(
+    partialOppositeStackPage,
+    278,
+    105,
+    threeRowPartialSrc,
+    1,
+  );
+  assert.equal(invPartialOpp.matchQuality, 'context');
+
+  // Control: all 3 opposite-column bands present -> full stack confirmed exact
+  const threeRowFullSrc = [
+    '\\begin{align}',
+    '  a &= b \\\\',
+    '  c &= d \\\\',
+    '  c &= e',
+    '\\end{align}',
+  ].join('\n');
+  const fullThreeBandsOppPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'y = 9', left: 100, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: false },
+      { str: '(1)', left: 270, top: 100, width: 16, height: 10, baselineY: 108, hasEOL: false },
+      { str: 'a = b', left: 340, top: 100, width: 28, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'c = d', left: 340, top: 130, width: 28, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'c = e', left: 340, top: 160, width: 28, height: 10, baselineY: 168, hasEOL: true },
+    ],
+  };
+  const invFullThreeOpp = refineInverseSyncTarget(
+    fullThreeBandsOppPage,
+    278,
+    105,
+    threeRowFullSrc,
+    1,
+  );
+  assert.equal(invFullThreeOpp.line, 2);
+  assert.equal(invFullThreeOpp.matchQuality, 'exact');
+
+  // #3: fleqn opaque \text{Done.} vs prose Done. + getSyncTexLineRectsOnPage
+  const fleqnMacroDoneSrc = '\\[\\opaqueMacro\\] Done.';
+  const fleqnMacroDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Done.', left: 72, top: 100, width: 26, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 72, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invFleqnMacroFormula = refineInverseSyncTarget(
+    fleqnMacroDonePage,
+    85,
+    105,
+    fleqnMacroDoneSrc,
+    1,
+  );
+  assert.equal(invFleqnMacroFormula.matchQuality, 'fallback');
+  assert.equal(invFleqnMacroFormula.cursorCol, 0);
+
+  const invFleqnMacroProse = refineInverseSyncTarget(
+    fleqnMacroDonePage,
+    85,
+    135,
+    fleqnMacroDoneSrc,
+    1,
+  );
+  assert.equal(invFleqnMacroProse.line, 1);
+  assert.equal(fleqnMacroDoneSrc.slice(invFleqnMacroProse.fromCol, invFleqnMacroProse.toCol), 'Done');
+  assert.equal(invFleqnMacroProse.matchQuality, 'exact');
+
+  // Preceding math line above fleqn Done. (without vs with syncTexLineRects)
+  const fleqnAboveMathDonePage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'a = b', left: 72, top: 70, width: 28, height: 10, baselineY: 78, hasEOL: true },
+      { str: 'Done.', left: 72, top: 100, width: 26, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 72, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+    ],
+  };
+  const invAmbigNoRects = refineInverseSyncTarget(
+    fleqnAboveMathDonePage,
+    85,
+    105,
+    fleqnMacroDoneSrc,
+    1,
+  );
+  assert.equal(invAmbigNoRects.matchQuality, 'context');
+
+  const lineRectsBoth = [
+    { left: 70, top: 99, width: 30, height: 12 },
+    { left: 70, top: 129, width: 30, height: 12 },
+  ];
+  const invWithLineRectsFormula = refineInverseSyncTarget(
+    fleqnAboveMathDonePage,
+    85,
+    105,
+    fleqnMacroDoneSrc,
+    1,
+    { syncTexLineRects: lineRectsBoth },
+  );
+  assert.equal(invWithLineRectsFormula.matchQuality, 'fallback');
+  assert.equal(invWithLineRectsFormula.cursorCol, 0);
+
+  const invWithLineRectsProse = refineInverseSyncTarget(
+    fleqnAboveMathDonePage,
+    85,
+    135,
+    fleqnMacroDoneSrc,
+    1,
+    { syncTexLineRects: lineRectsBoth },
+  );
+  assert.equal(invWithLineRectsProse.line, 1);
+  assert.equal(invWithLineRectsProse.matchQuality, 'exact');
+
+  // Indented prose Done. above an adjacent unrelated Done. stays exact with syncTexLineRects
+  const indentedAdjacentPage = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 240, top: 100, width: 30, height: 10, baselineY: 108, hasEOL: true },
+      { str: 'Done.', left: 108, top: 130, width: 26, height: 10, baselineY: 138, hasEOL: true },
+      { str: 'Done.', left: 72, top: 152, width: 26, height: 10, baselineY: 160, hasEOL: true },
+    ],
+  };
+  const invIndentedAdjWithRects = refineInverseSyncTarget(
+    indentedAdjacentPage,
+    121,
+    135,
+    fleqnMacroDoneSrc,
+    1,
+    {
+      syncTexLineRects: [
+        { left: 238, top: 99, width: 34, height: 12 },
+        { left: 106, top: 129, width: 30, height: 12 },
+      ],
+    },
+  );
+  assert.equal(invIndentedAdjWithRects.line, 1);
+  assert.equal(fleqnMacroDoneSrc.slice(invIndentedAdjWithRects.fromCol, invIndentedAdjWithRects.toCol), 'Done');
+  assert.equal(invIndentedAdjWithRects.matchQuality, 'exact');
+
+  const multiLineDoneSrc = ['\\[\\opaqueMacro\\] Done.', 'Done.'].join('\n');
+  const invMultiLineIndentedWithRects = refineInverseSyncTarget(
+    indentedAdjacentPage,
+    121,
+    135,
+    multiLineDoneSrc,
+    1,
+    {
+      syncTexLineRects: [
+        { left: 238, top: 99, width: 34, height: 12 },
+        { left: 106, top: 129, width: 30, height: 12 },
+      ],
+    },
+  );
+  assert.equal(invMultiLineIndentedWithRects.line, 1);
+  assert.equal(
+    multiLineDoneSrc.slice(
+      invMultiLineIndentedWithRects.fromCol,
+      invMultiLineIndentedWithRects.toCol,
+    ),
+    'Done',
+  );
+  assert.equal(invMultiLineIndentedWithRects.matchQuality, 'exact');
+
+  const invMultiLineFormulaRejected = refineInverseSyncTarget(
+    fleqnMacroDonePage,
+    85,
+    105,
+    multiLineDoneSrc,
+    1,
+  );
+  assert.equal(invMultiLineFormulaRejected.line, 1);
+  assert.equal(invMultiLineFormulaRejected.cursorCol, 0);
+  assert.equal(invMultiLineFormulaRejected.matchQuality, 'fallback');
+
+  // Unit test getSyncTexLineRectsOnPage returns exact line rects on requested page only
+  const sp = (pts) => Math.round(pts * 65781.76);
+  const synctexSample = [
+    'SyncTeX Version:1',
+    'Input:1:/work/main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '{1',
+    `(1,10:${sp(72)},${sp(100)}:${sp(40)},${sp(10)},0`,
+    ')',
+    `(1,14:${sp(72)},${sp(140)}:${sp(50)},${sp(10)},0`,
+    ')',
+    '}1',
+    '{2',
+    `(1,10:${sp(80)},${sp(100)}:${sp(40)},${sp(10)},0`,
+    ')',
+    '}2',
+    'Postamble:',
+    'Count:3',
+  ].join('\n');
+  const synIdx = parseSyncTex(synctexSample, '');
+  assert.ok(synIdx !== null);
+  const l10p1Rects = getSyncTexLineRectsOnPage(synIdx, 'main.tex', 10, 1);
+  assert.equal(l10p1Rects.length, 1);
+  assert.ok(Math.abs(l10p1Rects[0].left - 72) < 5);
+  const l10p2Rects = getSyncTexLineRectsOnPage(synIdx, 'main.tex', 10, 2);
+  assert.equal(l10p2Rects.length, 1);
+  assert.ok(Math.abs(l10p2Rects[0].left - 80) < 5);
+  assert.deepEqual(getSyncTexLineRectsOnPage(synIdx, 'main.tex', 12, 1), []);
+
+  // #4: Literal brace on RHS of \let & backtick brace constants do not corrupt groupStack
+  const mathTargetR22 = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const twoOnlyPageR22 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  for (const braceAssign of [
+    '\\let\\leftbrace={',
+    '\\let\\leftbrace {',
+    '\\let\\rightbrace=}',
+    '\\let\\lbr=\\{',
+    '\\catcode`{=1',
+  ]) {
+    const begGroupDeclared = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            '\\begingroup',
+            `  ${braceAssign}`,
+            '  \\drafttrue',
+            '\\endgroup',
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR22,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(begGroupDeclared.has('rowgap'), true, `braceAssign=${braceAssign}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR22, 244, 105, mathTargetR22.text, 2, {
+        declaredLengthMacros: begGroupDeclared,
+      }).matchQuality,
+      'exact',
+      `braceAssign=${braceAssign}`,
+    );
+  }
+
+  const nestedBraceLetDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifdraft',
+          '{',
+          '  \\let\\leftbrace={',
+          '  \\drafttrue',
+          '}',
+          '\\ifdraft',
+          '  \\input{sections/math}',
+          '\\fi',
+          '\\input{preamble}',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTargetR22,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(nestedBraceLetDeclared.has('rowgap'), true);
+
+  const globalWithBraceLetDeclared = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifdraft',
+          '\\begingroup',
+          '  \\let\\leftbrace={',
+          '  \\global\\drafttrue',
+          '\\endgroup',
+          '\\ifdraft',
+          '  \\input{preamble}',
+          '\\fi',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTargetR22,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(globalWithBraceLetDeclared.has('rowgap'), true);
 });

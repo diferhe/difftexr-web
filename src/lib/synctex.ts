@@ -1229,6 +1229,28 @@ export function forwardSync(
   return buildForwardMatchFromNodes(rawNodes, matchedLine, matchedLine === targetLine);
 }
 
+/**
+ * Return merged coarse SyncTeX highlight rectangles on a specific page for an
+ * exact `(filePath, line)` without ±line fallback.
+ */
+export function getSyncTexLineRectsOnPage(
+  index: SyncTexIndex,
+  filePath: string,
+  line: number,
+  page: number,
+): SyncTexRect[] {
+  if (!Number.isFinite(line) || line < 1 || !Number.isFinite(page) || page < 1) {
+    return [];
+  }
+  const resolvedFile = resolveIndexFile(index, filePath);
+  if (!resolvedFile) return [];
+  const rawNodes = index.byFileLine.get(resolvedFile)?.get(Math.floor(line));
+  if (!rawNodes || rawNodes.length === 0) return [];
+  const onPage = selectHighlightNodes(rawNodes).filter((n) => n.page === page);
+  if (onPage.length === 0) return [];
+  return mergeLineRects(onPage);
+}
+
 export interface ForwardRangeOptions {
   skipStartLine?: boolean;
 }

@@ -33,6 +33,7 @@
     forwardSync,
     forwardSyncLineRange,
     getFileLinesOnPage,
+    getSyncTexLineRectsOnPage,
     inverseSync,
     syncTexRectToViewportRect,
     type SyncTexIndex,
@@ -2703,6 +2704,12 @@
       const diffPageLines = diffSyncTexIndex
         ? getFileLinesOnPage(diffSyncTexIndex, dm.file, page)
         : undefined;
+      const diffLineRects =
+        diffSyncTexIndex && ctx?.baseViewport
+          ? getSyncTexLineRectsOnPage(diffSyncTexIndex, dm.file, dm.line, page).map((r) =>
+              syncTexRectToViewportRect(r, ctx.baseViewport!, ctx.mediaBox),
+            )
+          : undefined;
       const diffDeclaredLengthMacros = getProjectDeclaredLengthMacros(
         overlayProjectTextFiles(
           diffProjectSnapshot?.newSnap.files ?? newProject.files,
@@ -2723,6 +2730,7 @@
           fromKeyboard,
           pageDisplayLines: diffPageLines,
           declaredLengthMacros: diffDeclaredLengthMacros,
+          syncTexLineRects: diffLineRects,
         },
       );
     };
@@ -2733,6 +2741,12 @@
       const srcPageLines = sourceSyncTexIndex
         ? getFileLinesOnPage(sourceSyncTexIndex, srcMatch.file, page)
         : undefined;
+      const srcLineRects =
+        sourceSyncTexIndex && ctx?.baseViewport
+          ? getSyncTexLineRectsOnPage(sourceSyncTexIndex, srcMatch.file, srcMatch.line, page).map(
+              (r) => syncTexRectToViewportRect(r, ctx.baseViewport!, ctx.mediaBox),
+            )
+          : undefined;
       const srcDeclaredLengthMacros = getProjectDeclaredLengthMacros(
         newProject.files,
         newProject.mainFile,
@@ -2749,6 +2763,7 @@
           fromKeyboard,
           pageDisplayLines: srcPageLines,
           declaredLengthMacros: srcDeclaredLengthMacros,
+          syncTexLineRects: srcLineRects,
         },
       );
 
