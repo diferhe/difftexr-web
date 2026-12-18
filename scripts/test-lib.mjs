@@ -14052,3 +14052,423 @@ test('synctex-text: Round-28 review fixes (#1, #2, #3, #4)', () => {
     );
   }
 });
+
+test('synctex-text: Round-29 review fixes (#1, #2, #3, #4, #5)', () => {
+  const singleProofPage = (pageNum) => ({
+    pageNum,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+    ],
+  });
+
+  // #1 (M1): Two-column right-column centering bounds preserve genuine flush-left right-column prose
+  const twoColRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[x=1\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  for (const [label, xPos, extraSpans] of [
+    ['right-col-x342', 342, []],
+    ['right-col-x365', 365, []],
+    [
+      'right-col-x375-with-peer',
+      375,
+      [{ str: 'Another longer right column line.', left: 375, top: 92, width: 150, height: 10, baselineY: 100, hasEOL: true }],
+    ],
+    [
+      'right-col-x375-with-narrower-peer',
+      375,
+      [{ str: 'End.', left: 375, top: 92, width: 35, height: 10, baselineY: 100, hasEOL: true }],
+    ],
+  ]) {
+    const invRight = refineInverseSyncTarget(
+      {
+        pageNum: 2,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Proof complete.', left: xPos, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+          ...extraSpans,
+        ],
+      },
+      xPos + 12,
+      77,
+      twoColRightSrc,
+      3,
+    );
+    assert.equal(invRight.line, 3, label);
+    assert.equal(
+      twoColRightSrc.split('\n')[2].slice(invRight.fromCol, invRight.toCol),
+      'Proof',
+      label,
+    );
+    assert.equal(invRight.matchQuality, 'exact', label);
+  }
+
+  // Controls for #1: centered opaque display in right or left col still falls back; left-col x=72 stays exact
+  const twoColOpaqueRightSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 1,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Left col note.', left: 72, top: 72, width: 65, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Proof complete.', left: 395, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: true },
+        ],
+      },
+      405,
+      77,
+      twoColOpaqueRightSrc,
+      3,
+    ).matchQuality,
+    'fallback',
+  );
+  assert.equal(
+    refineInverseSyncTarget(
+      {
+        pageNum: 1,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'Proof complete.', left: 120, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+          { str: 'Right col note.', left: 342, top: 72, width: 68, height: 10, baselineY: 80, hasEOL: true },
+        ],
+      },
+      130,
+      77,
+      twoColOpaqueRightSrc,
+      3,
+    ).matchQuality,
+    'fallback',
+  );
+  const invLeftFlushP2 = refineInverseSyncTarget(
+    {
+      pageNum: 2,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Proof complete.', left: 72, top: 72, width: 70, height: 10, baselineY: 80, hasEOL: false },
+        { str: 'Right col note.', left: 342, top: 72, width: 68, height: 10, baselineY: 80, hasEOL: true },
+      ],
+    },
+    85,
+    77,
+    twoColRightSrc,
+    3,
+  );
+  assert.equal(invLeftFlushP2.line, 3);
+  assert.equal(invLeftFlushP2.matchQuality, 'exact');
+
+  // #2 (M2): Inactive or uncertain text between consecutive breaks does not inflate certainStrictSteps
+  for (const [label, hiddenBetweenSrc] of [
+    ['iffalse', '\\[x=1\\]\\newpage\\iffalse Hidden text.\\fi\\newpage Proof complete.'],
+    ['ifnum-false', '\\[x=1\\]\\newpage\\ifnum1=2 Hidden text.\\fi\\newpage Proof complete.'],
+    ['ifnum-unknown', '\\[x=1\\]\\newpage\\ifnum\\flag=1 Hidden text.\\fi\\newpage Proof complete.'],
+    ['def-macro', '\\[x=1\\]\\newpage\\def\\foo{Hidden text.}\\newpage Proof complete.'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(
+        singleProofPage(5),
+        85,
+        77,
+        hiddenBetweenSrc,
+        1,
+        { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+      ).matchQuality,
+      'fallback',
+      `${label}-p5`,
+    );
+    const invP6 = refineInverseSyncTarget(
+      singleProofPage(6),
+      85,
+      77,
+      hiddenBetweenSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    );
+    assert.equal(invP6.line, 1, `${label}-p6`);
+    assert.equal(
+      hiddenBetweenSrc.slice(invP6.fromCol, invP6.toCol),
+      'Proof',
+      `${label}-p6-word`,
+    );
+    assert.equal(invP6.matchQuality, 'exact', `${label}-p6-exact`);
+  }
+
+  // Control for #2: \iftrue Visible text.\fi between consecutive breaks DOES count as a page step
+  const visibleBetweenSrc = '\\[x=1\\]\\newpage\\iftrue Visible text.\\fi\\newpage Proof complete.';
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(6),
+      85,
+      77,
+      visibleBetweenSrc,
+      1,
+      { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+    ).matchQuality,
+    'fallback',
+  );
+  const invVisP7 = refineInverseSyncTarget(
+    singleProofPage(7),
+    85,
+    77,
+    visibleBetweenSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(visibleBetweenSrc.slice(invVisP7.fromCol, invVisP7.toCol), 'Proof');
+  assert.equal(invVisP7.matchQuality, 'exact');
+
+  // #3 (M3): Far-side breaks explain later/earlier compiled pages on lines with uncertain conditionals
+  const uncertBeforeTailSrc = '\\[x=1\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\newpage Tail text.';
+  const invUncertP5 = refineInverseSyncTarget(
+    singleProofPage(5),
+    85,
+    77,
+    uncertBeforeTailSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(uncertBeforeTailSrc.slice(invUncertP5.fromCol, invUncertP5.toCol), 'Proof');
+  assert.equal(invUncertP5.matchQuality, 'exact');
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(6),
+      85,
+      77,
+      uncertBeforeTailSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    ).matchQuality,
+    'fallback',
+  );
+
+  // When flag=1 gives [5, 6, 7], uncertain break DID execute -> p5 fallback, p6 exact, p7 fallback
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(5),
+      85,
+      77,
+      uncertBeforeTailSrc,
+      1,
+      { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+    ).matchQuality,
+    'fallback',
+  );
+  const invUncertFlag1P6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    uncertBeforeTailSrc,
+    1,
+    { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+  );
+  assert.equal(uncertBeforeTailSrc.slice(invUncertFlag1P6.fromCol, invUncertFlag1P6.toCol), 'Proof');
+  assert.equal(invUncertFlag1P6.matchQuality, 'exact');
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(7),
+      85,
+      77,
+      uncertBeforeTailSrc,
+      1,
+      { syncTexLinePages: [5, 6, 7], getSyncTexLinePages: () => [5, 6, 7] },
+    ).matchQuality,
+    'fallback',
+  );
+
+  // Uncertain far break also prevents false rejection on [5, 6]
+  const uncertBothSidesSrc =
+    '\\[x=1\\]\\ifnum\\flag=1\\newpage\\fi Proof complete.\\ifnum\\other=1\\newpage\\fi Tail text.';
+  const invUncertBothP5 = refineInverseSyncTarget(
+    singleProofPage(5),
+    85,
+    77,
+    uncertBothSidesSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(uncertBothSidesSrc.slice(invUncertBothP5.fromCol, invUncertBothP5.toCol), 'Proof');
+  assert.equal(invUncertBothP5.matchQuality, 'exact');
+
+  // Symmetric pre-break with uncertain break before display
+  const uncertPreBreakSrc = 'Lead text.\\newpage Proof complete.\\ifnum\\flag=1\\newpage\\fi \\[x=1\\]';
+  const invUncertPreP6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    uncertPreBreakSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(uncertPreBreakSrc.slice(invUncertPreP6.fromCol, invUncertPreP6.toCol), 'Proof');
+  assert.equal(invUncertPreP6.matchQuality, 'exact');
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(5),
+      85,
+      77,
+      uncertPreBreakSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    ).matchQuality,
+    'fallback',
+  );
+
+  // #4 (M4): Allowlist numeric terminator leaves \ifnum1=1\more\relax unknown so \more=2 does not suppress same-page prose
+  const macroDigitTermSrc = '\\def\\more{2}\n\\[x=1\\]\\ifnum1=1\\more\\relax\\newpage\\fi Proof complete.';
+  const invMacroTermP1 = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+        { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+      ],
+    },
+    85,
+    107,
+    macroDigitTermSrc,
+    2,
+    { syncTexLinePages: [1], getSyncTexLinePages: () => [1] },
+  );
+  assert.equal(invMacroTermP1.line, 2);
+  assert.equal(
+    macroDigitTermSrc.split('\n')[1].slice(invMacroTermP1.fromCol, invMacroTermP1.toCol),
+    'Proof',
+  );
+  assert.equal(invMacroTermP1.matchQuality, 'exact');
+
+  // Controls for #4: safe literal terminators (\newpage, space before \more, \relax before \more) stay certain
+  for (const [label, safeSrc] of [
+    ['direct-newpage', '\\[\\opaqueMacro\\]\\ifnum1=1\\newpage\\fi Proof complete.'],
+    ['space-before-macro', '\\[\\opaqueMacro\\]\\ifnum1=1 \\more\\newpage\\fi Proof complete.'],
+    ['relax-before-macro', '\\[\\opaqueMacro\\]\\ifnum1=1\\relax\\more\\newpage\\fi Proof complete.'],
+  ]) {
+    assert.equal(
+      refineInverseSyncTarget(
+        singleProofPage(5),
+        85,
+        77,
+        safeSrc,
+        1,
+        { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+      ).matchQuality,
+      'fallback',
+      label,
+    );
+  }
+
+  // #5 (L5): Signed/radix \pagebreak[...] penalty parsing + uncertain expression fallback
+  for (const [label, optText] of [
+    ['plus-4', '+4'],
+    ['plus-space-4', '+ 4'],
+    ['double-minus-4', '--4'],
+    ['neg-1', '-1'],
+    ['octal-4', "'4"],
+    ['hex-4', '"4'],
+    ['multiline-plus-4', '\n+4'],
+    ['pct-plus-4', '+%\n4'],
+  ]) {
+    const src = `\\[\\opaqueMacro\\]\\pagebreak[${optText}] Proof complete.`;
+    assert.equal(
+      refineInverseSyncTarget(singleProofPage(1), 85, 77, src, 1).matchQuality,
+      'fallback',
+      label,
+    );
+  }
+
+  for (const [label, optText] of [
+    ['plus-2', '+2'],
+    ['plus-3', '+3'],
+    ['neg-0', '-0'],
+    ['octal-3', "'3"],
+  ]) {
+    const src = `\\[x=1\\]\\pagebreak[${optText}] Proof complete.`;
+    const invWeakSigned = refineInverseSyncTarget(
+      {
+        pageNum: 1,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+        ],
+      },
+      85,
+      107,
+      src,
+      1,
+    );
+    assert.equal(invWeakSigned.line, 1, label);
+    assert.equal(src.slice(invWeakSigned.fromCol, invWeakSigned.toCol), 'Proof', label);
+    assert.equal(invWeakSigned.matchQuality, 'exact', label);
+  }
+
+  // Non-literal \pagebreak[\myPen] falls back with [5, 6] on page 5, context on page 6; non-split [1] stays exact
+  const dynPenOpaqueSrc = '\\[\\opaqueMacro\\]\\pagebreak[\\myPen] Proof complete.';
+  assert.equal(
+    refineInverseSyncTarget(
+      singleProofPage(5),
+      85,
+      77,
+      dynPenOpaqueSrc,
+      1,
+      { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+    ).matchQuality,
+    'fallback',
+  );
+  const invDynPenP6 = refineInverseSyncTarget(
+    singleProofPage(6),
+    85,
+    77,
+    dynPenOpaqueSrc,
+    1,
+    { syncTexLinePages: [5, 6], getSyncTexLinePages: () => [5, 6] },
+  );
+  assert.equal(invDynPenP6.matchedWord, true);
+  assert.equal(invDynPenP6.matchQuality, 'context');
+
+  for (const [label, nonSplitSrc] of [
+    ['macro-pen-no-split', '\\[x=1\\]\\pagebreak[\\myPen] Proof complete.'],
+    ['space-split-1-2', '\\[x=1\\]\\pagebreak[1\n2] Proof complete.'],
+    ['lowercase-hex-a-uncertain', '\\[x=1\\]\\pagebreak["a] Proof complete.'],
+  ]) {
+    const proofLine = nonSplitSrc.split('\n').length;
+    const invNonSplit = refineInverseSyncTarget(
+      {
+        pageNum: 1,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+          { str: 'Proof complete.', left: 72, top: 102, width: 70, height: 10, baselineY: 110, hasEOL: true },
+        ],
+      },
+      85,
+      107,
+      nonSplitSrc,
+      1,
+      { syncTexLinePages: [1], getSyncTexLinePages: () => [1] },
+    );
+    assert.equal(invNonSplit.line, proofLine, label);
+    assert.equal(
+      nonSplitSrc.split('\n')[proofLine - 1].slice(invNonSplit.fromCol, invNonSplit.toCol),
+      'Proof',
+      label,
+    );
+    assert.equal(invNonSplit.matchQuality, 'exact', label);
+  }
+});
