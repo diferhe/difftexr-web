@@ -1,0 +1,8 @@
+/node_modules
+/dist
+/public/core
+/public/busytex-aux-capture.js
+/src/lib/difftexr-wasm
+/crates/difftexr-wasm/target
+/.cargo/config.toml
+/result*

@@ -1,11 +1,12 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-wordmark-dark.svg" />
-  <img src="../assets/logo-wordmark-light.svg" alt="difftexr" height="44" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-wordmark-dark.svg" />
+  <img src="assets/logo-wordmark-light.svg" alt="difftexr" height="44" />
 </picture>
 
 # difftexr web demo
 
-This directory contains a browser-only web demo for difftexr. It compares two
+This repository contains a browser-only web demo for
+[difftexr](https://github.com/diferhe/difftexr). It compares two
 versions of a LaTeX document or multi-file project with difftexr compiled to
 WebAssembly (`crates/difftexr-wasm`) and compiles the marked-up output to PDF
 in the browser with [texlyre-busytex](https://www.npmjs.com/package/texlyre-busytex).
@@ -18,7 +19,7 @@ The flake provides a development shell with Rust, `lld`, `wasm-bindgen-cli`,
 `wasm-pack`, `binaryen`, and Node.js:
 
 ```sh
-nix develop .#web
+nix develop
 ```
 
 Without Nix, you need Node.js, Rust with the `wasm32-unknown-unknown` target,
@@ -29,13 +30,20 @@ From a clean checkout, install dependencies, build the WebAssembly bindings,
 and download the TeX Live assets:
 
 ```sh
-cd web
 npm ci
 npm run build:wasm
 npm run download-assets
 ```
 
-Available scripts (run from `web/`):
+To build against a local `difftexr` checkout instead of the upstream git
+dependency, add a gitignored `.cargo/config.toml` override:
+
+```toml
+[patch."https://github.com/diferhe/difftexr"]
+difftexr = { path = "../difftex" }
+```
+
+Available scripts (run from the repository root):
 
 - `npm run build:hook`: bundle `src/worker/busytex-hook/` into
   `public/busytex-aux-capture.js` (runs automatically before `dev`, `build`,
@@ -57,12 +65,12 @@ Available scripts (run from `web/`):
 
 ## Asset footprint and manifest check
 
-Both `web/public/core/` and `web/src/lib/difftexr-wasm/` are ignored by git
+Both `public/core/` and `src/lib/difftexr-wasm/` are ignored by git
 and generated locally:
 
-- `web/src/lib/difftexr-wasm/` (from `npm run build:wasm`): 836 KiB total
+- `src/lib/difftexr-wasm/` (from `npm run build:wasm`): 836 KiB total
   (`difftexr_wasm_bg.wasm` is 802 KiB; `difftexr_wasm.js` is 21 KiB).
-- `web/public/core/busytex/` (from `npm run download-assets`): 686 MiB total on
+- `public/core/busytex/` (from `npm run download-assets`): 686 MiB total on
   disk. The largest files are:
   - `texlive-extra.data` (326 MiB) — preloaded by the demo at startup; it is a
     superset of `texlive-basic` and `texlive-recommended`
@@ -83,7 +91,7 @@ Set `DIFFTEXR_SKIP_ASSET_CHECK=1` to skip this check.
 
 ## Static hosting
 
-`npm run build` outputs a static site in `web/dist/` that needs no server-side
+`npm run build` outputs a static site in `dist/` that needs no server-side
 code:
 
 - **Relative base path**: `vite.config.ts` sets `base: './'`, so the same build

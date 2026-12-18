@@ -16,7 +16,7 @@
     "test:parity": "npm run build:hook && node --test scripts/test-busytex-parity.mjs",
     "test:all": "npm run build:hook && node --expose-gc --test scripts/tests/*.test.mjs scripts/test-busytex-parity.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.node.json --noEmit",
-    "build:wasm": "cargo build --manifest-path ../crates/difftexr-wasm/Cargo.toml --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/lib/difftexr-wasm ../crates/difftexr-wasm/target/wasm32-unknown-unknown/release/difftexr_wasm.wasm",
+    "build:wasm": "cargo build --manifest-path crates/difftexr-wasm/Cargo.toml --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/lib/difftexr-wasm crates/difftexr-wasm/target/wasm32-unknown-unknown/release/difftexr_wasm.wasm",
     "download-assets": "texlyre-busytex download-assets ./public/core"
   },
   "dependencies": {

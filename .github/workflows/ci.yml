@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-and-wasm:
+    name: web and wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: Check difftexr-wasm formatting
+        run: nix develop --command cargo fmt --manifest-path crates/difftexr-wasm/Cargo.toml --check
+      - name: Run clippy on difftexr-wasm
+        run: nix develop --command cargo clippy --manifest-path crates/difftexr-wasm/Cargo.toml --all-targets -- --deny warnings
+      - name: Run difftexr-wasm tests
+        run: nix develop --command cargo test --manifest-path crates/difftexr-wasm/Cargo.toml
+      - name: Install web dependencies
+        run: nix develop --command npm ci
+      - name: Build WASM bindings
+        run: nix develop --command npm run build:wasm
+      - name: Run web library unit tests
+        run: nix develop --command npm run test
+      - name: Run web type checks
+        run: nix develop --command npm run check
+      - name: Build web production bundle
+        env:
+          DIFFTEXR_SKIP_ASSET_CHECK: "1"
+        run: nix develop --command npm run build
+
+  web-busytex-parity:
+    name: web BusyTeX WASM parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: Install web dependencies
+        run: nix develop --command npm ci
+      - name: Cache BusyTeX runtime assets
+        id: busytex-cache
+        uses: actions/cache@v4
+        with:
+          path: public/core
+          key: busytex-core-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Download BusyTeX runtime assets
+        if: steps.busytex-cache.outputs.cache-hit != 'true'
+        run: nix develop --command npm run download-assets
+      - name: Run BusyTeX WASM parity suite
+        run: nix develop --command npm run test:parity

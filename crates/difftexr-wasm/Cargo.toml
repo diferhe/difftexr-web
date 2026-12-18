@@ -12,7 +12,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-difftexr = { path = "../..", default-features = false, features = ["wasm-time"] }
+difftexr = { git = "https://github.com/diferhe/difftexr", branch = "main", default-features = false, features = ["wasm-time"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde-wasm-bindgen = "0.6"

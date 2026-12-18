@@ -58,17 +58,17 @@ console.error('[check:assets] Missing required web demo build/runtime assets:\n'
 if (missingWasm.length > 0) {
   console.error('  difftexr WASM bindings:');
   for (const item of missingWasm) {
-    console.error(`    - web/${item}`);
+    console.error(`    - ${item}`);
   }
-  console.error('  Fix: run `npm --prefix web run build:wasm` (inside `nix develop .#web`).\n');
+  console.error('  Fix: run `npm run build:wasm` (inside `nix develop`).\n');
 }
 
 if (missingBusyTex.length > 0) {
   console.error('  BusyTeX / TeX Live runtime assets (~686 MiB):');
   for (const item of missingBusyTex) {
-    console.error(`    - web/${item}`);
+    console.error(`    - ${item}`);
   }
-  console.error('  Fix: run `npm --prefix web run download-assets`.');
+  console.error('  Fix: run `npm run download-assets`.');
   console.error('  For CI builds without BusyTeX assets, set `DIFFTEXR_SKIP_ASSET_CHECK=1`.\n');
 }
 

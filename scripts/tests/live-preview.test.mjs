@@ -1393,12 +1393,12 @@ test('Live Preview turn-11/12 fixes: cancellable BusyTexRunner init + cache path
     const runProbe = new AsyncFunction('assert', 'runInNewContext', 'src', gcProbeBody);
     await runProbe(assert, runInNewContext, captureScriptSrc);
   } else {
-    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
     const gcSubprocessScript = [
       "import assert from 'node:assert/strict';",
       "import { readFileSync } from 'node:fs';",
       "import { runInNewContext } from 'node:vm';",
-      "const src = readFileSync('web/public/busytex-aux-capture.js', 'utf8');",
+      "const src = readFileSync('public/busytex-aux-capture.js', 'utf8');",
       gcProbeBody,
     ].join('\n');
     execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', gcSubprocessScript], {

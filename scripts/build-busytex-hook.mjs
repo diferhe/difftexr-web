@@ -16,7 +16,7 @@ export async function buildBusytexHook() {
     target: 'es2022',
     minify: true,
     banner: {
-      js: '/* Generated from web/src/worker/busytex-hook/ via npm run build:hook */',
+      js: '/* Generated from src/worker/busytex-hook/ via npm run build:hook */',
     },
     outfile,
   });

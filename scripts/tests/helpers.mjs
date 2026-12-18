@@ -152,7 +152,7 @@ function isHookBundleFresh() {
 let hookBuildPromise = null;
 
 /**
- * Ensures `web/public/busytex-aux-capture.js` exists and is up to date using `buildBusytexHook`,
+ * Ensures `public/busytex-aux-capture.js` exists and is up to date using `buildBusytexHook`,
  * serializing parallel test processes via an advisory temp lock directory.
  */
 export async function ensureBusytexHookBuilt() {
