@@ -33,6 +33,7 @@
     forwardSync,
     forwardSyncLineRange,
     getFileLinesOnPage,
+    getSyncTexLinePages,
     getSyncTexLineRectsOnPage,
     inverseSync,
     syncTexRectToViewportRect,
@@ -2731,6 +2732,9 @@
           pageDisplayLines: diffPageLines,
           declaredLengthMacros: diffDeclaredLengthMacros,
           syncTexLineRects: diffLineRects,
+          getSyncTexLinePages: diffSyncTexIndex
+            ? (ln: number) => getSyncTexLinePages(diffSyncTexIndex, dm.file, ln)
+            : undefined,
         },
       );
     };
@@ -2764,6 +2768,9 @@
           pageDisplayLines: srcPageLines,
           declaredLengthMacros: srcDeclaredLengthMacros,
           syncTexLineRects: srcLineRects,
+          getSyncTexLinePages: sourceSyncTexIndex
+            ? (ln: number) => getSyncTexLinePages(sourceSyncTexIndex, srcMatch.file, ln)
+            : undefined,
         },
       );
 

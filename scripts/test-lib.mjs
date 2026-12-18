@@ -56,6 +56,7 @@ import {
   forwardSync,
   forwardSyncLineRange,
   getFileLinesOnPage,
+  getSyncTexLinePages,
   getSyncTexLineRectsOnPage,
   inverseSync,
   normalizeSyncTexInputPath,
@@ -13179,4 +13180,515 @@ test('synctex-text: Round-26 review fixes (#1, #2, #3, #4, #5)', () => {
       `scannerCase=${scannerCase}`,
     );
   }
+});
+
+test('synctex-text: Round-27 review fixes (#1, #2, #3, #4, #5)', () => {
+  // #1a: Genuine prose after \newpage with preceding same-side paragraph resolves cleanly on page 2 (with and without getSyncTexLinePages)
+  const postBreakIntroSrc = '\\[x=1\\]\\newpage An introductory paragraph.\\par Proof complete.';
+  const postBreakIntroPage2 = {
+    pageNum: 2,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'An introductory paragraph.',
+        left: 72,
+        top: 72,
+        width: 140,
+        height: 10,
+        baselineY: 80,
+        hasEOL: true,
+      },
+      {
+        str: 'Proof complete.',
+        left: 72,
+        top: 100,
+        width: 70,
+        height: 10,
+        baselineY: 108,
+        hasEOL: true,
+      },
+    ],
+  };
+  const invPostBreakNoPages = refineInverseSyncTarget(
+    postBreakIntroPage2,
+    85,
+    105,
+    postBreakIntroSrc,
+    1,
+    {
+      syncTexLineRects: [
+        { left: 70, top: 71, width: 144, height: 12 },
+        { left: 70, top: 99, width: 74, height: 12 },
+      ],
+    },
+  );
+  assert.equal(invPostBreakNoPages.line, 1);
+  assert.equal(
+    postBreakIntroSrc.slice(invPostBreakNoPages.fromCol, invPostBreakNoPages.toCol),
+    'Proof',
+  );
+  assert.equal(invPostBreakNoPages.matchQuality, 'exact');
+
+  const invPostBreakWithPages = refineInverseSyncTarget(
+    postBreakIntroPage2,
+    85,
+    105,
+    postBreakIntroSrc,
+    1,
+    {
+      syncTexLineRects: [
+        { left: 70, top: 71, width: 144, height: 12 },
+        { left: 70, top: 99, width: 74, height: 12 },
+      ],
+      getSyncTexLinePages: () => [1, 2],
+      syncTexLinePages: [1, 2],
+    },
+  );
+  assert.equal(invPostBreakWithPages.line, 1);
+  assert.equal(
+    postBreakIntroSrc.slice(invPostBreakWithPages.fromCol, invPostBreakWithPages.toCol),
+    'Proof',
+  );
+  assert.equal(invPostBreakWithPages.matchQuality, 'exact');
+
+  // Symmetric pre-break with following same-side paragraph resolves cleanly on page 1
+  const preBreakFollowingSrc = 'Proof complete.\\par Following paragraph.\\newpage \\[x=1\\]';
+  const preBreakFollowingPage1 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'Proof complete.',
+        left: 72,
+        top: 72,
+        width: 70,
+        height: 10,
+        baselineY: 80,
+        hasEOL: true,
+      },
+      {
+        str: 'Following paragraph.',
+        left: 72,
+        top: 100,
+        width: 110,
+        height: 10,
+        baselineY: 108,
+        hasEOL: true,
+      },
+    ],
+  };
+  const invPreBreakFollowing = refineInverseSyncTarget(
+    preBreakFollowingPage1,
+    85,
+    77,
+    preBreakFollowingSrc,
+    1,
+    {
+      syncTexLineRects: [
+        { left: 70, top: 71, width: 74, height: 12 },
+        { left: 70, top: 99, width: 114, height: 12 },
+      ],
+      getSyncTexLinePages: () => [1, 2],
+    },
+  );
+  assert.equal(invPreBreakFollowing.line, 1);
+  assert.equal(
+    preBreakFollowingSrc.slice(invPreBreakFollowing.fromCol, invPreBreakFollowing.toCol),
+    'Proof',
+  );
+  assert.equal(invPreBreakFollowing.matchQuality, 'exact');
+
+  // #1b: Opaque formula as first visible line on page 5 falls back when compiled pages show prose on page 6; getSyncTexLinePages helper test
+  const opaqueP5P6SyncTex = [
+    'SyncTeX Version:1',
+    'Input:1:main.tex',
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '!10',
+    '{5',
+    '[1,1:72,72:100,14:1,1',
+    'x1,1:72,72',
+    ']',
+    '}',
+    '!10',
+    '{6',
+    '[1,1:72,72:100,14:1,1',
+    'x1,1:72,72',
+    ']',
+    '}',
+    'Postamble:',
+  ].join('\n');
+  const opaqueP5P6Idx = parseSyncTex(opaqueP5P6SyncTex);
+  assert.deepEqual(getSyncTexLinePages(opaqueP5P6Idx, 'main.tex', 1), [5, 6]);
+  assert.deepEqual(getSyncTexLinePages(opaqueP5P6Idx, 'main.tex', 99), []);
+  assert.deepEqual(getSyncTexLinePages(null, 'main.tex', 1), []);
+
+  const opaquePageBreakSrc = '\\[\\opaqueMacro\\]\\newpage Proof complete.';
+  const firstVisibleP5 = {
+    pageNum: 5,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      {
+        str: 'Proof complete.',
+        left: 72,
+        top: 72,
+        width: 70,
+        height: 10,
+        baselineY: 80,
+        hasEOL: true,
+      },
+    ],
+  };
+  const invOpaqueFirstLineP5 = refineInverseSyncTarget(
+    firstVisibleP5,
+    85,
+    77,
+    opaquePageBreakSrc,
+    1,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => getSyncTexLinePages(opaqueP5P6Idx, 'main.tex', ln),
+    },
+  );
+  assert.equal(invOpaqueFirstLineP5.matchQuality, 'fallback');
+  assert.equal(invOpaqueFirstLineP5.cursorCol, 0);
+
+  const firstVisibleP6 = { ...firstVisibleP5, pageNum: 6 };
+  const invOpaqueFirstLineP6 = refineInverseSyncTarget(
+    firstVisibleP6,
+    85,
+    77,
+    opaquePageBreakSrc,
+    1,
+    {
+      syncTexLinePages: [5, 6],
+      getSyncTexLinePages: (ln) => getSyncTexLinePages(opaqueP5P6Idx, 'main.tex', ln),
+    },
+  );
+  assert.equal(invOpaqueFirstLineP6.line, 1);
+  assert.equal(invOpaqueFirstLineP6.matchedWord, true);
+  assert.equal(invOpaqueFirstLineP6.matchQuality, 'context');
+
+  // #2: Inactive conditionals and non-executing control sequences do NOT suppress genuine page-1 prose
+  const page1StackedProse = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'x = 1', left: 260, top: 72, width: 30, height: 10, baselineY: 80, hasEOL: true },
+      {
+        str: 'Proof complete.',
+        left: 72,
+        top: 102,
+        width: 70,
+        height: 10,
+        baselineY: 110,
+        hasEOL: true,
+      },
+    ],
+  };
+  for (const [label, inactiveSrc, targetLine] of [
+    ['iffalse', '\\[x=1\\]\\iffalse\\newpage\\fi Proof complete.', 1],
+    ['string', '\\[x=1\\]\\texttt{\\string\\newpage} Proof complete.', 1],
+    ['detokenize', '\\[x=1\\]\\detokenize{\\newpage} Proof complete.', 1],
+    ['newif-false', '\\newif\\ifbrk\\brkfalse\n\\[x=1\\]\\ifbrk\\newpage\\fi Proof complete.', 2],
+    ['let', '\\[x=1\\]\\let\\mybrk\\newpage Proof complete.', 1],
+    ['def', '\\[x=1\\]\\def\\mybrk{\\newpage} Proof complete.', 1],
+    ['newcommand', '\\[x=1\\]\\newcommand{\\mybrk}{\\newpage} Proof complete.', 1],
+  ]) {
+    const invInactive = refineInverseSyncTarget(
+      page1StackedProse,
+      85,
+      107,
+      inactiveSrc,
+      targetLine,
+    );
+    assert.equal(invInactive.line, targetLine, label);
+    assert.equal(invInactive.matchedWord, true, label);
+    assert.equal(invInactive.matchQuality, 'exact', label);
+    const matchedLineStr = inactiveSrc.split('\n')[targetLine - 1] ?? '';
+    assert.equal(matchedLineStr.slice(invInactive.fromCol, invInactive.toCol), 'Proof', label);
+  }
+
+  // Control: active \iftrue\newpage\fi STILL filters page-1 opaque formula
+  const activeCondSrc = '\\[\\opaqueMacro\\]\\iftrue\\newpage\\fi Proof complete.';
+  const invActiveCond = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        {
+          str: 'Proof complete.',
+          left: 72,
+          top: 740,
+          width: 70,
+          height: 10,
+          baselineY: 748,
+          hasEOL: true,
+        },
+      ],
+    },
+    85,
+    745,
+    activeCondSrc,
+    1,
+  );
+  assert.equal(invActiveCond.matchQuality, 'fallback');
+
+  // #3: Two-column \newpage continues at top of right column on page 1 (preamble & staggered geometric columns)
+  const twoColPreambleSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    'Intro text.',
+    '\\[x=1\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  const twoColStaggeredPage1 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [
+      { str: 'Intro text.', left: 72, top: 72, width: 60, height: 10, baselineY: 80, hasEOL: true },
+      { str: 'x = 1', left: 120, top: 102, width: 30, height: 10, baselineY: 110, hasEOL: true },
+      {
+        str: 'Proof complete.',
+        left: 320,
+        top: 77,
+        width: 70,
+        height: 10,
+        baselineY: 85,
+        hasEOL: true,
+      },
+    ],
+  };
+  const invTwoColRightPreamble = refineInverseSyncTarget(
+    twoColStaggeredPage1,
+    330,
+    82,
+    twoColPreambleSrc,
+    4,
+  );
+  assert.equal(invTwoColRightPreamble.line, 4);
+  assert.equal(
+    twoColPreambleSrc.split('\n')[3].slice(
+      invTwoColRightPreamble.fromCol,
+      invTwoColRightPreamble.toCol,
+    ),
+    'Proof',
+  );
+  assert.equal(invTwoColRightPreamble.matchQuality, 'exact');
+
+  const twoColSnippetSrc = '\\[x=1\\]\\newpage Proof complete.';
+  const invTwoColRightSnippet = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'x = 1', left: 120, top: 102, width: 30, height: 10, baselineY: 110, hasEOL: true },
+        {
+          str: 'Proof complete.',
+          left: 320,
+          top: 77,
+          width: 70,
+          height: 10,
+          baselineY: 85,
+          hasEOL: true,
+        },
+      ],
+    },
+    330,
+    82,
+    twoColSnippetSrc,
+    1,
+  );
+  assert.equal(invTwoColRightSnippet.line, 1);
+  assert.equal(
+    twoColSnippetSrc.slice(invTwoColRightSnippet.fromCol, invTwoColRightSnippet.toCol),
+    'Proof',
+  );
+  assert.equal(invTwoColRightSnippet.matchQuality, 'exact');
+
+  // Left-column opaque formula in two-column \newpage STILL falls back; \clearpage / \cleardoublepage in twocolumn still falls back
+  const twoColOpaqueLeftSrc = [
+    '\\documentclass[twocolumn]{article}',
+    '\\begin{document}',
+    '\\[\\opaqueMacro\\]\\newpage Proof complete.',
+    '\\end{document}',
+  ].join('\n');
+  const invTwoColLeftClick = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        {
+          str: 'Proof complete.',
+          left: 120,
+          top: 102,
+          width: 70,
+          height: 10,
+          baselineY: 110,
+          hasEOL: true,
+        },
+        {
+          str: 'Proof complete.',
+          left: 320,
+          top: 77,
+          width: 70,
+          height: 10,
+          baselineY: 85,
+          hasEOL: true,
+        },
+      ],
+    },
+    130,
+    107,
+    twoColOpaqueLeftSrc,
+    3,
+  );
+  assert.equal(invTwoColLeftClick.matchQuality, 'fallback');
+
+  for (const hardBrk of ['\\clearpage', '\\cleardoublepage']) {
+    const hardBrkSrc = `\\documentclass[twocolumn]{article}\n\\begin{document}\n\\[\\opaqueMacro\\]${hardBrk} Proof complete.\n\\end{document}`;
+    const invHardBrk = refineInverseSyncTarget(
+      {
+        pageNum: 1,
+        viewportWidth: 600,
+        viewportHeight: 800,
+        spans: [
+          {
+            str: 'Proof complete.',
+            left: 320,
+            top: 77,
+            width: 70,
+            height: 10,
+            baselineY: 85,
+            hasEOL: true,
+          },
+        ],
+      },
+      330,
+      82,
+      hardBrkSrc,
+      3,
+    );
+    assert.equal(invHardBrk.matchQuality, 'fallback', hardBrk);
+  }
+
+  // Control: single-column left-aligned intro line above a page-centered opaque display does NOT trigger two-column fallback
+  const singleColCenteredSrc = 'Intro text.\n\\[\\opaqueMacro\\]\\newpage Proof complete.';
+  const invSingleColCenteredBelowIntro = refineInverseSyncTarget(
+    {
+      pageNum: 1,
+      viewportWidth: 600,
+      viewportHeight: 800,
+      spans: [
+        { str: 'Intro text.', left: 72, top: 72, width: 170, height: 10, baselineY: 80, hasEOL: true },
+        {
+          str: 'Proof complete.',
+          left: 265,
+          top: 110,
+          width: 70,
+          height: 10,
+          baselineY: 118,
+          hasEOL: true,
+        },
+      ],
+    },
+    275,
+    115,
+    singleColCenteredSrc,
+    2,
+  );
+  assert.equal(invSingleColCenteredBelowIntro.matchQuality, 'fallback');
+
+  // #4 & #5: Control-word newline suppression inside numbers and cross-line optional `by` keyword
+  const mathTargetR27 = {
+    path: 'sections/math.tex',
+    text: ['\\begin{align}', '  \\macroProducesTwo \\\\[2\\rowgap]', '\\end{align}'].join('\n'),
+  };
+  const twoOnlyPageR27 = {
+    pageNum: 1,
+    viewportWidth: 600,
+    viewportHeight: 800,
+    spans: [{ str: '2', left: 240, top: 100, width: 8, height: 10, baselineY: 108, hasEOL: true }],
+  };
+
+  for (const scannerCase of [
+    // #4: Newlines after conditional control words (TeX State S suppresses EOL space)
+    '{\\lccode6\\iftrue\n5\\fi=`} \\drafttrue}',
+    '{\\lccode6\\iftrue   \n  5\\fi=`} \\drafttrue}',
+    '{\\lccode6\\iffalse\n9\\else\n5\\fi=`} \\drafttrue}',
+    '{\\lccode6\\iftrue\n% comment\n5\\fi=`} \\drafttrue}',
+    // #5: Optional `by` keyword across % continuation and conditionals
+    '{\\advance\\count0 b%\ny `} \\drafttrue}',
+    '{\\advance\\count0 b%\n% comment\n  y `} \\drafttrue}',
+    '{\\advance\\count0 b\\iftrue\ny\\fi `} \\drafttrue}',
+    '{\\advance\\count0 \\iftrue b\\fi\\iftrue y\\fi `} \\drafttrue}',
+    '{\\multiply\\count0 b%\ny `} \\drafttrue}',
+    '{\\divide\\count0 b%\ny `} \\drafttrue}',
+  ]) {
+    const decls = extractProjectDeclaredLengthMacros(
+      [
+        {
+          path: 'main.tex',
+          text: [
+            '\\newif\\ifdraft',
+            scannerCase,
+            '\\ifdraft',
+            '  \\input{sections/math}',
+            '\\fi',
+            '\\input{preamble}',
+            '\\input{sections/math}',
+          ].join('\n'),
+        },
+        { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+        mathTargetR27,
+      ],
+      'main.tex',
+      'sections/math.tex',
+      3,
+    );
+    assert.equal(decls.has('rowgap'), true, `scannerCase=${scannerCase}`);
+    assert.notEqual(
+      refineInverseSyncTarget(twoOnlyPageR27, 244, 105, mathTargetR27.text, 2, {
+        declaredLengthMacros: decls,
+      }).matchQuality,
+      'exact',
+      `scannerCase=${scannerCase}`,
+    );
+  }
+
+  // Control: blank line (\n\n) after \iftrue emits \par, splitting `6` from `5`, so group closes on `}` and leaks \drafttrue -> unknown conditional -> \rowgap skipped
+  const blankLineSplitDecls = extractProjectDeclaredLengthMacros(
+    [
+      {
+        path: 'main.tex',
+        text: [
+          '\\newif\\ifdraft',
+          '{\\lccode6\\iftrue\n\n5\\fi=`} \\drafttrue}',
+          '\\ifdraft',
+          '  \\input{sections/math}',
+          '\\fi',
+          '\\input{preamble}',
+          '\\input{sections/math}',
+        ].join('\n'),
+      },
+      { path: 'preamble.tex', text: '\\newlength{\\rowgap}' },
+      mathTargetR27,
+    ],
+    'main.tex',
+    'sections/math.tex',
+    3,
+  );
+  assert.equal(blankLineSplitDecls.has('rowgap'), false);
 });

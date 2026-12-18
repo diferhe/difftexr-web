@@ -1253,6 +1253,31 @@ export function getSyncTexLineRectsOnPage(
   return mergeLineRects(selected);
 }
 
+/**
+ * Return sorted unique 1-based page numbers on which an exact `(filePath, line)` has
+ * SyncTeX records, without ±line fallback.
+ */
+export function getSyncTexLinePages(
+  index: SyncTexIndex | null | undefined,
+  filePath: string,
+  line: number,
+): number[] {
+  if (!index || !filePath || !Number.isFinite(line) || line < 1) {
+    return [];
+  }
+  const resolvedFile = resolveIndexFile(index, filePath);
+  if (!resolvedFile) return [];
+  const rawNodes = index.byFileLine.get(resolvedFile)?.get(Math.floor(line));
+  if (!rawNodes || rawNodes.length === 0) return [];
+  const pages = new Set<number>();
+  for (const node of rawNodes) {
+    if (node.page >= 1) {
+      pages.add(node.page);
+    }
+  }
+  return Array.from(pages).sort((a, b) => a - b);
+}
+
 export interface ForwardRangeOptions {
   skipStartLine?: boolean;
 }
