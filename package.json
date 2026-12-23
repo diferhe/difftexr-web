@@ -9,6 +9,7 @@
     "dev": "vite",
     "prebuild": "npm run build:hook && npm run check:assets",
     "build": "vite build",
+    "build:pages": "npm run build && node scripts/prepare-pages.mjs",
     "preview": "vite preview",
     "check:assets": "node scripts/check-assets.mjs",
     "pretest": "npm run build:hook",

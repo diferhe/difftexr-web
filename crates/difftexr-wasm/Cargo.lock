@@ -73,7 +73,8 @@ dependencies = [
 
 [[package]]
 name = "difftexr"
-version = "0.1.0"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/diferhe/difftexr?tag=v0.1.0-rc.1#0be79f563e1c5a275ee58f858f855b24b0a70501"
 dependencies = [
  "blake3",
  "similar",

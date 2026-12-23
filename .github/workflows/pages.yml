@@ -1,0 +1,53 @@
+name: GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: Install web dependencies
+        run: nix develop --command npm ci
+      - name: Build WASM bindings
+        run: nix develop --command npm run build:wasm
+      - name: Cache BusyTeX runtime assets
+        id: busytex-cache
+        uses: actions/cache@v4
+        with:
+          path: public/core
+          key: busytex-core-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Download BusyTeX runtime assets
+        if: steps.busytex-cache.outputs.cache-hit != 'true'
+        run: nix develop --command npm run download-assets
+      - name: Build the Pages site
+        run: nix develop --command npm run build:pages
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
