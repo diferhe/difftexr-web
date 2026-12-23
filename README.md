@@ -5,6 +5,12 @@
 
 # difftexr web demo
 
+[Open the browser demo](https://diferhe.github.io/difftexr-web/).
+
+The first visit downloads about 395 MB of assets.
+
+The demo uses difftexr 0.1.0-rc.1.
+
 This repository contains a browser-only web demo for
 [difftexr](https://github.com/diferhe/difftexr). It compares two
 versions of a LaTeX document or multi-file project with difftexr compiled to
@@ -61,6 +67,9 @@ Available scripts (run from the repository root):
 - `npm run build`: run `build:hook` and `check:assets`, then build the static
   bundle into `dist/`. Set `DIFFTEXR_SKIP_ASSET_CHECK=1` to build without
   downloading the BusyTeX assets (for example, in CI).
+- `npm run build:pages`: build the static bundle and package its BusyTeX
+  assets for GitHub Pages. The browser streams the full TeX Live package
+  from smaller files within the Pages site.
 - `npm run preview`: serve the built `dist/` bundle locally.
 
 ## Asset footprint and manifest check
