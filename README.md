@@ -7,6 +7,8 @@
 
 [Open the browser demo](https://diferhe.github.io/difftexr-web/).
 
+The first visit downloads about 395 MB of assets.
+
 The demo uses difftexr 0.1.0-rc.1.
 
 This repository contains a browser-only web demo for

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream'
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -14,10 +15,17 @@ function usedPrecompiledFmt(result) {
   return Array.isArray(result?.logs) && result.logs.some((l) => String(l?.cmd || '').includes(`--fmt ${PRECOMPILED_FMT_DIR}/`));
 }
 
-async function createRealBusytexWorkerHarness() {
+async function createRealBusytexWorkerHarness({
+  assetDirectory = 'public',
+  preloadPackages = ['texlive-basic.js', 'texlive-recommended.js', 'texlive-extra.js'],
+  missingPart = false,
+  initTimeoutMs,
+} = {}) {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const publicDir = path.resolve(scriptDir, '../public');
+  const publicDir = path.resolve(scriptDir, '..', assetDirectory)
   const coreDir = path.join(publicDir, 'core/busytex');
+  const coreUrl = new URL('http://localhost/demo/core/busytex/')
+  const resolveCoreAsset = (url) => path.join(coreDir, new URL(url, coreUrl).pathname.slice(coreUrl.pathname.length))
 
   const listeners = new Set();
 
@@ -94,15 +102,16 @@ async function createRealBusytexWorkerHarness() {
     atob,
     btoa,
     crypto,
-    location: { href: 'http://localhost/core/busytex/busytex_worker.js', pathname: '/core/busytex/busytex_worker.js' },
+    location: new URL('busytex_worker.js', coreUrl),
     fetch: async (url) => {
-      const rel = String(url).replace(/^https?:\/\/[^/]+\//, '');
-      const full = path.resolve(coreDir, path.basename(rel));
-      const buf = fs.readFileSync(full);
-      return new Response(buf, {
+      const full = resolveCoreAsset(url)
+      if (missingPart && /texlive-extra\.1\..+\.data$/.test(full)) {
+        return new Response(null, { status: 404 })
+      }
+      return new Response(Readable.toWeb(fs.createReadStream(full)), {
         status: 200,
-        headers: { 'Content-Length': String(buf.byteLength) },
-      });
+        headers: { 'Content-Length': String(fs.statSync(full).size) },
+      })
     },
     postMessage: (msg, _transfer) => {
       if (msg && typeof msg === 'object' && Object.prototype.hasOwnProperty.call(msg, 'print')) {
@@ -123,7 +132,7 @@ async function createRealBusytexWorkerHarness() {
       const full =
         base === 'busytex-aux-capture.js'
           ? path.join(publicDir, 'busytex-aux-capture.js')
-          : path.join(coreDir, base);
+          : resolveCoreAsset(u)
       vm.runInContext(fs.readFileSync(full, 'utf8'), ctx, { filename: full });
     }
   };
@@ -164,7 +173,7 @@ async function createRealBusytexWorkerHarness() {
     {
       busytex_wasm: 'busytex.wasm',
       busytex_js: 'busytex.js',
-      preload_data_packages_js: ['texlive-basic.js', 'texlive-recommended.js', 'texlive-extra.js'],
+      preload_data_packages_js: preloadPackages.map((name) => new URL(name, coreUrl).href),
       data_packages_js: [],
       texmf_local: [],
       biber_js: 'biber.js',
@@ -173,6 +182,7 @@ async function createRealBusytexWorkerHarness() {
       preload: true,
     },
     (m) => Boolean(m && (m.initialized || m.exception)),
+    initTimeoutMs,
   );
   assert.ok(initMsg.initialized, 'worker initialized payload present');
 
@@ -267,6 +277,33 @@ async function createRealBusytexWorkerHarness() {
     getFS,
   };
 }
+
+test('BusyTeX extra-only preload compiles a PDF', async () => {
+  const pages = process.env.DIFFTEXR_TEST_PAGES === '1'
+  const indexHtml = pages ? fs.readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8') : ''
+  const loader = pages
+    ? indexHtml.match(/<meta name="difftexr-texlive-loader" content="(texlive-extra\.[a-f0-9]{16}\/texlive-extra\.js)"/)?.[1]
+    : 'texlive-extra.js'
+  assert.ok(loader, 'TeX Live loader URL')
+  const options = { assetDirectory: pages ? 'dist' : 'public', preloadPackages: [loader] }
+  if (pages) {
+    await assert.rejects(
+      createRealBusytexWorkerHarness({ ...options, missingPart: true, initTimeoutMs: 10_000 }),
+      /Could not preload TeX Live: Could not load .*texlive-extra\.1\..+\.data \(HTTP 404\)/,
+    )
+  }
+
+  const worker = await createRealBusytexWorkerHarness(options)
+  const source = String.raw`\documentclass{article}
+\usepackage{booktabs,ulem}
+\begin{document}
+\uline{Hello from TeX Live.}
+\end{document}
+`
+  const result = await worker.compile([{ path: 'diff.tex', contents: source }], 'diff.tex', { accelerate: false })
+  assert.equal(result.exit_code, 0)
+  assert.ok(result.pdf?.byteLength > 500)
+})
 
 test('Real BusyTeX worker WASM parity suite (pdflatex, xelatex, biber, fmt cache, fallbacks, traps, and aux delivery)', async (t) => {
   const h = await createRealBusytexWorkerHarness();

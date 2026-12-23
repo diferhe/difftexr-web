@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push must let any active Pages deployment finish.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   web-and-wasm:
@@ -60,3 +61,51 @@ jobs:
         run: nix develop --command npm run download-assets
       - name: Run BusyTeX WASM parity suite
         run: nix develop --command npm run test:parity
+
+  pages-build:
+    name: Build and test GitHub Pages
+    runs-on: ubuntu-latest
+    needs: [web-and-wasm, web-busytex-parity]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: Install web dependencies
+        run: nix develop --command npm ci
+      - name: Build WASM bindings
+        run: nix develop --command npm run build:wasm
+      - name: Cache BusyTeX runtime assets
+        id: busytex-cache
+        uses: actions/cache@v4
+        with:
+          path: public/core
+          key: busytex-core-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Download BusyTeX runtime assets
+        if: steps.busytex-cache.outputs.cache-hit != 'true'
+        run: nix develop --command npm run download-assets
+      - name: Build the Pages site
+        run: nix develop --command npm run build:pages
+      - name: Test the packaged BusyTeX worker
+        env:
+          DIFFTEXR_TEST_PAGES: "1"
+        run: nix develop --command node --test --test-name-pattern=extra-only scripts/test-busytex-parity.mjs
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: dist
+
+  pages-deploy:
+    name: Deploy GitHub Pages
+    runs-on: ubuntu-latest
+    needs: pages-build
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

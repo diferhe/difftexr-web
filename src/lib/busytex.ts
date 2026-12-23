@@ -203,10 +203,11 @@ export class TexCompiler {
       xelatex = session.xelatex;
     } else {
       const basePath = resolveBusyTexBaseUrl();
-      // Empirically verified: `texlive-extra.js` is a full superset of `texlive-basic` and
-      // `texlive-recommended` and includes ulem, cancel, xcolor, amsmath, amssymb, booktabs,
-      // hyperref, graphicx, natbib, plainnat.bst, T1 fontenc, and pdflatex/xelatex formats.
-      const preloadPackages = [`${basePath}/texlive-extra.js`];
+      // The extra package already includes the basic and recommended files.
+      const pagesLoader = typeof document === 'undefined'
+        ? null
+        : document.querySelector<HTMLMetaElement>('meta[name="difftexr-texlive-loader"]')?.content
+      const preloadPackages = [`${basePath}/${pagesLoader || 'texlive-extra.js'}`]
 
       runner = new CancellableBusyTexRunner(
         {
